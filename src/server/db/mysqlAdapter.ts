@@ -1,4 +1,3 @@
-import * as fs from "fs";
 import * as mysql from "mysql2/promise";
 import type {
   ColumnDescription,
@@ -9,8 +8,10 @@ import type {
   TableSummary,
 } from "../../types";
 import { logStderr } from "../config";
+import { createRowExporter } from "../exporters";
+import type { ExportColumnMeta, RowExporter } from "../exporters/types";
 import { truncateCell } from "../guardrails";
-import { type DbAdapter, formatDelimitedRow } from "./adapter";
+import type { DbAdapter } from "./adapter";
 
 function buildSslOption(
   ssl: McpServerEnvConfig["ssl"]
@@ -55,17 +56,112 @@ const MYSQL_FIELD_TYPES: Record<number, string> = {
   255: "GEOMETRY",
 };
 
+function hasMysqlFlag(
+  flags: number | string[] | undefined,
+  bit: number,
+  name: string
+): boolean {
+  if (typeof flags === "number") {
+    return (flags & bit) !== 0;
+  }
+  if (Array.isArray(flags)) {
+    return flags.some((f) => f.toUpperCase() === name);
+  }
+  return false;
+}
+
 function extractColumns(
   fields: mysql.FieldPacket[] | undefined
 ): Array<{ name: string; type: string }> {
   if (!Array.isArray(fields)) return [];
-  return fields.map((f) => ({
-    name: f.name,
-    type:
-      (typeof f.columnType === "number"
-        ? MYSQL_FIELD_TYPES[f.columnType]
-        : undefined) ?? "UNKNOWN",
-  }));
+  return fields.map((f) => {
+    const code = f.columnType ?? f.type;
+    const typeName =
+      (typeof code === "number" ? MYSQL_FIELD_TYPES[code] : undefined) ??
+      "UNKNOWN";
+    return {
+      name: f.name,
+      type: f.extendedTypeName ? `${typeName}(${f.extendedTypeName})` : typeName,
+    };
+  });
+}
+
+function mapMysqlFieldToExportColumn(f: mysql.FieldPacket): ExportColumnMeta {
+  const code = f.columnType ?? f.type ?? 253;
+  const sourceType = MYSQL_FIELD_TYPES[code] ?? "UNKNOWN";
+  const unsigned = hasMysqlFlag(f.flags, 0x20, "UNSIGNED");
+  const notNull = hasMysqlFlag(f.flags, 0x01, "NOT_NULL");
+  const nullable = !notNull;
+
+  if (f.extendedFormat === "json" || f.extendedTypeName === "uuid" || f.extendedTypeName === "inet4" || f.extendedTypeName === "inet6") {
+    return { name: f.name, sourceType, logicalType: "utf8", nullable };
+  }
+
+  switch (code) {
+    case 1: // TINYINT
+    case 2: // SMALLINT
+    case 9: // MEDIUMINT
+      return { name: f.name, sourceType, logicalType: "int32", nullable };
+    case 3: // INT
+      return {
+        name: f.name,
+        sourceType,
+        logicalType: unsigned ? "int64" : "int32",
+        nullable,
+      };
+    case 8: // BIGINT
+      return {
+        name: f.name,
+        sourceType,
+        logicalType: unsigned ? "uint64" : "int64",
+        nullable,
+      };
+    case 4: // FLOAT
+    case 5: // DOUBLE
+      return { name: f.name, sourceType, logicalType: "float64", nullable };
+    case 0: // DECIMAL
+    case 246: { // NEWDECIMAL
+      const scale = typeof f.decimals === "number" ? f.decimals : 0;
+      if (scale >= 0 && scale <= 38) {
+        return {
+          name: f.name,
+          sourceType,
+          logicalType: "decimal",
+          precision: 38,
+          scale,
+          nullable,
+        };
+      }
+      return { name: f.name, sourceType, logicalType: "utf8", nullable };
+    }
+    case 10: // DATE
+    case 14: // NEWDATE
+      return { name: f.name, sourceType, logicalType: "date", nullable };
+    case 7: // TIMESTAMP
+    case 12: // DATETIME
+      return { name: f.name, sourceType, logicalType: "timestamp", nullable };
+    case 249:
+    case 250:
+    case 251:
+    case 252:
+    case 255: // BLOB / GEOMETRY
+      return {
+        name: f.name,
+        sourceType,
+        logicalType: f.charsetNr === 63 ? "binary" : "utf8",
+        nullable,
+      };
+    case 253: // VAR_STRING
+    case 254: // STRING
+      return {
+        name: f.name,
+        sourceType,
+        logicalType: f.charsetNr === 63 ? "binary" : "utf8",
+        nullable,
+      };
+    default:
+      return { name: f.name, sourceType, logicalType: "utf8", nullable };
+  }
 }
 
 export class MysqlAdapter implements DbAdapter {
@@ -349,16 +445,9 @@ export class MysqlAdapter implements DbAdapter {
     maxRows: number,
     signal?: AbortSignal
   ): Promise<ExportResult> {
-    if (format === "parquet") {
-      throw new Error(
-        "Parquet export is not wired yet; use format 'csv' or 'tsv' for now."
-      );
-    }
-
-    const delimiter: "," | "\t" = format === "tsv" ? "\t" : ",";
     const conn = await this.pool.getConnection();
     const start = performance.now();
-    const outStream = fs.createWriteStream(outputPath, { encoding: "utf8" });
+    let exporter: RowExporter | null = null;
 
     try {
       await this.prepareReadOnlySession(conn);
@@ -376,21 +465,29 @@ export class MysqlAdapter implements DbAdapter {
 
           const stream = rawConn.query({ sql, rowsAsArray: true });
           let columns: Array<{ name: string; type: string }> = [];
-          let headerWritten = false;
+          let exportColumns: ExportColumnMeta[] = [];
           let rowCount = 0;
           let truncated = false;
           const sampleRows: unknown[][] = [];
           let finished = false;
+          let writing = false;
+          let ended = false;
 
-          const cleanupAndFinish = (err?: unknown) => {
+          const finalize = async (err?: unknown) => {
             if (finished) return;
             finished = true;
             if (err) {
-              outStream.destroy();
+              await exporter?.abort();
               reject(err);
               return;
             }
-            outStream.end(() => {
+            try {
+              if (exporter) {
+                await exporter.finish();
+              } else {
+                const emptyExp = createRowExporter(format, outputPath, exportColumns);
+                await emptyExp.finish();
+              }
               resolve({
                 filePath: outputPath,
                 format,
@@ -400,54 +497,76 @@ export class MysqlAdapter implements DbAdapter {
                 sampleRows,
                 executionMs: Math.round(performance.now() - start),
               });
-            });
+            } catch (finishErr) {
+              await exporter?.abort();
+              reject(finishErr);
+            }
           };
-
-          outStream.on("error", (err) => cleanupAndFinish(err));
 
           stream.on("fields", (fields: mysql.FieldPacket[]) => {
             columns = extractColumns(fields);
-            if (!headerWritten && columns.length > 0) {
-              headerWritten = true;
-              const line = formatDelimitedRow(
-                columns.map((c) => c.name),
-                delimiter
-              );
-              outStream.write(line);
+            exportColumns = Array.isArray(fields)
+              ? fields.map(mapMysqlFieldToExportColumn)
+              : [];
+            if (!exporter) {
+              exporter = createRowExporter(format, outputPath, exportColumns);
             }
           });
 
           stream.on("data", (row: unknown[]) => {
             if (finished) return;
-            if (rowCount >= effectiveMax) {
-              truncated = true;
-              void this.cancelConnection(conn.threadId);
-              cleanupAndFinish();
-              return;
-            }
+            stream.pause();
+            writing = true;
 
-            const arr = Array.isArray(row) ? row : [row];
-            rowCount += 1;
-            if (sampleRows.length < 5) {
-              sampleRows.push(arr.map((cell) => truncateCell(cell, this.config.maxCellBytes)));
-            }
+            void (async () => {
+              try {
+                if (rowCount >= effectiveMax) {
+                  truncated = true;
+                  void this.cancelConnection(conn.threadId);
+                  await finalize();
+                  return;
+                }
 
-            const line = formatDelimitedRow(arr, delimiter);
-            if (!outStream.write(line)) {
-              stream.pause();
-              outStream.once("drain", () => stream.resume());
-            }
+                if (!exporter) {
+                  exporter = createRowExporter(format, outputPath, exportColumns);
+                }
+
+                const arr = Array.isArray(row) ? row : [row];
+                rowCount += 1;
+                if (sampleRows.length < 5) {
+                  sampleRows.push(
+                    arr.map((cell) => truncateCell(cell, this.config.maxCellBytes))
+                  );
+                }
+
+                await exporter.writeRow(arr);
+                writing = false;
+                if (ended) {
+                  await finalize();
+                } else if (!finished) {
+                  stream.resume();
+                }
+              } catch (writeErr) {
+                writing = false;
+                await finalize(writeErr);
+              }
+            })();
           });
 
           stream.on("error", (err: unknown) => {
             if (truncated) {
-              cleanupAndFinish();
+              void finalize();
             } else {
-              cleanupAndFinish(err);
+              void finalize(err);
             }
           });
 
-          stream.on("end", () => cleanupAndFinish());
+          stream.on("end", () => {
+            ended = true;
+            if (!writing) {
+              void finalize();
+            }
+          });
         });
       });
     } finally {

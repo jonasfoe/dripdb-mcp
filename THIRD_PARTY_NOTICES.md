@@ -4,6 +4,32 @@
 
 ---
 
+## Apache Arrow JavaScript (`apache-arrow`)
+
+* **License:** Apache License, Version 2.0
+* **Source:** https://github.com/apache/arrow-js
+
+### Upstream `NOTICE.txt` (reproduced per Apache-2.0 Section 4(d))
+
+```text
+Apache Arrow JavaScript
+Copyright 2017-2025 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+```
+
+Apache Arrow®, Apache Parquet®, and Apache® are registered trademarks or trademarks of the Apache Software Foundation.
+
+---
+
+## `parquet-wasm`
+
+* **License:** MIT OR Apache-2.0
+* **Source:** https://github.com/kylebarron/parquet-wasm
+
+---
+
 ## `@modelcontextprotocol/sdk`
 
 * **License:** MIT License

@@ -1,4 +1,3 @@
-import * as fs from "fs";
 import { Pool, type PoolClient, types as pgTypes } from "pg";
 import QueryStream from "pg-query-stream";
 import type {
@@ -10,8 +9,10 @@ import type {
   TableSummary,
 } from "../../types";
 import { logStderr } from "../config";
+import { createRowExporter } from "../exporters";
+import type { ExportColumnMeta, RowExporter } from "../exporters/types";
 import { truncateCell } from "../guardrails";
-import { type DbAdapter, formatDelimitedRow } from "./adapter";
+import type { DbAdapter } from "./adapter";
 
 // Preserve INT8 / BIGINT (OID 20) as exact string rather than lossy JS number.
 pgTypes.setTypeParser(20, (val: string) => val);
@@ -45,6 +46,56 @@ const PG_OID_TYPE_NAMES: Record<number, string> = {
   2950: "UUID",
   3802: "JSONB",
 };
+
+interface PgFieldLike {
+  name: string;
+  dataTypeID: number;
+  dataTypeModifier?: number;
+}
+
+function mapPgFieldToExportColumn(f: PgFieldLike): ExportColumnMeta {
+  const sourceType = PG_OID_TYPE_NAMES[f.dataTypeID] ?? `OID(${f.dataTypeID})`;
+  switch (f.dataTypeID) {
+    case 16: // BOOL
+      return { name: f.name, sourceType, logicalType: "bool" };
+    case 21: // INT2
+    case 23: // INT4
+      return { name: f.name, sourceType, logicalType: "int32" };
+    case 20: // INT8
+      return { name: f.name, sourceType, logicalType: "int64" };
+    case 700: // FLOAT4
+    case 701: // FLOAT8
+      return { name: f.name, sourceType, logicalType: "float64" };
+    case 1700: { // NUMERIC
+      const mod = typeof f.dataTypeModifier === "number" ? f.dataTypeModifier : -1;
+      if (mod > 4) {
+        const raw = mod - 4;
+        const precision = (raw >> 16) & 0xffff;
+        const scale = raw & 0xffff;
+        if (precision >= 1 && precision <= 38 && scale >= 0 && scale <= precision) {
+          return {
+            name: f.name,
+            sourceType,
+            logicalType: "decimal",
+            precision,
+            scale,
+          };
+        }
+      }
+      // Unconstrained NUMERIC preserves arbitrary scale best as exact UTF-8 text.
+      return { name: f.name, sourceType, logicalType: "utf8" };
+    }
+    case 1082: // DATE
+      return { name: f.name, sourceType, logicalType: "date" };
+    case 1114: // TIMESTAMP
+    case 1184: // TIMESTAMPTZ
+      return { name: f.name, sourceType, logicalType: "timestamp" };
+    case 17: // BYTEA
+      return { name: f.name, sourceType, logicalType: "binary" };
+    default:
+      return { name: f.name, sourceType, logicalType: "utf8" };
+  }
+}
 
 export class PostgresAdapter implements DbAdapter {
   private readonly pool: Pool;
@@ -280,7 +331,7 @@ export class PostgresAdapter implements DbAdapter {
             if (columns.length > 0) return;
             const fields = (
               qs as unknown as {
-                _result?: { fields?: Array<{ name: string; dataTypeID: number }> };
+                _result?: { fields?: PgFieldLike[] };
               }
             )._result?.fields;
             if (Array.isArray(fields)) {
@@ -345,16 +396,9 @@ export class PostgresAdapter implements DbAdapter {
     maxRows: number,
     signal?: AbortSignal
   ): Promise<ExportResult> {
-    if (format === "parquet") {
-      throw new Error(
-        "Parquet export is not wired yet; use format 'csv' or 'tsv' for now."
-      );
-    }
-
-    const delimiter: "," | "\t" = format === "tsv" ? "\t" : ",";
     const client = await this.pool.connect();
     const start = performance.now();
-    const outStream = fs.createWriteStream(outputPath, { encoding: "utf8" });
+    let exporter: RowExporter | null = null;
 
     try {
       await this.prepareReadOnlyTx(client);
@@ -365,21 +409,29 @@ export class PostgresAdapter implements DbAdapter {
           const qs = new QueryStream(sql, [], { rowMode: "array" });
           const stream = client.query(qs);
           let columns: Array<{ name: string; type: string }> = [];
-          let headerWritten = false;
+          let exportColumns: ExportColumnMeta[] = [];
           let rowCount = 0;
           let truncated = false;
           const sampleRows: unknown[][] = [];
           let finished = false;
+          let writing = false;
+          let ended = false;
 
-          const cleanupAndFinish = (err?: unknown) => {
+          const finalize = async (err?: unknown) => {
             if (finished) return;
             finished = true;
             if (err) {
-              outStream.destroy();
+              await exporter?.abort();
               reject(err);
               return;
             }
-            outStream.end(() => {
+            try {
+              if (exporter) {
+                await exporter.finish();
+              } else {
+                const emptyExp = createRowExporter(format, outputPath, exportColumns);
+                await emptyExp.finish();
+              }
               resolve({
                 filePath: outputPath,
                 format,
@@ -389,14 +441,17 @@ export class PostgresAdapter implements DbAdapter {
                 sampleRows,
                 executionMs: Math.round(performance.now() - start),
               });
-            });
+            } catch (finishErr) {
+              await exporter?.abort();
+              reject(finishErr);
+            }
           };
 
-          const ensureHeader = () => {
-            if (headerWritten) return;
+          const ensureExporter = () => {
+            if (exporter) return;
             const fields = (
               qs as unknown as {
-                _result?: { fields?: Array<{ name: string; dataTypeID: number }> };
+                _result?: { fields?: PgFieldLike[] };
               }
             )._result?.fields;
             if (Array.isArray(fields) && fields.length > 0) {
@@ -404,52 +459,66 @@ export class PostgresAdapter implements DbAdapter {
                 name: f.name,
                 type: PG_OID_TYPE_NAMES[f.dataTypeID] ?? `OID(${f.dataTypeID})`,
               }));
-              headerWritten = true;
-              outStream.write(
-                formatDelimitedRow(
-                  columns.map((c) => c.name),
-                  delimiter
-                )
-              );
+              exportColumns = fields.map(mapPgFieldToExportColumn);
+              exporter = createRowExporter(format, outputPath, exportColumns);
             }
           };
 
-          outStream.on("error", (err) => cleanupAndFinish(err));
-
           stream.on("data", (row: unknown[]) => {
             if (finished) return;
-            ensureHeader();
-            if (rowCount >= effectiveMax) {
-              truncated = true;
-              stream.destroy();
-              cleanupAndFinish();
-              return;
-            }
+            stream.pause();
+            writing = true;
 
-            const arr = Array.isArray(row) ? row : [row];
-            rowCount += 1;
-            if (sampleRows.length < 5) {
-              sampleRows.push(arr.map((cell) => truncateCell(cell, this.config.maxCellBytes)));
-            }
+            void (async () => {
+              try {
+                ensureExporter();
+                if (rowCount >= effectiveMax) {
+                  truncated = true;
+                  stream.destroy();
+                  await finalize();
+                  return;
+                }
 
-            const line = formatDelimitedRow(arr, delimiter);
-            if (!outStream.write(line)) {
-              stream.pause();
-              outStream.once("drain", () => stream.resume());
-            }
+                if (!exporter) {
+                  exporter = createRowExporter(format, outputPath, exportColumns);
+                }
+
+                const arr = Array.isArray(row) ? row : [row];
+                rowCount += 1;
+                if (sampleRows.length < 5) {
+                  sampleRows.push(
+                    arr.map((cell) => truncateCell(cell, this.config.maxCellBytes))
+                  );
+                }
+
+                await exporter.writeRow(arr);
+                writing = false;
+                if (ended) {
+                  await finalize();
+                } else if (!finished) {
+                  stream.resume();
+                }
+              } catch (writeErr) {
+                writing = false;
+                await finalize(writeErr);
+              }
+            })();
           });
 
           stream.on("error", (err: unknown) => {
             if (truncated) {
-              cleanupAndFinish();
+              void finalize();
             } else {
-              cleanupAndFinish(err);
+              void finalize(err);
             }
           });
 
           stream.on("end", () => {
-            ensureHeader();
-            cleanupAndFinish();
+            ended = true;
+            ensureExporter();
+            if (!writing) {
+              void finalize();
+            }
           });
         });
       });

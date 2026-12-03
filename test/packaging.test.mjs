@@ -13,6 +13,8 @@ test("required runtime assets, manifest fields, and .vscodeignore rules are vali
     "images/icon.svg",
     "dist/extension.js",
     "dist/mcp-server.cjs",
+    "dist/parquet-exporter.cjs",
+    "dist/parquet_wasm_bg.wasm",
   ];
   for (const relPath of expectedAssets) {
     assert.equal(
@@ -55,6 +57,8 @@ test("required runtime assets, manifest fields, and .vscodeignore rules are vali
 
   assert.equal(rules.has("dist/core.cjs"), true);
   assert.equal(rules.has("dist/mcp-server.cjs"), false);
+  assert.equal(rules.has("dist/parquet-exporter.cjs"), false);
+  assert.equal(rules.has("dist/parquet_wasm_bg.wasm"), false);
   assert.equal(rules.has("dist/extension.js"), false);
   assert.equal(rules.has("images/icon.png"), false);
 });

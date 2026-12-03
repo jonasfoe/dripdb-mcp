@@ -1,0 +1,279 @@
+import * as fs from "fs";
+import { Writable } from "stream";
+import * as arrow from "apache-arrow";
+import * as parquetWasm from "parquet-wasm/node";
+import {
+  parseDateToDays,
+  parseDecimalToInt128Words,
+  parseTimestampToMicros,
+} from "./decimal";
+import type { ExportColumnMeta, ExporterOptions, RowExporter } from "./types";
+
+const DEFAULT_BATCH_SIZE = 50_000;
+
+function toArrowDataType(col: ExportColumnMeta): arrow.DataType {
+  switch (col.logicalType) {
+    case "bool":
+      return new arrow.Bool();
+    case "int32":
+      return new arrow.Int32();
+    case "int64":
+      return new arrow.Int64();
+    case "uint64":
+      return new arrow.Uint64();
+    case "float64":
+      return new arrow.Float64();
+    case "decimal": {
+      const scale = Math.max(0, Math.min(38, col.scale ?? 0));
+      const precision = Math.max(scale || 1, Math.min(38, col.precision ?? 38));
+      return new arrow.Decimal(scale, precision, 128);
+    }
+    case "date":
+      return new arrow.DateDay();
+    case "timestamp":
+      return new arrow.TimestampMicrosecond();
+    case "binary":
+      return new arrow.Binary();
+    case "utf8":
+    default:
+      return new arrow.Utf8();
+  }
+}
+
+function coerceArrowValue(col: ExportColumnMeta, raw: unknown): unknown {
+  if (raw === null || raw === undefined) return null;
+
+  switch (col.logicalType) {
+    case "bool": {
+      if (typeof raw === "boolean") return raw;
+      if (typeof raw === "number" || typeof raw === "bigint") return raw !== 0 && raw !== 0n;
+      const s = String(raw).trim().toLowerCase();
+      return s === "true" || s === "1" || s === "t";
+    }
+    case "int32": {
+      if (typeof raw === "number") return Math.trunc(raw);
+      if (typeof raw === "bigint") return Number(raw);
+      return Number.parseInt(String(raw), 10);
+    }
+    case "int64":
+    case "uint64": {
+      if (typeof raw === "bigint") return raw;
+      if (typeof raw === "number") return BigInt(Math.trunc(raw));
+      return BigInt(String(raw).trim());
+    }
+    case "float64": {
+      if (typeof raw === "number") return raw;
+      if (typeof raw === "bigint") return Number(raw);
+      return Number.parseFloat(String(raw));
+    }
+    case "decimal": {
+      const scale = Math.max(0, Math.min(38, col.scale ?? 0));
+      return parseDecimalToInt128Words(raw, scale);
+    }
+    case "date": {
+      const days = parseDateToDays(raw);
+      return days === null ? null : days * 86_400_000;
+    }
+    case "timestamp":
+      return parseTimestampToMicros(raw);
+    case "binary": {
+      if (Buffer.isBuffer(raw)) return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+      if (raw instanceof Uint8Array) return raw;
+      return Buffer.from(String(raw), "utf8");
+    }
+    case "utf8":
+    default: {
+      if (typeof raw === "string") return raw;
+      if (typeof raw === "number" || typeof raw === "boolean" || typeof raw === "bigint") {
+        return String(raw);
+      }
+      if (raw instanceof Date) return raw.toISOString();
+      if (Buffer.isBuffer(raw)) return raw.toString("utf8");
+      try {
+        return JSON.stringify(raw);
+      } catch {
+        return String(raw);
+      }
+    }
+  }
+}
+
+function buildArrowTableFromRows(
+  schema: arrow.Schema,
+  columns: ExportColumnMeta[],
+  rows: unknown[][]
+): arrow.Table {
+  const builders = schema.fields.map((field, idx) => {
+    // TimestampMicrosecondBuilder in apache-arrow multiplies JS numbers by 1000;
+    // use Int64Builder for exact BigInt microseconds and re-tag Data as TimestampMicrosecond.
+    const builderType =
+      columns[idx].logicalType === "timestamp"
+        ? new arrow.Int64()
+        : field.type;
+    return arrow.makeBuilder({
+      type: builderType,
+      nullValues: [null, undefined],
+    });
+  });
+
+  for (const row of rows) {
+    for (let c = 0; c < columns.length; c++) {
+      const coerced = coerceArrowValue(columns[c], row[c]);
+      builders[c].append(coerced);
+    }
+  }
+
+  const vectors: Record<string, arrow.Vector> = {};
+  for (let c = 0; c < columns.length; c++) {
+    const colVec = builders[c].finish().toVector();
+    if (columns[c].logicalType === "timestamp") {
+      const int64Data = colVec.data[0];
+      const tsData = arrow.makeData({
+        type: schema.fields[c].type as arrow.TimestampMicrosecond,
+        length: int64Data.length,
+        nullCount: int64Data.nullCount,
+        nullBitmap: int64Data.nullBitmap,
+        data: int64Data.values,
+      });
+      vectors[columns[c].name] = arrow.makeVector(tsData);
+    } else {
+      vectors[columns[c].name] = colVec;
+    }
+  }
+  return new arrow.Table(schema, vectors);
+}
+
+export class ParquetExporter implements RowExporter {
+  private readonly schema: arrow.Schema;
+  private readonly batchSize: number;
+  private buffer: unknown[][] = [];
+  private batchController: ReadableStreamDefaultController<parquetWasm.RecordBatch> | null =
+    null;
+  private pipePromise: Promise<void> | null = null;
+  private pipeError: unknown = null;
+  private fileStream: fs.WriteStream | null = null;
+  private wroteAnyBatch = false;
+  private finished = false;
+
+  constructor(
+    private readonly outputPath: string,
+    private readonly columns: ExportColumnMeta[],
+    opts: ExporterOptions = {}
+  ) {
+    this.batchSize = Math.max(1, opts.batchSize ?? DEFAULT_BATCH_SIZE);
+    const fields = columns.map(
+      (col) => new arrow.Field(col.name, toArrowDataType(col), col.nullable !== false)
+    );
+    this.schema = new arrow.Schema(fields);
+  }
+
+  private ensureStreamStarted(): void {
+    if (this.pipePromise) return;
+
+    const batchStream = new ReadableStream<parquetWasm.RecordBatch>({
+      start: (controller) => {
+        this.batchController = controller;
+      },
+    });
+
+    const props = new parquetWasm.WriterPropertiesBuilder()
+      .setCompression(parquetWasm.Compression.ZSTD)
+      .build();
+
+    const fileStream = fs.createWriteStream(this.outputPath);
+    this.fileStream = fileStream;
+    const webDest = Writable.toWeb(fileStream) as WritableStream<Uint8Array>;
+
+    this.pipePromise = parquetWasm
+      .transformParquetStream(batchStream, props)
+      .then((parquetReadable) => parquetReadable.pipeTo(webDest))
+      .catch((err) => {
+        this.pipeError = err;
+        throw err;
+      });
+    // Prevent unhandled rejection before finish() or abort() awaits pipePromise.
+    this.pipePromise.catch(() => {});
+  }
+
+  private async flushBuffer(): Promise<void> {
+    if (this.buffer.length === 0) return;
+    if (this.pipeError) {
+      throw this.pipeError;
+    }
+    const rows = this.buffer;
+    this.buffer = [];
+
+    this.ensureStreamStarted();
+    const arrowTable = buildArrowTableFromRows(this.schema, this.columns, rows);
+    const ipcBytes = arrow.tableToIPC(arrowTable, "stream");
+    const wasmTable = parquetWasm.Table.fromIPCStream(ipcBytes);
+    const batches = wasmTable.recordBatches();
+    for (const batch of batches) {
+      this.wroteAnyBatch = true;
+      this.batchController!.enqueue(batch);
+    }
+    // Yield a microtask so transformParquetStream can drain enqueued batches.
+    await Promise.resolve();
+    if (this.pipeError) {
+      throw this.pipeError;
+    }
+  }
+
+  public async writeRow(row: unknown[]): Promise<void> {
+    this.buffer.push(row);
+    if (this.buffer.length >= this.batchSize) {
+      await this.flushBuffer();
+    }
+  }
+
+  public async finish(): Promise<void> {
+    if (this.finished) return;
+    this.finished = true;
+
+    await this.flushBuffer();
+
+    if (!this.wroteAnyBatch) {
+      // 0-row result: write a valid empty Parquet file preserving full Arrow schema.
+      const emptyTable = buildArrowTableFromRows(this.schema, this.columns, []);
+      const ipcBytes = arrow.tableToIPC(emptyTable, "stream");
+      const wasmTable = parquetWasm.Table.fromIPCStream(ipcBytes);
+      const props = new parquetWasm.WriterPropertiesBuilder()
+        .setCompression(parquetWasm.Compression.ZSTD)
+        .build();
+      const parquetBytes = parquetWasm.writeParquet(wasmTable, props);
+      await fs.promises.writeFile(this.outputPath, parquetBytes);
+      return;
+    }
+
+    this.batchController?.close();
+    await this.pipePromise;
+  }
+
+  public async abort(): Promise<void> {
+    if (this.finished) return;
+    this.finished = true;
+    this.buffer = [];
+    try {
+      this.batchController?.error(new Error("Export aborted"));
+    } catch {
+      // Ignore controller state errors.
+    }
+    this.fileStream?.destroy();
+    await this.pipePromise?.catch(() => {});
+    await fs.promises.rm(this.outputPath, { force: true }).catch(() => {});
+  }
+}
+
+export function createParquetExporter(
+  outputPath: string,
+  columns: ExportColumnMeta[],
+  opts?: ExporterOptions
+): RowExporter {
+  return new ParquetExporter(outputPath, columns, opts);
+}
+
+export function readParquetFile(filePath: string): arrow.Table {
+  const bytes = fs.readFileSync(filePath);
+  const wasmTable = parquetWasm.readParquet(bytes);
+  return arrow.tableFromIPC(wasmTable.intoIPCStream());
+}

@@ -1,0 +1,218 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, "..");
+
+const require = createRequire(import.meta.url);
+const {
+  createRowExporter,
+  parseDateToDays,
+  parseDecimalToInt128Words,
+  parseTimestampToMicros,
+} = require(path.join(rootDir, "dist", "core.cjs"));
+const { readParquetFile } = require(
+  path.join(rootDir, "dist", "parquet-exporter.cjs")
+);
+
+function decodeInt128WordsToString(words, scale) {
+  let value = 0n;
+  for (let i = 3; i >= 0; i--) {
+    value = (value << 32n) | BigInt(words[i] >>> 0);
+  }
+  const signBit = 1n << 127n;
+  if ((value & signBit) !== 0n) {
+    value -= 1n << 128n;
+  }
+  const neg = value < 0n;
+  const absStr = (neg ? -value : value).toString().padStart(scale + 1, "0");
+  if (scale === 0) return `${neg ? "-" : ""}${absStr}`;
+  const intPart = absStr.slice(0, absStr.length - scale);
+  const fracPart = absStr.slice(absStr.length - scale);
+  return `${neg ? "-" : ""}${intPart}.${fracPart}`;
+}
+
+test("decimal, date, and timestamp parsers handle negative numbers, padding, and precision", () => {
+  const posWords = parseDecimalToInt128Words("1234.56", 2);
+  assert.equal(decodeInt128WordsToString(posWords, 2), "1234.56");
+
+  const negWords = parseDecimalToInt128Words("-9876543210.99", 2);
+  assert.equal(decodeInt128WordsToString(negWords, 2), "-9876543210.99");
+
+  const zeroWords = parseDecimalToInt128Words("0", 4);
+  assert.equal(decodeInt128WordsToString(zeroWords, 4), "0.0000");
+
+  const sciWords = parseDecimalToInt128Words("-1.5e2", 2);
+  assert.equal(decodeInt128WordsToString(sciWords, 2), "-150.00");
+
+  assert.equal(parseDecimalToInt128Words(null, 2), null);
+
+  assert.equal(parseDateToDays("1970-01-01"), 0);
+  assert.equal(parseDateToDays("2026-12-03"), 20790);
+  assert.equal(parseDateToDays(null), null);
+
+  assert.equal(
+    parseTimestampToMicros("2026-12-03 14:15:16.123456"),
+    BigInt(Date.UTC(2026, 11, 3, 14, 15, 16)) * 1000n + 123456n
+  );
+  assert.equal(parseTimestampToMicros(null), null);
+});
+
+test("ParquetExporter streams multi-batch typed rows to disk and round-trips cleanly", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dripdb-mcp-pq-"));
+  const outPath = path.join(tmpDir, "multi-batch.parquet");
+
+  const columns = [
+    { name: "flag", sourceType: "BOOL", logicalType: "bool" },
+    { name: "i32", sourceType: "INT4", logicalType: "int32" },
+    { name: "i64", sourceType: "INT8", logicalType: "int64" },
+    { name: "u64", sourceType: "BIGINT UNSIGNED", logicalType: "uint64" },
+    { name: "f64", sourceType: "DOUBLE", logicalType: "float64" },
+    {
+      name: "amount",
+      sourceType: "DECIMAL",
+      logicalType: "decimal",
+      precision: 18,
+      scale: 2,
+    },
+    { name: "dt", sourceType: "DATE", logicalType: "date" },
+    { name: "ts", sourceType: "TIMESTAMP", logicalType: "timestamp" },
+    { name: "blob", sourceType: "BYTEA", logicalType: "binary" },
+    { name: "code", sourceType: "VARCHAR", logicalType: "utf8" },
+  ];
+
+  const rows = [
+    [
+      true,
+      42,
+      "9007199254740993",
+      "18446744073709551610",
+      3.5,
+      "1234.56",
+      "2026-12-03",
+      "2026-12-03 10:20:30.123456",
+      Buffer.from([0xde, 0xad, 0xbe, 0xef]),
+      "00123",
+    ],
+    [
+      false,
+      -7,
+      "-9007199254740993",
+      "0",
+      -0.25,
+      "-9876543210.99",
+      "1970-01-01",
+      "1970-01-01 00:00:00.000001",
+      Buffer.from("hi"),
+      "line1\nline2,quoted",
+    ],
+    [null, null, null, null, null, null, null, null, null, null],
+    [
+      true,
+      0,
+      "1",
+      "99",
+      0,
+      "0.00",
+      "2025-01-15",
+      "2025-01-15 23:59:59",
+      Buffer.from([0x00, 0x01]),
+      "0000",
+    ],
+    [
+      false,
+      100,
+      "-1",
+      "42",
+      12.75,
+      "-0.05",
+      "2024-02-29",
+      "2024-02-29 12:00:00",
+      Buffer.from([0xff]),
+      "final",
+    ],
+  ];
+
+  const exporter = createRowExporter("parquet", outPath, columns, { batchSize: 2 });
+  for (const r of rows) {
+    await exporter.writeRow(r);
+  }
+  await exporter.finish();
+
+  const table = readParquetFile(outPath);
+  assert.equal(table.numRows, 5);
+  assert.equal(table.schema.fields.length, columns.length);
+
+  const flagCol = table.getChild("flag");
+  const i32Col = table.getChild("i32");
+  const i64Col = table.getChild("i64");
+  const u64Col = table.getChild("u64");
+  const f64Col = table.getChild("f64");
+  const amountCol = table.getChild("amount");
+  const dtCol = table.getChild("dt");
+  const blobCol = table.getChild("blob");
+  const codeCol = table.getChild("code");
+
+  assert.equal(flagCol.get(0), true);
+  assert.equal(flagCol.get(1), false);
+  assert.equal(flagCol.get(2), null);
+
+  assert.equal(i32Col.get(0), 42);
+  assert.equal(i32Col.get(1), -7);
+
+  assert.equal(i64Col.get(0), 9007199254740993n);
+  assert.equal(i64Col.get(1), -9007199254740993n);
+  assert.equal(u64Col.get(0), 18446744073709551610n);
+
+  assert.equal(f64Col.get(0), 3.5);
+  assert.equal(f64Col.get(1), -0.25);
+
+  assert.equal(decodeInt128WordsToString(amountCol.get(0), 2), "1234.56");
+  assert.equal(decodeInt128WordsToString(amountCol.get(1), 2), "-9876543210.99");
+  assert.equal(amountCol.get(2), null);
+  assert.equal(decodeInt128WordsToString(amountCol.get(4), 2), "-0.05");
+
+  assert.equal(dtCol.get(0), Date.UTC(2026, 11, 3));
+  assert.equal(dtCol.get(1) instanceof Date ? dtCol.get(1).getTime() : dtCol.get(1), 0);
+
+  const tsCol = table.getChild("ts");
+  assert.equal(
+    tsCol.get(0),
+    Date.UTC(2026, 11, 3, 10, 20, 30) + 123.456
+  );
+  assert.equal(tsCol.get(2), null);
+
+  assert.deepEqual(Array.from(blobCol.get(0)), [0xde, 0xad, 0xbe, 0xef]);
+
+  // Leading-zero string & embedded newline/comma are preserved identically
+  assert.equal(codeCol.get(0), "00123");
+  assert.equal(codeCol.get(1), "line1\nline2,quoted");
+  assert.equal(codeCol.get(3), "0000");
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("ParquetExporter writes valid empty Parquet file preserving schema for 0-row queries", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dripdb-mcp-pq0-"));
+  const outPath = path.join(tmpDir, "empty.parquet");
+
+  const exporter = createRowExporter("parquet", outPath, [
+    { name: "id", sourceType: "INT", logicalType: "int32" },
+    { name: "label", sourceType: "VARCHAR", logicalType: "utf8" },
+  ]);
+  await exporter.finish();
+
+  const table = readParquetFile(outPath);
+  assert.equal(table.numRows, 0);
+  assert.deepEqual(
+    table.schema.fields.map((f) => f.name),
+    ["id", "label"]
+  );
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

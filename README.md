@@ -39,7 +39,7 @@ DripDB (SecretStorage)
 - **`describe_table`**: Inspects column names, data types, nullability, and key/index hints (`readOnlyHint: true`).
 - **`explain_query`**: Runs `EXPLAIN` for query plan inspection before executing expensive queries (`readOnlyHint: true`).
 - **`run_query`**: Executes read-only SQL previews with hard row/byte caps (`maxPreviewRows`, `maxPayloadBytes`, `maxCellBytes`) and `truncated` metadata.
-- **`export_query`**: Streams query results into an allowlisted workspace folder (`dripdbMcp.exportDirectory`), returning only the file path, schema, row count, and a 5-row sample. Supports `csv` (default) and `tsv` streaming today, with lazy-loaded `parquet` (`apache-arrow` + `parquet-wasm`) planned for DuckDB / DripView / DripGrep analytics workflows.
+- **`export_query`**: Streams query results into an allowlisted workspace folder (`dripdbMcp.exportDirectory`), returning only the file path, schema, row count, and a 5-row sample. Supports `csv` (default), `tsv`, and lazy-loaded `parquet` (`apache-arrow` + `parquet-wasm`, loaded on demand only when Parquet is requested) so exported `.parquet` dumps open in one click in **DripView**, are searchable by **DripGrep**, and preserve exact database types for **DuckDB** MCP / Polars / R workflows.
 
 ### Guardrails
 
