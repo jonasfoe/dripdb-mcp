@@ -39,6 +39,7 @@ function makeTestConfig(exportDir, overrides = {}) {
       explain_query: "off",
       run_query: "review_results",
       export_query: "confirm_before",
+      execute_write: "off",
     },
     queryTimeoutMs: 5000,
     maxPreviewRows: 50,
@@ -123,6 +124,16 @@ function makeMockAdapter() {
         truncated: false,
         sampleRows: [[1, "007"]],
         executionMs: 3,
+      };
+    },
+    async executeWrite(sql, dryRun) {
+      calls.push(`executeWrite:${dryRun}:${sql}`);
+      return {
+        affectedRows: 1,
+        insertId: "7",
+        dryRun,
+        committed: !dryRun,
+        executionMs: 2,
       };
     },
     async close() {},
@@ -283,5 +294,76 @@ test("MCP protocol: hides off tools, enforces requireReason, fails closed, and h
 
   await noElicitClient.close();
   await noElicitServer.close();
+
+  // 3. Opt-in execute_write: confirm_before uses default:false, blocks when declined/false, executes dry_run on accept
+  const writeConfig = makeTestConfig(tmpDir, {
+    toolPolicies: {
+      list_tables: "allow",
+      describe_table: "allow",
+      explain_query: "off",
+      run_query: "confirm_before",
+      export_query: "confirm_before",
+      execute_write: "confirm_before",
+    },
+  });
+  const writePrompts = [];
+  const writeDecisions = [];
+  const writeServer = createDripDbMcpServer(writeConfig, adapter);
+  const writeClient = new Client(
+    { name: "write-client", version: "1.0.0" },
+    { capabilities: { elicitation: {} } }
+  );
+  writeClient.setRequestHandler(ElicitRequestSchema, async (req) => {
+    writePrompts.push(req.params);
+    return (
+      writeDecisions.shift() ?? { action: "accept", content: { approve: false } }
+    );
+  });
+  const [wc, ws] = InMemoryTransport.createLinkedPair();
+  await Promise.all([writeServer.connect(ws), writeClient.connect(wc)]);
+
+  const writeTools = await writeClient.listTools();
+  assert.equal(
+    writeTools.tools.some((t) => t.name === "execute_write"),
+    true
+  );
+
+  // If user hits accept without flipping default=false approve checkbox, write is blocked
+  const callsBeforeWrite = adapter.calls.length;
+  writeDecisions.push({ action: "accept", content: { approve: false } });
+  const unapprovedWrite = await writeClient.callTool({
+    name: "execute_write",
+    arguments: {
+      sql: "INSERT INTO items VALUES (1)",
+      dry_run: false,
+      reason: "Seed sample item",
+    },
+  });
+  assert.equal(unapprovedWrite.isError, true);
+  assert.equal(adapter.calls.length, callsBeforeWrite);
+  assert.equal(
+    writePrompts[0].requestedSchema.properties.approve.default,
+    false
+  );
+  assert.match(writePrompts[0].message, /WILL COMMIT/);
+
+  // With approve: true and dry_run: true, adapter executes dry run cleanly
+  writeDecisions.push({ action: "accept", content: { approve: true } });
+  const dryWrite = await writeClient.callTool({
+    name: "execute_write",
+    arguments: {
+      sql: "INSERT INTO items VALUES (1)",
+      dry_run: true,
+      reason: "Dry-run sample insert",
+    },
+  });
+  assert.equal(dryWrite.isError, undefined);
+  assert.match(writePrompts[1].message, /DRY RUN/);
+  const dryPayload = JSON.parse(dryWrite.content[0].text);
+  assert.equal(dryPayload.dryRun, true);
+  assert.equal(dryPayload.committed, false);
+
+  await writeClient.close();
+  await writeServer.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

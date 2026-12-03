@@ -171,3 +171,154 @@ export function truncateUtf8String(text: string, maxBytes: number): string {
   }
   return `${out}${suffix}`;
 }
+
+interface SqlToken {
+  kind: "word" | "semi" | "other";
+  value?: string;
+}
+
+function tokenizeSql(sql: string): SqlToken[] {
+  const tokens: SqlToken[] = [];
+  const len = sql.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = sql[i];
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+
+    // Line comments: -- ... or # ...
+    if ((ch === "-" && sql[i + 1] === "-") || ch === "#") {
+      i += ch === "#" ? 1 : 2;
+      while (i < len && sql[i] !== "\n" && sql[i] !== "\r") {
+        i += 1;
+      }
+      continue;
+    }
+
+    // Block comment: /* ... */
+    if (ch === "/" && sql[i + 1] === "*") {
+      i += 2;
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === "*" && sql[i + 1] === "/") {
+          i += 2;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) {
+        throw new Error("Unterminated SQL block comment.");
+      }
+      continue;
+    }
+
+    // Quoted strings / identifiers: '...', "...", `...`
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      i += 1;
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === "\\" && quote !== "`" && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === quote) {
+          if (sql[i + 1] === quote) {
+            i += 2;
+          } else {
+            i += 1;
+            closed = true;
+            break;
+          }
+        } else {
+          i += 1;
+        }
+      }
+      if (!closed) {
+        throw new Error(`Unterminated SQL ${quote} literal.`);
+      }
+      tokens.push({ kind: "other" });
+      continue;
+    }
+
+    // PostgreSQL dollar-quoted string: $tag$...$tag$
+    if (ch === "$") {
+      const tagMatch = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i));
+      if (tagMatch) {
+        const tag = tagMatch[0];
+        const endIdx = sql.indexOf(tag, i + tag.length);
+        if (endIdx < 0) {
+          throw new Error(`Unterminated PostgreSQL dollar-quoted string (${tag}).`);
+        }
+        i = endIdx + tag.length;
+        tokens.push({ kind: "other" });
+        continue;
+      }
+    }
+
+    if (ch === ";") {
+      tokens.push({ kind: "semi" });
+      i += 1;
+      continue;
+    }
+
+    if (/[A-Za-z_]/.test(ch)) {
+      let end = i + 1;
+      while (end < len && /[A-Za-z0-9_$]/.test(sql[end])) {
+        end += 1;
+      }
+      tokens.push({ kind: "word", value: sql.slice(i, end).toUpperCase() });
+      i = end;
+      continue;
+    }
+
+    i += 1;
+    tokens.push({ kind: "other" });
+  }
+
+  return tokens;
+}
+
+/**
+ * Enforce that `sql` contains exactly one SQL statement (at most one trailing semicolon).
+ */
+export function assertSingleSqlStatement(sql: string): void {
+  const tokens = tokenizeSql(sql);
+  if (tokens.length === 0) {
+    throw new Error("SQL statement must not be empty.");
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].kind === "semi" && i < tokens.length - 1) {
+      throw new Error("Multiple SQL statements are not permitted in a single call.");
+    }
+  }
+  if (tokens.length === 1 && tokens[0].kind === "semi") {
+    throw new Error("SQL statement must not be empty.");
+  }
+}
+
+const DDL_KEYWORDS = new Set([
+  "CREATE",
+  "ALTER",
+  "DROP",
+  "TRUNCATE",
+  "RENAME",
+  "LOCK",
+  "UNLOCK",
+  "GRANT",
+  "REVOKE",
+]);
+
+export function isDdlSqlStatement(sql: string): boolean {
+  const tokens = tokenizeSql(sql);
+  const first = tokens[0];
+  return (
+    first?.kind === "word" &&
+    typeof first.value === "string" &&
+    DDL_KEYWORDS.has(first.value)
+  );
+}

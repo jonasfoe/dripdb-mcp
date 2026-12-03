@@ -7,11 +7,12 @@ import type {
   McpServerEnvConfig,
   QueryPreviewResult,
   TableSummary,
+  WriteResult,
 } from "../../types";
 import { logStderr } from "../config";
 import { createRowExporter } from "../exporters";
 import type { ExportColumnMeta, RowExporter } from "../exporters/types";
-import { truncateCell } from "../guardrails";
+import { assertSingleSqlStatement, truncateCell } from "../guardrails";
 import type { DbAdapter } from "./adapter";
 
 // Preserve INT8 / BIGINT (OID 20) as exact string rather than lossy JS number.
@@ -524,6 +525,72 @@ export class PostgresAdapter implements DbAdapter {
       });
     } finally {
       await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+  }
+
+  public async executeWrite(
+    sql: string,
+    dryRun: boolean,
+    signal?: AbortSignal
+  ): Promise<WriteResult> {
+    assertSingleSqlStatement(sql);
+
+    const client = await this.pool.connect();
+    const start = performance.now();
+    let txFinished = false;
+
+    try {
+      await client.query("BEGIN");
+      await client.query(`SET LOCAL statement_timeout = ${this.config.queryTimeoutMs}`);
+      const res = await this.withAbortHandler(client, signal, () =>
+        client.query<unknown[]>({
+          text: sql,
+          rowMode: "array",
+        })
+      );
+
+      if (dryRun) {
+        await client.query("ROLLBACK");
+        txFinished = true;
+      } else {
+        await client.query("COMMIT");
+        txFinished = true;
+      }
+
+      const executionMs = Math.round(performance.now() - start);
+      const rawRows = Array.isArray(res.rows) ? res.rows : [];
+      const columns = Array.isArray(res.fields)
+        ? res.fields.map((f) => ({
+            name: f.name,
+            type: PG_OID_TYPE_NAMES[f.dataTypeID] ?? `OID(${f.dataTypeID})`,
+          }))
+        : undefined;
+
+      const cap = this.config.maxPreviewRows;
+      const returnedRows =
+        rawRows.length > 0
+          ? rawRows
+              .slice(0, cap)
+              .map((r) =>
+                Array.isArray(r)
+                  ? r.map((cell) => truncateCell(cell, this.config.maxCellBytes))
+                  : [truncateCell(r, this.config.maxCellBytes)]
+              )
+          : undefined;
+
+      return {
+        affectedRows: typeof res.rowCount === "number" ? res.rowCount : null,
+        ...(columns && columns.length > 0 ? { columns } : {}),
+        ...(returnedRows ? { returnedRows, returnedRowsTruncated: rawRows.length > cap } : {}),
+        dryRun,
+        committed: !dryRun,
+        executionMs,
+      };
+    } finally {
+      if (!txFinished) {
+        await client.query("ROLLBACK").catch(() => {});
+      }
       client.release();
     }
   }

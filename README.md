@@ -19,7 +19,8 @@
 
 - **No duplicate credential setup:** Add connections once in DripDB (`SecretStorage`); opt individual connections in/out and configure per-tool policies in the **DripDB MCP** Explorer view (or **DripDB MCP: Select Connections to Expose**).
 - **Per-connection isolation:** Registers one `McpStdioServerDefinition` per opted-in database and pushes credentials non-interactively in `resolveMcpServerDefinition` via child `env` only (never `argv` or disk).
-- **Per-tool MCP elicitation gates & `reason` requirement:** Every tool (`list_tables`, `describe_table`, `explain_query`, `run_query`, `export_query`) can be configured per connection using hard server-side MCP `elicitInput` gates (`off`, `allow`, `confirm_before`, `review_results`, `confirm_and_review` — with `export_query` strictly capped to `off`, `allow`, or `confirm_before`) plus an optional required `reason` field describing query purpose. Fails closed if the MCP client does not support elicitation.
+- **Per-tool MCP elicitation gates & `reason` requirement:** Every tool (`list_tables`, `describe_table`, `explain_query`, `run_query`, `export_query`, and opt-in `execute_write`) can be configured per connection using hard server-side MCP `elicitInput` gates (`off`, `allow`, `confirm_before`, `review_results`, `confirm_and_review` — with `export_query` and `execute_write` capped against post-execution review) plus an optional required `reason` field describing query purpose. Fails closed if the MCP client does not support elicitation.
+- **Read-only by default with opt-in writes:** `execute_write` is `off` by default (never registered unless explicitly enabled per connection or via the **Dev Read/Write** preset), enforces single-statement SQL, defaults its confirmation checkbox to `false`, and supports `dry_run=true` rollback previews.
 - **Universal `.vsix`:** Pure-JS runtime (`@modelcontextprotocol/sdk`, `mysql2`, `pg`) bundled into `dist/extension.js` and `dist/mcp-server.cjs`, running on VS Code's built-in Node runtime (`ELECTRON_RUN_AS_NODE=1`) or `node`.
 
 ## Architecture
@@ -40,6 +41,7 @@ DripDB (SecretStorage)
 - **`explain_query`**: Runs `EXPLAIN` for query plan inspection before executing expensive queries (`readOnlyHint: true`).
 - **`run_query`**: Executes read-only SQL previews with hard row/byte caps (`maxPreviewRows`, `maxPayloadBytes`, `maxCellBytes`) and `truncated` metadata.
 - **`export_query`**: Streams query results into an allowlisted workspace folder (`dripdbMcp.exportDirectory`), returning only the file path, schema, row count, and a 5-row sample. Supports `csv` (default), `tsv`, and lazy-loaded `parquet` (`apache-arrow` + `parquet-wasm`, loaded on demand only when Parquet is requested) so exported `.parquet` dumps open in one click in **DripView**, are searchable by **DripGrep**, and preserve exact database types for **DuckDB** MCP / Polars / R workflows.
+- **`execute_write` *(off by default)*:** Opt-in single-statement write/DDL tool for dev workflows, annotated `destructiveHint: true`, supporting `dry_run=true` transactional rollback (blocked on non-transactional MySQL/MariaDB DDL), defaulting its elicitation approval checkbox to `false`, and resetting pooled MySQL/MariaDB connections back to `transaction_read_only = 1` afterward.
 
 ### Guardrails
 

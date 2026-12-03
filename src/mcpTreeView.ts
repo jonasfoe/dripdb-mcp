@@ -103,9 +103,13 @@ export class DripDbMcpTreeProvider
       item.iconPath = new vscode.ThemeIcon(
         gate === "off"
           ? "circle-slash"
-          : gate === "allow"
-            ? "check"
-            : "shield"
+          : element.tool === "execute_write"
+            ? gate === "allow"
+              ? "warning"
+              : "edit"
+            : gate === "allow"
+              ? "check"
+              : "shield"
       );
       item.command = {
         command: "dripdbMcp.configureToolPolicy",

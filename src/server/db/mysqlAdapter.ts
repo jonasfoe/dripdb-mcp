@@ -6,11 +6,16 @@ import type {
   McpServerEnvConfig,
   QueryPreviewResult,
   TableSummary,
+  WriteResult,
 } from "../../types";
 import { logStderr } from "../config";
 import { createRowExporter } from "../exporters";
 import type { ExportColumnMeta, RowExporter } from "../exporters/types";
-import { truncateCell } from "../guardrails";
+import {
+  assertSingleSqlStatement,
+  isDdlSqlStatement,
+  truncateCell,
+} from "../guardrails";
 import type { DbAdapter } from "./adapter";
 
 function buildSslOption(
@@ -571,6 +576,100 @@ export class MysqlAdapter implements DbAdapter {
       });
     } finally {
       await conn.query("ROLLBACK").catch(() => {});
+      conn.release();
+    }
+  }
+
+  public async executeWrite(
+    sql: string,
+    dryRun: boolean,
+    signal?: AbortSignal
+  ): Promise<WriteResult> {
+    assertSingleSqlStatement(sql);
+    if (dryRun && isDdlSqlStatement(sql)) {
+      throw new Error(
+        "MySQL/MariaDB DDL statements (CREATE/ALTER/DROP/TRUNCATE/GRANT/REVOKE) implicitly commit and cannot be safely dry-run."
+      );
+    }
+
+    const conn = await this.pool.getConnection();
+    const start = performance.now();
+    let txFinished = false;
+
+    try {
+      await conn.query("SET SESSION transaction_read_only = 0");
+      const maria = await this.detectServerFlavor(conn);
+      try {
+        if (maria) {
+          const seconds = Math.max(1, this.config.queryTimeoutMs / 1000);
+          await conn.query(`SET SESSION max_statement_time = ${seconds}`);
+        } else {
+          await conn.query(`SET SESSION max_execution_time = ${this.config.queryTimeoutMs}`);
+        }
+      } catch (err) {
+        logStderr(
+          "warn",
+          `Could not apply server-side timeout variable for write; relying on client-side KILL QUERY: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      }
+
+      await conn.query("START TRANSACTION");
+      const [resultOrRows, fields] = await this.withTimeoutAndAbort(conn, signal, () =>
+        conn.query<mysql.ResultSetHeader | mysql.RowDataPacket[]>({
+          sql,
+          rowsAsArray: true,
+        })
+      );
+
+      if (dryRun) {
+        await conn.query("ROLLBACK");
+        txFinished = true;
+      } else {
+        await conn.query("COMMIT");
+        txFinished = true;
+      }
+
+      const executionMs = Math.round(performance.now() - start);
+      if (Array.isArray(resultOrRows)) {
+        const rawRows = resultOrRows as unknown as unknown[][];
+        const cap = this.config.maxPreviewRows;
+        const sliced = rawRows.slice(0, cap);
+        const returnedRows = sliced.map((r) =>
+          Array.isArray(r)
+            ? r.map((cell) => truncateCell(cell, this.config.maxCellBytes))
+            : [truncateCell(r, this.config.maxCellBytes)]
+        );
+        return {
+          affectedRows: rawRows.length,
+          columns: extractColumns(fields),
+          returnedRows,
+          returnedRowsTruncated: rawRows.length > cap,
+          dryRun,
+          committed: !dryRun,
+          executionMs,
+        };
+      }
+
+      const header = resultOrRows as mysql.ResultSetHeader;
+      const insertId =
+        header.insertId !== undefined && header.insertId !== null && Number(header.insertId) !== 0
+          ? String(header.insertId)
+          : null;
+      return {
+        affectedRows:
+          typeof header.affectedRows === "number" ? header.affectedRows : null,
+        insertId,
+        dryRun,
+        committed: !dryRun,
+        executionMs,
+      };
+    } finally {
+      if (!txFinished) {
+        await conn.query("ROLLBACK").catch(() => {});
+      }
+      await conn.query("SET SESSION transaction_read_only = 1").catch(() => {});
       conn.release();
     }
   }

@@ -97,6 +97,27 @@ test(
       assert.equal(decodeInt128WordsToString(tbl.getChild("amount").get(1), 2), "-9876543210.99");
       assert.equal(tbl.getChild("code").get(0), "00123");
       assert.equal(tbl.getChild("note").get(1), null);
+
+      await assert.rejects(
+        () => adapter.executeWrite("INSERT INTO typed_events VALUES (1,1,1,'a','2026-01-01','2026-01-01 00:00:00',NULL,NULL); DROP TABLE typed_events", false),
+        /Multiple SQL statements/i
+      );
+      const dryWrite = await adapter.executeWrite(
+        "INSERT INTO typed_events (id, big_id, amount, code, event_date, created_at, payload, note) VALUES (99, 1, 1.00, 'dry', '2026-01-01', '2026-01-01 00:00:00', NULL, 'dry')",
+        true
+      );
+      assert.equal(dryWrite.dryRun, true);
+      assert.equal(dryWrite.committed, false);
+      const afterDry = await adapter.runQuery("SELECT COUNT(*) FROM typed_events", 10);
+      assert.equal(Number(afterDry.rows[0][0]), 2);
+
+      const committedWrite = await adapter.executeWrite(
+        "INSERT INTO typed_events (id, big_id, amount, code, event_date, created_at, payload, note) VALUES (100, 1, 1.00, 'live', '2026-01-01', '2026-01-01 00:00:00', NULL, 'live')",
+        false
+      );
+      assert.equal(committedWrite.committed, true);
+      assert.equal(committedWrite.affectedRows, 1);
+      await adapter.executeWrite("DELETE FROM typed_events WHERE id = 100", false);
     } finally {
       await adapter.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -171,6 +192,28 @@ test(
       assert.equal(decodeInt128WordsToString(tbl.getChild("amount").get(1), 2), "-9876543210.99");
       assert.equal(tbl.getChild("code").get(0), "00123");
       assert.equal(tbl.getChild("note").get(1), null);
+
+      await assert.rejects(
+        () => adapter.executeWrite("INSERT INTO typed_events VALUES (1,1,1,'a','2026-01-01','2026-01-01 00:00:00',NULL,NULL); DROP TABLE typed_events", false),
+        /Multiple SQL statements/i
+      );
+      const dryWrite = await adapter.executeWrite(
+        "INSERT INTO typed_events (id, big_id, amount, code, event_date, created_at, payload, note) VALUES (99, 1, 1.00, 'dry', '2026-01-01', '2026-01-01 00:00:00', NULL, 'dry')",
+        true
+      );
+      assert.equal(dryWrite.dryRun, true);
+      assert.equal(dryWrite.committed, false);
+      const afterDry = await adapter.runQuery("SELECT COUNT(*) FROM typed_events", 10);
+      assert.equal(Number(afterDry.rows[0][0]), 2);
+
+      const committedWrite = await adapter.executeWrite(
+        "INSERT INTO typed_events (id, big_id, amount, code, event_date, created_at, payload, note) VALUES (100, 1, 1.00, 'live', '2026-01-01', '2026-01-01 00:00:00', NULL, 'live') RETURNING id",
+        false
+      );
+      assert.equal(committedWrite.committed, true);
+      assert.equal(committedWrite.affectedRows, 1);
+      assert.deepEqual(committedWrite.returnedRows, [[100]]);
+      await adapter.executeWrite("DELETE FROM typed_events WHERE id = 100", false);
     } finally {
       await adapter.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

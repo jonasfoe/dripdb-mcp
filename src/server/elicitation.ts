@@ -94,7 +94,8 @@ export async function requestUserConfirmation(
   client: ElicitationClientLike,
   toolName: McpToolName,
   message: string,
-  approveTitle: string
+  approveTitle: string,
+  defaultApprove = true
 ): Promise<{ approved: boolean; action: "accept" | "decline" | "cancel" }> {
   assertElicitationSupported(client, toolName);
   const res = await client.elicitInput({
@@ -106,7 +107,7 @@ export async function requestUserConfirmation(
         approve: {
           type: "boolean",
           title: approveTitle,
-          default: true,
+          default: defaultApprove,
         },
       },
       required: ["approve"],
@@ -127,6 +128,7 @@ export async function executeWithPolicy<T>(opts: {
   beforeMessage: string;
   execute: () => Promise<T>;
   formatReviewMessage: (result: T) => string;
+  defaultApprove?: boolean;
 }): Promise<PolicyOutcome<T>> {
   if (opts.policy === "off") {
     return {
@@ -143,7 +145,8 @@ export async function executeWithPolicy<T>(opts: {
       opts.client,
       opts.toolName,
       opts.beforeMessage,
-      `Approve executing ${opts.toolName}`
+      `Approve executing ${opts.toolName}`,
+      opts.defaultApprove ?? true
     );
     if (!pre.approved) {
       return {
@@ -164,7 +167,8 @@ export async function executeWithPolicy<T>(opts: {
       opts.client,
       opts.toolName,
       reviewMsg,
-      `Share ${opts.toolName} results with assistant`
+      `Share ${opts.toolName} results with assistant`,
+      opts.defaultApprove ?? true
     );
     if (!post.approved) {
       return {

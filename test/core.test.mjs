@@ -12,6 +12,7 @@ const rootDir = path.resolve(__dirname, "..");
 const require = createRequire(import.meta.url);
 const {
   ALLOWED_POLICIES_BY_TOOL,
+  assertSingleSqlStatement,
   buildBaseServerEnv,
   buildServerLabel,
   computePolicyVersionSuffix,
@@ -23,6 +24,7 @@ const {
   formatDelimitedRow,
   formatResultReviewMessage,
   injectCredentialsIntoEnv,
+  isDdlSqlStatement,
   loadConfigFromEnv,
   parseToolPolicies,
   receiveConnectionParams,
@@ -31,6 +33,7 @@ const {
   resolveNodeLaunchCommand,
   sanitizeToolPolicy,
   SelectionStore,
+  summarizeToolPolicies,
   TokenBucketRateLimiter,
   truncateCell,
 } = require(path.join(rootDir, "dist", "core.cjs"));
@@ -104,22 +107,64 @@ test("SelectionStore manages per-connection policies, presets, legacy migration,
   assert.deepEqual(store.listEnabledIds(), ["c2"]);
 });
 
-test("policy clamping forbids review_results and confirm_and_review for export_query everywhere", () => {
+test("policy clamping forbids review_results and confirm_and_review for export_query and execute_write", () => {
+  assert.equal(DEFAULT_TOOL_POLICIES.execute_write, "off");
   assert.deepEqual(ALLOWED_POLICIES_BY_TOOL.export_query, [
     "off",
     "allow",
     "confirm_before",
+  ]);
+  assert.deepEqual(ALLOWED_POLICIES_BY_TOOL.execute_write, [
+    "off",
+    "confirm_before",
+    "allow",
   ]);
   assert.equal(sanitizeToolPolicy("export_query", "review_results"), "confirm_before");
   assert.equal(
     sanitizeToolPolicy("export_query", "confirm_and_review"),
     "confirm_before"
   );
+  assert.equal(sanitizeToolPolicy("execute_write", "review_results"), "confirm_before");
+  assert.equal(
+    sanitizeToolPolicy("execute_write", "confirm_and_review"),
+    "confirm_before"
+  );
   const parsed = parseToolPolicies(
-    JSON.stringify({ run_query: "review_results", export_query: "review_results" })
+    JSON.stringify({
+      run_query: "review_results",
+      export_query: "review_results",
+      execute_write: "review_results",
+    })
   );
   assert.equal(parsed.run_query, "review_results");
   assert.equal(parsed.export_query, "confirm_before");
+  assert.equal(parsed.execute_write, "confirm_before");
+  assert.equal(
+    summarizeToolPolicies({ ...DEFAULT_TOOL_POLICIES, execute_write: "confirm_before" }),
+    "Dev Read/Write"
+  );
+});
+
+test("assertSingleSqlStatement and isDdlSqlStatement enforce single-statement and DDL checks", () => {
+  assert.doesNotThrow(() => assertSingleSqlStatement("INSERT INTO t (a) VALUES ('x;y');"));
+  assert.doesNotThrow(() =>
+    assertSingleSqlStatement("-- leading comment\nUPDATE t SET body = $tag$a;b$tag$ WHERE id = 1")
+  );
+  assert.throws(() => assertSingleSqlStatement("   ;  "), /empty/i);
+  assert.throws(
+    () => assertSingleSqlStatement("INSERT INTO t VALUES (1); DROP TABLE t"),
+    /Multiple SQL statements/i
+  );
+  assert.throws(
+    () => assertSingleSqlStatement("SELECT 'unterminated"),
+    /Unterminated/i
+  );
+
+  assert.equal(isDdlSqlStatement("/* c */ CREATE TABLE foo (id INT)"), true);
+  assert.equal(isDdlSqlStatement("ALTER TABLE foo ADD COLUMN x INT"), true);
+  assert.equal(isDdlSqlStatement("DROP TABLE foo"), true);
+  assert.equal(isDdlSqlStatement("INSERT INTO foo VALUES (1)"), false);
+  assert.equal(isDdlSqlStatement("UPDATE foo SET x = 1"), false);
 });
 
 test("executeWithPolicy enforces fail-closed elicitation for confirm_before, review_results, and confirm_and_review", async () => {

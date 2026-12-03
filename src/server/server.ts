@@ -418,5 +418,63 @@ export function createDripDbMcpServer(
     );
   }
 
+  if (config.toolPolicies.execute_write !== "off") {
+    server.registerTool(
+      "execute_write",
+      {
+        title: "Execute Single Write Statement",
+        description:
+          `Execute a single write/DDL SQL statement against "${config.connectionName}" (${config.dialect}) inside a transaction. Supports dry_run=true to execute inside a transaction and ROLLBACK (rejected for non-transactional MySQL/MariaDB DDL). Disabled by default; requires explicit opt-in per connection.`,
+        inputSchema: {
+          sql: z.string().min(1).describe("Single SQL write or DDL statement to execute."),
+          dry_run: z
+            .boolean()
+            .default(false)
+            .describe("If true, runs inside a transaction and rolls back instead of committing."),
+          reason: reasonSchema,
+        },
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: true,
+          idempotentHint: false,
+          openWorldHint: false,
+        },
+      },
+      async ({ sql, dry_run, reason }, extra) => {
+        try {
+          // execute_write strictly permits only off | confirm_before | allow, with defaultApprove=false.
+          const outcome = await executeWithPolicy({
+            client: server.server,
+            toolName: "execute_write",
+            policy: config.toolPolicies.execute_write,
+            defaultApprove: false,
+            beforeMessage: formatBeforeExecutionMessage({
+              toolName: "execute_write",
+              connectionName: config.connectionName,
+              dialect: config.dialect,
+              reason,
+              detailLines: [
+                dry_run
+                  ? "Mode: WRITE OPERATION (DRY RUN — will ROLLBACK)"
+                  : "Mode: WRITE OPERATION (WILL COMMIT)",
+                `Database: ${config.database}`,
+              ],
+              sql,
+            }),
+            execute: () =>
+              runGuarded(extra.signal, () =>
+                adapter.executeWrite(sql, dry_run, extra.signal)
+              ),
+            formatReviewMessage: () => "",
+          });
+          if (outcome.declined) return errorContent(outcome.message);
+          return jsonContent(outcome.result);
+        } catch (err) {
+          return errorContent(formatErrorMessage(err));
+        }
+      }
+    );
+  }
+
   return server;
 }

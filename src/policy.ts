@@ -6,6 +6,7 @@ import type {
   McpToolName,
   ToolGatePolicy,
   ToolPresetId,
+  WriteToolGatePolicy,
 } from "./types";
 
 export const ALL_TOOL_NAMES: readonly McpToolName[] = [
@@ -14,6 +15,7 @@ export const ALL_TOOL_NAMES: readonly McpToolName[] = [
   "explain_query",
   "run_query",
   "export_query",
+  "execute_write",
 ] as const;
 
 export const TOOL_LABELS: Record<McpToolName, string> = {
@@ -22,6 +24,7 @@ export const TOOL_LABELS: Record<McpToolName, string> = {
   explain_query: "explain_query",
   run_query: "run_query",
   export_query: "export_query",
+  execute_write: "execute_write",
 };
 
 const STANDARD_POLICIES: readonly ToolGatePolicy[] = [
@@ -38,18 +41,26 @@ const EXPORT_POLICIES: readonly ExportToolGatePolicy[] = [
   "confirm_before",
 ] as const;
 
+const WRITE_POLICIES: readonly WriteToolGatePolicy[] = [
+  "off",
+  "confirm_before",
+  "allow",
+] as const;
+
 export const ALLOWED_POLICIES_BY_TOOL: {
   list_tables: readonly ToolGatePolicy[];
   describe_table: readonly ToolGatePolicy[];
   explain_query: readonly ToolGatePolicy[];
   run_query: readonly ToolGatePolicy[];
   export_query: readonly ExportToolGatePolicy[];
+  execute_write: readonly WriteToolGatePolicy[];
 } = {
   list_tables: STANDARD_POLICIES,
   describe_table: STANDARD_POLICIES,
   explain_query: STANDARD_POLICIES,
   run_query: STANDARD_POLICIES,
   export_query: EXPORT_POLICIES,
+  execute_write: WRITE_POLICIES,
 };
 
 export const DEFAULT_TOOL_POLICIES: ConnectionToolPolicies = {
@@ -58,6 +69,7 @@ export const DEFAULT_TOOL_POLICIES: ConnectionToolPolicies = {
   explain_query: "allow",
   run_query: "confirm_before",
   export_query: "confirm_before",
+  execute_write: "off",
 };
 
 export interface ToolPresetDefinition {
@@ -71,49 +83,66 @@ export const TOOL_PRESETS: Record<ToolPresetId, ToolPresetDefinition> = {
   safe_read: {
     id: "safe_read",
     label: "Safe Read (Confirm Query & Export)",
-    description: "Schema/explain allowed; confirm_before on run_query and export_query",
+    description: "Schema/explain allowed; confirm_before on run_query and export_query; writes off",
     tools: {
       list_tables: "allow",
       describe_table: "allow",
       explain_query: "allow",
       run_query: "confirm_before",
       export_query: "confirm_before",
+      execute_write: "off",
     },
   },
   review_results: {
     id: "review_results",
     label: "Review Query Results Before Sharing",
-    description: "Schema/explain allowed; review_results on run_query; confirm_before on export_query",
+    description: "Schema/explain allowed; review_results on run_query; confirm_before on export_query; writes off",
     tools: {
       list_tables: "allow",
       describe_table: "allow",
       explain_query: "allow",
       run_query: "review_results",
       export_query: "confirm_before",
+      execute_write: "off",
     },
   },
   schema_only: {
     id: "schema_only",
     label: "Schema Only",
-    description: "list_tables, describe_table, explain_query allowed; run_query and export_query off",
+    description: "list_tables, describe_table, explain_query allowed; run_query, export_query, and writes off",
     tools: {
       list_tables: "allow",
       describe_table: "allow",
       explain_query: "allow",
       run_query: "off",
       export_query: "off",
+      execute_write: "off",
     },
   },
   unrestricted_read: {
     id: "unrestricted_read",
     label: "Unrestricted Read-Only",
-    description: "All 5 read-only tools allowed without server-side elicitation prompts",
+    description: "All 5 read-only tools allowed without server-side elicitation prompts; writes off",
     tools: {
       list_tables: "allow",
       describe_table: "allow",
       explain_query: "allow",
       run_query: "allow",
       export_query: "allow",
+      execute_write: "off",
+    },
+  },
+  dev_read_write: {
+    id: "dev_read_write",
+    label: "Dev Read/Write (Confirm Writes)",
+    description: "Schema/explain allowed; confirm_before on run_query, export_query, and execute_write",
+    tools: {
+      list_tables: "allow",
+      describe_table: "allow",
+      explain_query: "allow",
+      run_query: "confirm_before",
+      export_query: "confirm_before",
+      execute_write: "confirm_before",
     },
   },
 };
@@ -131,15 +160,15 @@ export function createDefaultConnectionPolicy(
 
 /**
  * Clamp and validate a policy value for a given tool.
- * `export_query` strictly forbids `review_results` and `confirm_and_review`,
- * coercing any such input to `confirm_before`.
+ * `export_query` and `execute_write` strictly forbid `review_results` and
+ * `confirm_and_review`, coercing any such input to `confirm_before`.
  */
 export function sanitizeToolPolicy<T extends McpToolName>(
   tool: T,
   raw: unknown,
   fallback: ConnectionToolPolicies[T] = DEFAULT_TOOL_POLICIES[tool]
 ): ConnectionToolPolicies[T] {
-  if (tool === "export_query") {
+  if (tool === "export_query" || tool === "execute_write") {
     if (raw === "off" || raw === "allow" || raw === "confirm_before") {
       return raw as ConnectionToolPolicies[T];
     }
@@ -185,6 +214,11 @@ export function sanitizeToolPolicies(
       obj.export_query,
       fallback.export_query
     ),
+    execute_write: sanitizeToolPolicy(
+      "execute_write",
+      obj.execute_write,
+      fallback.execute_write
+    ),
   };
 }
 
@@ -221,7 +255,13 @@ export function formatPolicyLabel(policy: ToolGatePolicy): string {
   }
 }
 
-export function formatPolicyDescription(policy: ToolGatePolicy): string {
+export function formatPolicyDescription(
+  policy: ToolGatePolicy,
+  tool?: McpToolName
+): string {
+  if (tool === "execute_write" && policy === "allow") {
+    return "Executes writes without server-side confirmation (local dev only)";
+  }
   switch (policy) {
     case "off":
       return "Tool is hidden and not registered on the MCP server";
@@ -251,11 +291,13 @@ export function summarizeToolPolicies(tools: ConnectionToolPolicies): string {
           return "Schema Only";
         case "unrestricted_read":
           return "Unrestricted Read";
+        case "dev_read_write":
+          return "Dev Read/Write";
       }
     }
   }
   const activeCount = ALL_TOOL_NAMES.filter((t) => tools[t] !== "off").length;
-  return `Custom (${activeCount}/5 tools)`;
+  return `Custom (${activeCount}/${ALL_TOOL_NAMES.length} tools)`;
 }
 
 export function computePolicyVersionSuffix(policy: ConnectionMcpPolicy): string {

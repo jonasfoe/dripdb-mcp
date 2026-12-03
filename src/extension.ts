@@ -322,7 +322,7 @@ export async function activate(
       const picked = await vscode.window.showQuickPick(
         allowed.map((policy) => ({
           label: `${policy === current ? "$(check) " : ""}${formatPolicyLabel(policy)}`,
-          description: formatPolicyDescription(policy),
+          description: formatPolicyDescription(policy, node.tool),
           policy,
         })),
         {
@@ -330,7 +330,9 @@ export async function activate(
           placeHolder:
             node.tool === "export_query"
               ? "Select policy for export_query (only off, allow, or confirm_before)"
-              : `Select elicitation policy for ${node.tool}`,
+              : node.tool === "execute_write"
+                ? "Select policy for execute_write (off, confirm_before, or allow)"
+                : `Select elicitation policy for ${node.tool}`,
         }
       );
       if (!picked) return;

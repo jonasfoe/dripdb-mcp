@@ -11,7 +11,8 @@ export type McpToolName =
   | "describe_table"
   | "explain_query"
   | "run_query"
-  | "export_query";
+  | "export_query"
+  | "execute_write";
 
 export type ToolGatePolicy =
   | "off"
@@ -22,19 +23,23 @@ export type ToolGatePolicy =
 
 export type ExportToolGatePolicy = "off" | "allow" | "confirm_before";
 
+export type WriteToolGatePolicy = "off" | "allow" | "confirm_before";
+
 export interface ConnectionToolPolicies {
   list_tables: ToolGatePolicy;
   describe_table: ToolGatePolicy;
   explain_query: ToolGatePolicy;
   run_query: ToolGatePolicy;
   export_query: ExportToolGatePolicy;
+  execute_write: WriteToolGatePolicy;
 }
 
 export type ToolPresetId =
   | "safe_read"
   | "review_results"
   | "schema_only"
-  | "unrestricted_read";
+  | "unrestricted_read"
+  | "dev_read_write";
 
 export interface ConnectionMcpPolicy {
   enabled: boolean;
@@ -145,5 +150,16 @@ export interface ExportResult {
   rowCount: number;
   truncated: boolean;
   sampleRows: unknown[][];
+  executionMs: number;
+}
+
+export interface WriteResult {
+  affectedRows: number | null;
+  insertId?: string | null;
+  columns?: Array<{ name: string; type: string }>;
+  returnedRows?: unknown[][];
+  returnedRowsTruncated?: boolean;
+  dryRun: boolean;
+  committed: boolean;
   executionMs: number;
 }

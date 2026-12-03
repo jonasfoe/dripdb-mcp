@@ -4,6 +4,7 @@ import type {
   ExportResult,
   QueryPreviewResult,
   TableSummary,
+  WriteResult,
 } from "../../types";
 
 export interface DbAdapter {
@@ -26,6 +27,11 @@ export interface DbAdapter {
     maxRows: number,
     signal?: AbortSignal
   ): Promise<ExportResult>;
+  executeWrite(
+    sql: string,
+    dryRun: boolean,
+    signal?: AbortSignal
+  ): Promise<WriteResult>;
   close(): Promise<void>;
 }
 

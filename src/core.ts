@@ -35,7 +35,9 @@ export {
   requestUserConfirmation,
 } from "./server/elicitation";
 export {
+  assertSingleSqlStatement,
   ConcurrencyLimiter,
+  isDdlSqlStatement,
   resolveExportPath,
   TokenBucketRateLimiter,
   truncateCell,
