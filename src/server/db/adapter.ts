@@ -1,0 +1,69 @@
+import type {
+  ColumnDescription,
+  ExportFormat,
+  ExportResult,
+  QueryPreviewResult,
+  TableSummary,
+} from "../../types";
+
+export interface DbAdapter {
+  listTables(signal?: AbortSignal): Promise<TableSummary[]>;
+  describeTable(
+    table: string,
+    schema?: string,
+    signal?: AbortSignal
+  ): Promise<ColumnDescription[]>;
+  explainQuery(sql: string, signal?: AbortSignal): Promise<QueryPreviewResult>;
+  runQuery(
+    sql: string,
+    maxRows: number,
+    signal?: AbortSignal
+  ): Promise<QueryPreviewResult>;
+  exportQuery(
+    sql: string,
+    format: ExportFormat,
+    outputPath: string,
+    maxRows: number,
+    signal?: AbortSignal
+  ): Promise<ExportResult>;
+  close(): Promise<void>;
+}
+
+export function formatDelimitedRow(
+  values: unknown[],
+  delimiter: "," | "\t"
+): string {
+  const cells = values.map((val) => {
+    if (val === null || val === undefined) return "";
+    let str: string;
+    if (typeof val === "string") {
+      str = val;
+    } else if (
+      typeof val === "number" ||
+      typeof val === "boolean" ||
+      typeof val === "bigint"
+    ) {
+      str = String(val);
+    } else if (val instanceof Date) {
+      str = val.toISOString();
+    } else if (Buffer.isBuffer(val)) {
+      str = `0x${val.toString("hex")}`;
+    } else {
+      try {
+        str = JSON.stringify(val);
+      } catch {
+        str = String(val);
+      }
+    }
+    if (
+      str.includes(delimiter) ||
+      str.includes('"') ||
+      str.includes("\n") ||
+      str.includes("\r")
+    ) {
+      return `"${str.replace(/"/g, '""')}"`;
+    }
+    return str;
+  });
+  return `${cells.join(delimiter)}\n`;
+}

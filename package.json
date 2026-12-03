@@ -1,0 +1,243 @@
+{
+  "name": "dripdb-mcp",
+  "displayName": "DripDB MCP — MySQL, MariaDB & PostgreSQL MCP Server",
+  "description": "Read-only MySQL, MariaDB, and PostgreSQL MCP server for VS Code Copilot reusing DripDB connections securely",
+  "version": "0.1.0",
+  "publisher": "dripgrep",
+  "license": "MIT",
+  "icon": "images/icon.png",
+  "galleryBanner": {
+    "color": "#0D1322",
+    "theme": "dark"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jonasfoe/dripdb-mcp"
+  },
+  "homepage": "https://github.com/jonasfoe/dripdb-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/jonasfoe/dripdb-mcp/issues"
+  },
+  "engines": {
+    "vscode": "^1.101.0"
+  },
+  "categories": [
+    "AI",
+    "Data Science",
+    "Other"
+  ],
+  "keywords": [
+    "mcp",
+    "mysql",
+    "mariadb",
+    "postgres",
+    "postgresql",
+    "database",
+    "dripdb",
+    "dripgrep",
+    "dripview",
+    "copilot",
+    "parquet",
+    "sql"
+  ],
+  "main": "./dist/extension.js",
+  "extensionKind": [
+    "workspace"
+  ],
+  "extensionDependencies": [
+    "dripgrep.dripdb"
+  ],
+  "activationEvents": [
+    "onView:dripdbMcp.serversView",
+    "onCommand:dripdbMcp.selectConnections",
+    "onCommand:dripdbMcp.showStatus",
+    "onCommand:dripdbMcp.addConnection"
+  ],
+  "contributes": {
+    "views": {
+      "explorer": [
+        {
+          "id": "dripdbMcp.serversView",
+          "name": "DripDB MCP"
+        }
+      ]
+    },
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "dripdbMcp.databases",
+        "label": "DripDB Databases"
+      }
+    ],
+    "commands": [
+      {
+        "command": "dripdbMcp.selectConnections",
+        "title": "DripDB MCP: Select Connections to Expose"
+      },
+      {
+        "command": "dripdbMcp.showStatus",
+        "title": "DripDB MCP: Show Exposed Connections"
+      },
+      {
+        "command": "dripdbMcp.addConnection",
+        "title": "DripDB MCP: Add Database Connection (via DripDB)",
+        "icon": "$(add)"
+      },
+      {
+        "command": "dripdbMcp.toggleConnection",
+        "title": "Toggle MCP Exposure",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "dripdbMcp.applyPreset",
+        "title": "Apply Tool Policy Preset...",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "dripdbMcp.configureToolPolicy",
+        "title": "Configure Tool Policy"
+      },
+      {
+        "command": "dripdbMcp.toggleRequireReason",
+        "title": "Toggle Require Query Reason"
+      },
+      {
+        "command": "dripdbMcp.refreshView",
+        "title": "Refresh",
+        "icon": "$(refresh)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "dripdbMcp.addConnection",
+          "when": "view == dripdbMcp.serversView",
+          "group": "navigation"
+        },
+        {
+          "command": "dripdbMcp.refreshView",
+          "when": "view == dripdbMcp.serversView",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "dripdbMcp.toggleConnection",
+          "when": "view == dripdbMcp.serversView && (viewItem == mcpConnectionEnabled || viewItem == mcpConnectionDisabled)",
+          "group": "inline"
+        },
+        {
+          "command": "dripdbMcp.applyPreset",
+          "when": "view == dripdbMcp.serversView && (viewItem == mcpConnectionEnabled || viewItem == mcpConnectionDisabled)",
+          "group": "1_actions"
+        },
+        {
+          "command": "dripdbMcp.configureToolPolicy",
+          "when": "view == dripdbMcp.serversView && viewItem == mcpTool",
+          "group": "inline"
+        },
+        {
+          "command": "dripdbMcp.toggleRequireReason",
+          "when": "view == dripdbMcp.serversView && viewItem == mcpRequireReason",
+          "group": "inline"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "DripDB MCP",
+      "properties": {
+        "dripdbMcp.nodeRuntime": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "node",
+            "custom"
+          ],
+          "default": "auto",
+          "description": "Runtime used to launch the bundled MCP stdio server ('auto' uses VS Code's built-in Node via ELECTRON_RUN_AS_NODE=1, 'node' invokes node from PATH, 'custom' uses dripdbMcp.customNodePath)."
+        },
+        "dripdbMcp.customNodePath": {
+          "type": "string",
+          "default": "",
+          "description": "Absolute path to a Node.js executable when dripdbMcp.nodeRuntime is set to 'custom'."
+        },
+        "dripdbMcp.requireQueryReason": {
+          "type": "boolean",
+          "default": true,
+          "description": "Default for new MCP connections: require agents to supply a 'reason' explaining query purpose (surfaced in elicitation prompts; toggleable per connection)."
+        },
+        "dripdbMcp.queryTimeoutMs": {
+          "type": "number",
+          "default": 15000,
+          "minimum": 1000,
+          "maximum": 300000,
+          "description": "Execution timeout in milliseconds enforced via server-side statement limits and client-side query cancellation."
+        },
+        "dripdbMcp.maxPreviewRows": {
+          "type": "number",
+          "default": 100,
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "Maximum number of rows returned inline by run_query."
+        },
+        "dripdbMcp.maxPayloadBytes": {
+          "type": "number",
+          "default": 65536,
+          "minimum": 4096,
+          "description": "Maximum total UTF-8 byte budget for inline run_query responses."
+        },
+        "dripdbMcp.maxCellBytes": {
+          "type": "number",
+          "default": 4096,
+          "minimum": 256,
+          "description": "Maximum UTF-8 bytes per cell in inline run_query responses before truncation."
+        },
+        "dripdbMcp.maxExportRows": {
+          "type": "number",
+          "default": 1000000,
+          "minimum": 1,
+          "description": "Maximum number of rows written by export_query."
+        },
+        "dripdbMcp.maxConcurrentQueries": {
+          "type": "number",
+          "default": 2,
+          "minimum": 1,
+          "maximum": 8,
+          "description": "Maximum concurrent database queries per MCP server process."
+        },
+        "dripdbMcp.maxQueriesPerMinute": {
+          "type": "number",
+          "default": 60,
+          "minimum": 1,
+          "description": "Token-bucket rate limit (queries per minute) per MCP server process."
+        },
+        "dripdbMcp.exportDirectory": {
+          "type": "string",
+          "default": ".dripdb-exports",
+          "description": "Workspace-relative (or absolute allowlisted) directory where export_query writes CSV, TSV, and Parquet dumps."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.config.js",
+    "watch": "node esbuild.config.js --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "package": "npm run build && npx --yes @vscode/vsce package",
+    "vscode:prepublish": "node esbuild.config.js --production"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "mysql2": "^3.11.4",
+    "pg": "^8.13.1",
+    "pg-query-stream": "^4.6.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/pg": "^8.11.10",
+    "@types/vscode": "^1.101.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

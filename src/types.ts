@@ -1,0 +1,149 @@
+export type DbDialect = "mysql" | "postgres";
+
+export type SslMode = "disable" | "require" | "skip-verify";
+
+export type ExportFormat = "csv" | "tsv" | "parquet";
+
+export type NodeRuntimeMode = "auto" | "node" | "custom";
+
+export type McpToolName =
+  | "list_tables"
+  | "describe_table"
+  | "explain_query"
+  | "run_query"
+  | "export_query";
+
+export type ToolGatePolicy =
+  | "off"
+  | "allow"
+  | "confirm_before"
+  | "review_results"
+  | "confirm_and_review";
+
+export type ExportToolGatePolicy = "off" | "allow" | "confirm_before";
+
+export interface ConnectionToolPolicies {
+  list_tables: ToolGatePolicy;
+  describe_table: ToolGatePolicy;
+  explain_query: ToolGatePolicy;
+  run_query: ToolGatePolicy;
+  export_query: ExportToolGatePolicy;
+}
+
+export type ToolPresetId =
+  | "safe_read"
+  | "review_results"
+  | "schema_only"
+  | "unrestricted_read";
+
+export interface ConnectionMcpPolicy {
+  enabled: boolean;
+  requireReason: boolean;
+  tools: ConnectionToolPolicies;
+}
+
+export interface DripDbConnectionSummary {
+  id: string;
+  uri: string;
+  name: string;
+  detail: string;
+  format: DbDialect;
+  defaultEnabled: boolean;
+}
+
+export interface DbConnectionParams {
+  id: string;
+  name: string;
+  dialect: DbDialect;
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  password: string;
+  ssl: SslMode;
+  readOnly: true;
+}
+
+export interface DripDbApiV1 {
+  readonly version: 1;
+  onDidChangeConnections?(listener: () => void): { dispose(): void };
+  listConnections(): Promise<DripDbConnectionSummary[]>;
+  deliverCredentials(
+    uri: string,
+    requestId: string,
+    recipientExtensionId?: string
+  ): Promise<boolean>;
+}
+
+export interface McpRuntimeSettings {
+  nodeRuntime: NodeRuntimeMode;
+  customNodePath: string;
+  requireQueryReason: boolean;
+  queryTimeoutMs: number;
+  maxPreviewRows: number;
+  maxPayloadBytes: number;
+  maxCellBytes: number;
+  maxExportRows: number;
+  maxConcurrentQueries: number;
+  maxQueriesPerMinute: number;
+  exportDirectory: string;
+}
+
+export interface McpServerEnvConfig {
+  connectionId: string;
+  connectionName: string;
+  dialect: DbDialect;
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  password: string;
+  ssl: SslMode;
+  exportDir: string;
+  requireReason: boolean;
+  toolPolicies: ConnectionToolPolicies;
+  queryTimeoutMs: number;
+  maxPreviewRows: number;
+  maxPayloadBytes: number;
+  maxCellBytes: number;
+  maxExportRows: number;
+  maxConcurrentQueries: number;
+  maxQueriesPerMinute: number;
+}
+
+export interface TableSummary {
+  schema: string | null;
+  name: string;
+  qualifiedName: string;
+  tableType: string;
+  estimatedRows: number | null;
+}
+
+export interface ColumnDescription {
+  name: string;
+  dataType: string;
+  columnType: string;
+  nullable: boolean;
+  key: string | null;
+  defaultValue: string | null;
+  extra: string | null;
+}
+
+export interface QueryPreviewResult {
+  columns: Array<{ name: string; type: string }>;
+  rows: unknown[][];
+  rowsReturned: number;
+  truncated: boolean;
+  truncatedReason: "row_limit" | "byte_limit" | null;
+  executionMs: number;
+}
+
+export interface ExportResult {
+  filePath: string;
+  format: ExportFormat;
+  columns: Array<{ name: string; type: string }>;
+  rowCount: number;
+  truncated: boolean;
+  sampleRows: unknown[][];
+  executionMs: number;
+}

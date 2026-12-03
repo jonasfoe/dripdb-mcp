@@ -1,0 +1,173 @@
+import * as fs from "fs";
+import * as path from "path";
+import type { ExportFormat } from "../types";
+
+export class TokenBucketRateLimiter {
+  private tokens: number;
+  private lastRefillMs: number;
+  private readonly capacity: number;
+  private readonly refillPerMs: number;
+
+  constructor(
+    queriesPerMinute: number,
+    private readonly nowFn: () => number = () => Date.now()
+  ) {
+    this.capacity = Math.max(1, queriesPerMinute);
+    this.tokens = this.capacity;
+    this.refillPerMs = this.capacity / 60_000;
+    this.lastRefillMs = this.nowFn();
+  }
+
+  public tryAcquire(): boolean {
+    const now = this.nowFn();
+    const elapsed = Math.max(0, now - this.lastRefillMs);
+    this.tokens = Math.min(this.capacity, this.tokens + elapsed * this.refillPerMs);
+    this.lastRefillMs = now;
+    if (this.tokens < 1) {
+      return false;
+    }
+    this.tokens -= 1;
+    return true;
+  }
+
+  public assertAllowed(): void {
+    if (!this.tryAcquire()) {
+      throw new Error(
+        `Rate limit exceeded (${this.capacity} queries/minute). Wait briefly before retrying.`
+      );
+    }
+  }
+}
+
+export class ConcurrencyLimiter {
+  private active = 0;
+  private readonly maxConcurrent: number;
+  private readonly queue: Array<() => void> = [];
+
+  constructor(maxConcurrent: number) {
+    this.maxConcurrent = Math.max(1, maxConcurrent);
+  }
+
+  public async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.maxConcurrent) {
+      await new Promise<void>((resolve) => {
+        this.queue.push(resolve);
+      });
+    }
+    this.active += 1;
+    try {
+      return await fn();
+    } finally {
+      this.active -= 1;
+      const next = this.queue.shift();
+      if (next) next();
+    }
+  }
+}
+
+function extensionForFormat(format: ExportFormat): string {
+  switch (format) {
+    case "tsv":
+      return ".tsv";
+    case "parquet":
+      return ".parquet";
+    case "csv":
+    default:
+      return ".csv";
+  }
+}
+
+/**
+ * Resolve an export filename strictly inside `exportRootDir`, preventing
+ * directory traversal, absolute paths, NUL bytes, and symlink escapes.
+ */
+export function resolveExportPath(
+  exportRootDir: string,
+  requestedFilename: string,
+  format: ExportFormat
+): string {
+  const trimmed = requestedFilename.trim();
+  if (!trimmed) {
+    throw new Error("Export filename must not be empty.");
+  }
+  if (trimmed.includes("\0")) {
+    throw new Error("Export filename contains invalid NUL byte.");
+  }
+  if (path.isAbsolute(trimmed)) {
+    throw new Error("Export filename must be relative to the allowlisted export directory.");
+  }
+
+  const rootResolved = path.resolve(exportRootDir);
+  fs.mkdirSync(rootResolved, { recursive: true });
+  const rootReal = fs.realpathSync(rootResolved);
+
+  const ext = extensionForFormat(format);
+  const withExt = trimmed.toLowerCase().endsWith(ext) ? trimmed : `${trimmed}${ext}`;
+  const candidate = path.resolve(rootReal, withExt);
+  const rel = path.relative(rootReal, candidate);
+
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error("Export path escapes the allowlisted export directory.");
+  }
+
+  const parentDir = path.dirname(candidate);
+  fs.mkdirSync(parentDir, { recursive: true });
+  const parentReal = fs.realpathSync(parentDir);
+  const parentRel = path.relative(rootReal, parentReal);
+  if (parentRel.startsWith("..") || path.isAbsolute(parentRel)) {
+    throw new Error("Export parent directory symlink escapes the allowlisted export directory.");
+  }
+
+  if (fs.existsSync(candidate)) {
+    const stat = fs.lstatSync(candidate);
+    if (stat.isSymbolicLink()) {
+      throw new Error("Refusing to overwrite a symlink inside the export directory.");
+    }
+  }
+
+  return path.join(parentReal, path.basename(candidate));
+}
+
+export function truncateCell(value: unknown, maxCellBytes: number): unknown {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "bigint") {
+    return Number.MIN_SAFE_INTEGER <= value && value <= Number.MAX_SAFE_INTEGER
+      ? Number(value)
+      : value.toString();
+  }
+  if (value instanceof Date) {
+    return value.toISOString();
+  }
+  if (Buffer.isBuffer(value)) {
+    const hex = `0x${value.toString("hex")}`;
+    return truncateUtf8String(hex, maxCellBytes);
+  }
+  if (typeof value === "string") {
+    return truncateUtf8String(value, maxCellBytes);
+  }
+  if (typeof value === "object") {
+    try {
+      return truncateUtf8String(JSON.stringify(value), maxCellBytes);
+    } catch {
+      return truncateUtf8String(String(value), maxCellBytes);
+    }
+  }
+  return value;
+}
+
+export function truncateUtf8String(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) {
+    return text;
+  }
+  const suffix = "…[truncated]";
+  const budget = Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8"));
+  let out = "";
+  let used = 0;
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (used + chBytes > budget) break;
+    out += ch;
+    used += chBytes;
+  }
+  return `${out}${suffix}`;
+}
