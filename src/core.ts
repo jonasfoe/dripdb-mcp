@@ -7,10 +7,12 @@ export {
   ALLOWED_POLICIES_BY_TOOL,
   computePolicyVersionSuffix,
   createDefaultConnectionPolicy,
+  createDefaultToolPolicies,
   DEFAULT_TOOL_POLICIES,
   formatPolicyDescription,
   formatPolicyLabel,
   parseToolPolicies,
+  sanitizeToolGate,
   sanitizeToolPolicies,
   sanitizeToolPolicy,
   serializeToolPolicies,
@@ -26,11 +28,19 @@ export {
   resolveNodeLaunchCommand,
 } from "./serverDefinition";
 export { loadConfigFromEnv, logStderr } from "./server/config";
+export {
+  buildServerInstructions,
+  formatDbSkillRows,
+  isValidSkillTableName,
+  loadDbSkillFromAdapter,
+  sanitizeDbSkillTableName,
+} from "./server/dbSkill";
 export { createDripDbMcpServer } from "./server/server";
 export {
   assertElicitationSupported,
   executeWithPolicy,
   formatBeforeExecutionMessage,
+  formatMarkdownTable,
   formatResultReviewMessage,
   requestUserConfirmation,
 } from "./server/elicitation";
@@ -44,8 +54,14 @@ export {
   truncateUtf8String,
 } from "./server/guardrails";
 export { formatDelimitedRow } from "./server/db/adapter";
-export { MysqlAdapter } from "./server/db/mysqlAdapter";
-export { PostgresAdapter } from "./server/db/postgresAdapter";
+export {
+  MysqlAdapter,
+  normalizeMysqlScriptResults,
+} from "./server/db/mysqlAdapter";
+export {
+  normalizePgScriptResults,
+  PostgresAdapter,
+} from "./server/db/postgresAdapter";
 export { createRowExporter } from "./server/exporters";
 export {
   parseDateToDays,

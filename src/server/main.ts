@@ -3,6 +3,7 @@ import { loadConfigFromEnv, logStderr } from "./config";
 import type { DbAdapter } from "./db/adapter";
 import { MysqlAdapter } from "./db/mysqlAdapter";
 import { PostgresAdapter } from "./db/postgresAdapter";
+import { loadDbSkillFromAdapter, type LoadedDbSkill } from "./dbSkill";
 import { createDripDbMcpServer } from "./server";
 
 async function run(): Promise<void> {
@@ -12,7 +13,32 @@ async function run(): Promise<void> {
       ? new PostgresAdapter(config)
       : new MysqlAdapter(config);
 
-  const server = createDripDbMcpServer(config, adapter);
+  const backendInfo = adapter.getServerInfo
+    ? await adapter.getServerInfo(AbortSignal.timeout(1500)).catch(() => null)
+    : null;
+  if (backendInfo) {
+    logStderr(
+      "info",
+      `Detected backend ${backendInfo.engine} ${backendInfo.version} for "${config.connectionName}".`
+    );
+  }
+
+  let dbSkill: LoadedDbSkill | null = null;
+  if (config.dbSkillTable) {
+    dbSkill = await loadDbSkillFromAdapter(
+      adapter,
+      config.dialect,
+      config.dbSkillTable
+    );
+    if (dbSkill) {
+      logStderr(
+        "info",
+        `Loaded DB skill from "${dbSkill.tableName}" (${dbSkill.rowCount} section(s), ${Buffer.byteLength(dbSkill.markdown, "utf8")} bytes).`
+      );
+    }
+  }
+
+  const server = createDripDbMcpServer(config, adapter, dbSkill, backendInfo);
 
   const shutdown = async (signalName: string) => {
     logStderr("info", `Received ${signalName}, closing database pool...`);

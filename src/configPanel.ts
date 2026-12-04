@@ -1,0 +1,1012 @@
+import * as crypto from "node:crypto";
+import * as vscode from "vscode";
+import {
+  ALL_TOOL_NAMES,
+  ALLOWED_POLICIES_BY_TOOL,
+  formatPolicyDescription,
+  formatPolicyLabel,
+  TOOL_PRESETS,
+} from "./policy";
+import type { SelectionStore } from "./selectionStore";
+import { sanitizeDbSkillTableName } from "./server/dbSkill";
+import type {
+  ConnectionMcpPolicy,
+  DbDialect,
+  DripDbApiV1,
+  DripDbConnectionSummary,
+  McpRuntimeSettings,
+  McpToolName,
+  ToolGatePolicy,
+  ToolPresetId,
+} from "./types";
+
+export interface DripDbMcpConfigPanelDeps {
+  extensionUri: vscode.Uri;
+  selectionStore: SelectionStore;
+  getDripDbApi: () => Promise<DripDbApiV1 | undefined>;
+  getSettings: () => McpRuntimeSettings;
+  isBlockedByTrust: (connectionId: string) => boolean;
+  onStateChanged: () => void;
+}
+
+interface ConnectionViewModel {
+  id: string;
+  name: string;
+  dialect: DbDialect;
+  detail: string;
+  uri: string;
+  policy: ConnectionMcpPolicy;
+  blocked: boolean;
+}
+
+interface PanelStateSnapshot {
+  hasDripDb: boolean;
+  connections: ConnectionViewModel[];
+  blockedCount: number;
+  exposedCount: number;
+  settings: McpRuntimeSettings;
+  tools: Array<{
+    name: McpToolName;
+    hint: string;
+    allowedGates: Array<{ value: ToolGatePolicy; label: string; description: string }>;
+  }>;
+  presets: Array<{ id: ToolPresetId; label: string; description: string }>;
+}
+
+const TOOL_HINTS: Record<McpToolName, string> = {
+  list_tables: "List tables, views, and estimated row counts",
+  describe_table: "Inspect columns, types, nullability, and keys",
+  explain_query: "Inspect query plan (EXPLAIN) without returning rows",
+  run_query: "Run read-only SQL query with bounded inline preview",
+  export_query: "Stream results to CSV, TSV, or Parquet in export dir",
+  execute_write: "Opt-in single-statement write/DDL (dry_run supported)",
+  execute_script: "Opt-in unrestricted multi-statement SQL script (DDL/DML/temp tables)",
+};
+
+function buildExampleSkillSql(dialect: DbDialect, rawTable: string): string {
+  const tableName = sanitizeDbSkillTableName(rawTable) ?? "_dripdb_mcp_skill";
+  if (dialect === "postgres") {
+    const parts = tableName.split(".");
+    const quoted = parts.map((p) => `"${p.replace(/"/g, '""')}"`).join(".");
+    return [
+      `CREATE TABLE IF NOT EXISTS ${quoted} (`,
+      "  id SERIAL PRIMARY KEY,",
+      "  title TEXT NOT NULL,",
+      "  content TEXT NOT NULL,",
+      "  enabled BOOLEAN NOT NULL DEFAULT TRUE,",
+      "  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+      ");",
+      "",
+      `INSERT INTO ${quoted} (title, content, enabled) VALUES`,
+      `('Domain Conventions', 'State canonical join keys, active-row filters, and timezone assumptions here.', TRUE);`,
+    ].join("\n");
+  }
+
+  const parts = tableName.split(".");
+  const quoted = parts.map((p) => `\`${p.replace(/`/g, "``")}\``).join(".");
+  return [
+    `CREATE TABLE IF NOT EXISTS ${quoted} (`,
+    "  id INT AUTO_INCREMENT PRIMARY KEY,",
+    "  title VARCHAR(120) NOT NULL,",
+    "  content TEXT NOT NULL,",
+    "  enabled TINYINT(1) NOT NULL DEFAULT 1,",
+    "  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP",
+    ");",
+    "",
+    `INSERT INTO ${quoted} (title, content, enabled) VALUES`,
+    `('Domain Conventions', 'State canonical join keys, active-row filters, and reporting caveats here.', 1);`,
+  ].join("\n");
+}
+
+function renderHtml(nonce: string): string {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DripDB MCP Configuration</title>
+  <style nonce="${nonce}">
+    :root {
+      color-scheme: light dark;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      font-family: var(--vscode-font-family);
+      font-size: var(--vscode-font-size);
+      color: var(--vscode-foreground);
+      background: var(--vscode-editor-background);
+      margin: 0;
+      padding: 20px 24px 36px;
+      line-height: 1.45;
+    }
+    .container {
+      max-width: 1040px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--vscode-panel-border);
+    }
+    .title-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.3rem;
+      font-weight: 600;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 500;
+      background: var(--vscode-badge-background);
+      color: var(--vscode-badge-foreground);
+    }
+    .badge-ok {
+      border: 1px solid var(--vscode-testing-iconPassed, #2ea043);
+    }
+    .badge-warn {
+      border: 1px solid var(--vscode-inputValidation-warningBorder, #d29922);
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    button {
+      font-family: inherit;
+      font-size: 0.85rem;
+      padding: 5px 11px;
+      border-radius: 4px;
+      border: 1px solid transparent;
+      cursor: pointer;
+      background: var(--vscode-button-background);
+      color: var(--vscode-button-foreground);
+    }
+    button:hover {
+      background: var(--vscode-button-hoverBackground);
+    }
+    button.secondary {
+      background: var(--vscode-button-secondaryBackground);
+      color: var(--vscode-button-secondaryForeground);
+      border-color: var(--vscode-panel-border);
+    }
+    button.secondary:hover {
+      background: var(--vscode-button-secondaryHoverBackground, var(--vscode-button-secondaryBackground));
+    }
+    button:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+    .banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      border-radius: 6px;
+      border: 1px solid var(--vscode-inputValidation-warningBorder, #d29922);
+      background: var(--vscode-inputValidation-warningBackground, rgba(210, 153, 34, 0.12));
+    }
+    .empty-state {
+      padding: 28px 20px;
+      text-align: center;
+      border: 1px dashed var(--vscode-panel-border);
+      border-radius: 8px;
+      background: var(--vscode-editorWidget-background);
+    }
+    .card {
+      border: 1px solid var(--vscode-panel-border);
+      border-radius: 8px;
+      background: var(--vscode-editorWidget-background);
+      overflow: hidden;
+    }
+    .card-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--vscode-panel-border);
+    }
+    .conn-main {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .conn-name {
+      font-weight: 600;
+      font-size: 1rem;
+    }
+    .muted {
+      color: var(--vscode-descriptionForeground);
+      font-size: 0.84rem;
+    }
+    .conn-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    select, input[type="text"] {
+      font-family: inherit;
+      font-size: 0.85rem;
+      padding: 4px 8px;
+      border-radius: 4px;
+      color: var(--vscode-input-foreground);
+      background: var(--vscode-input-background);
+      border: 1px solid var(--vscode-input-border, var(--vscode-panel-border));
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    th, td {
+      padding: 8px 14px;
+      text-align: left;
+      border-bottom: 1px solid var(--vscode-panel-border);
+      vertical-align: middle;
+    }
+    th {
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--vscode-descriptionForeground);
+      font-weight: 600;
+    }
+    tr:last-child td {
+      border-bottom: none;
+    }
+    .tool-name {
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-weight: 600;
+      font-size: 0.86rem;
+    }
+    .center {
+      text-align: center;
+    }
+    .skill-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 16px;
+      border-top: 1px solid var(--vscode-panel-border);
+    }
+    .skill-controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .checkbox-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .test-status {
+      font-size: 0.82rem;
+      margin-left: 4px;
+    }
+    .test-ok {
+      color: var(--vscode-testing-iconPassed, #2ea043);
+    }
+    .test-err {
+      color: var(--vscode-testing-iconFailed, #f14c4c);
+    }
+    .footer {
+      border: 1px solid var(--vscode-panel-border);
+      border-radius: 8px;
+      padding: 12px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--vscode-editorWidget-background);
+    }
+    .limits-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 16px;
+      font-size: 0.84rem;
+    }
+    .card.disabled table,
+    .card.disabled .skill-row {
+      opacity: 0.7;
+    }
+  </style>
+</head>
+<body>
+  <div id="app" class="container">
+    <div class="muted">Loading DripDB MCP configuration...</div>
+  </div>
+
+  <script nonce="${nonce}">
+    (function () {
+      const vscode = acquireVsCodeApi();
+      const app = document.getElementById("app");
+      let currentState = null;
+      const testResults = new Map();
+
+      function clearEl(el) {
+        while (el.firstChild) el.removeChild(el.firstChild);
+      }
+
+      function el(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined && text !== null) node.textContent = String(text);
+        return node;
+      }
+
+      function post(type, payload) {
+        vscode.postMessage({ type, ...(payload || {}) });
+      }
+
+      function findMatchingPreset(conn, state) {
+        for (const preset of state.presets) {
+          // Compare using allowedGates default matching is checked via state snapshot helper on host,
+          // so look up via data attribute passed in conn or compare simple flags.
+        }
+        return "";
+      }
+
+      function render() {
+        if (!currentState) return;
+        clearEl(app);
+
+        const state = currentState;
+
+        // Header
+        const header = el("div", "header");
+        const titleGroup = el("div", "title-group");
+        titleGroup.appendChild(el("h1", null, "DripDB MCP — Server Configuration"));
+        titleGroup.appendChild(
+          el(
+            "span",
+            "badge " + (state.exposedCount > 0 ? "badge-ok" : ""),
+            state.exposedCount + " exposed"
+          )
+        );
+        header.appendChild(titleGroup);
+
+        const toolbar = el("div", "toolbar");
+        const addBtn = el("button", null, "+ Add Connection");
+        addBtn.addEventListener("click", () => post("addConnection"));
+        const refreshBtn = el("button", "secondary", "Refresh");
+        refreshBtn.addEventListener("click", () => post("refresh"));
+        const resetBtn = el("button", "secondary", "Reset MCP Cache");
+        resetBtn.addEventListener("click", () => post("resetCachedTools"));
+        const logsBtn = el("button", "secondary", "Output Log");
+        logsBtn.addEventListener("click", () => post("showLogs"));
+        const settingsBtn = el("button", "secondary", "Settings");
+        settingsBtn.addEventListener("click", () => post("openSettings"));
+        toolbar.append(addBtn, refreshBtn, resetBtn, logsBtn, settingsBtn);
+        header.appendChild(toolbar);
+        app.appendChild(header);
+
+        // Trust warning banner
+        if (state.blockedCount > 0) {
+          const banner = el("div", "banner");
+          banner.appendChild(
+            el(
+              "span",
+              null,
+              "DripDB declined credential handoff for " +
+                state.blockedCount +
+                " enabled connection(s). Grant trust so MCP servers can receive saved credentials."
+            )
+          );
+          const allowBtn = el("button", null, "Allow DripDB MCP in DripDB");
+          allowBtn.addEventListener("click", () => post("grantTrust"));
+          banner.appendChild(allowBtn);
+          app.appendChild(banner);
+        }
+
+        // Empty states
+        if (!state.hasDripDb) {
+          const empty = el("div", "empty-state");
+          empty.appendChild(
+            el("p", null, "DripDB extension (dripgrep.dripdb) is not installed or active.")
+          );
+          app.appendChild(empty);
+          return;
+        }
+
+        if (state.connections.length === 0) {
+          const empty = el("div", "empty-state");
+          empty.appendChild(
+            el("p", null, "No saved DripDB connections found yet. Add a MySQL, MariaDB, or PostgreSQL connection in DripDB to expose it here.")
+          );
+          const emptyAddBtn = el("button", null, "+ Add Database Connection");
+          emptyAddBtn.addEventListener("click", () => post("addConnection"));
+          empty.appendChild(emptyAddBtn);
+          app.appendChild(empty);
+        }
+
+        // Per-connection cards
+        for (const conn of state.connections) {
+          const card = el(
+            "div",
+            "card" + (conn.policy.enabled ? "" : " disabled")
+          );
+
+          const cardHeader = el("div", "card-header");
+          const left = el("div", "conn-main");
+
+          const exposeLabel = el("label", "checkbox-label");
+          const exposeCb = document.createElement("input");
+          exposeCb.type = "checkbox";
+          exposeCb.checked = Boolean(conn.policy.enabled);
+          exposeCb.addEventListener("change", () =>
+            post("toggleConnection", {
+              connectionId: conn.id,
+              enabled: exposeCb.checked,
+            })
+          );
+          exposeLabel.appendChild(exposeCb);
+          exposeLabel.appendChild(el("span", "conn-name", conn.name));
+          left.appendChild(exposeLabel);
+
+          left.appendChild(
+            el(
+              "span",
+              "badge",
+              conn.dialect === "postgres" ? "PostgreSQL" : "MySQL / MariaDB"
+            )
+          );
+
+          if (conn.policy.enabled && conn.blocked) {
+            left.appendChild(el("span", "badge badge-warn", "Trust needed"));
+          } else {
+            left.appendChild(
+              el(
+                "span",
+                "badge " + (conn.policy.enabled ? "badge-ok" : ""),
+                conn.policy.enabled ? "Exposed" : "Off"
+              )
+            );
+          }
+
+          left.appendChild(el("span", "muted", conn.detail));
+          cardHeader.appendChild(left);
+
+          const actions = el("div", "conn-actions");
+          const presetSelect = document.createElement("select");
+          presetSelect.title = "Apply a tool policy preset to this connection";
+          const placeholderOpt = document.createElement("option");
+          placeholderOpt.value = "";
+          placeholderOpt.textContent = "Apply Preset…";
+          placeholderOpt.selected = true;
+          placeholderOpt.disabled = true;
+          presetSelect.appendChild(placeholderOpt);
+          for (const preset of state.presets) {
+            const opt = document.createElement("option");
+            opt.value = preset.id;
+            opt.textContent = preset.label;
+            opt.title = preset.description;
+            presetSelect.appendChild(opt);
+          }
+          presetSelect.addEventListener("change", () => {
+            if (presetSelect.value) {
+              post("applyPreset", {
+                connectionId: conn.id,
+                presetId: presetSelect.value,
+              });
+            }
+          });
+          actions.appendChild(presetSelect);
+
+          const testBtn = el("button", "secondary", "Test Connection");
+          testBtn.addEventListener("click", () => {
+            testResults.set(conn.id, { pending: true, ok: true, message: "Testing…" });
+            render();
+            post("testConnection", { connectionId: conn.id });
+          });
+          actions.appendChild(testBtn);
+
+          const testState = testResults.get(conn.id);
+          if (testState) {
+            const statusSpan = el(
+              "span",
+              "test-status " + (testState.pending ? "muted" : testState.ok ? "test-ok" : "test-err"),
+              testState.message
+            );
+            actions.appendChild(statusSpan);
+          }
+
+          cardHeader.appendChild(actions);
+          card.appendChild(cardHeader);
+
+          // Tool matrix
+          const table = document.createElement("table");
+          const thead = document.createElement("thead");
+          const headRow = document.createElement("tr");
+          headRow.append(
+            el("th", null, "Tool"),
+            el("th", null, "Gate Policy"),
+            el("th", "center", "Require Reason"),
+            el("th", "center", "Rate Limited")
+          );
+          thead.appendChild(headRow);
+          table.appendChild(thead);
+
+          const tbody = document.createElement("tbody");
+          for (const toolDef of state.tools) {
+            const entry = conn.policy.tools[toolDef.name];
+            const row = document.createElement("tr");
+
+            const nameTd = document.createElement("td");
+            nameTd.appendChild(el("div", "tool-name", toolDef.name));
+            nameTd.appendChild(el("div", "muted", toolDef.hint));
+
+            const gateTd = document.createElement("td");
+            const gateSelect = document.createElement("select");
+            for (const optDef of toolDef.allowedGates) {
+              const opt = document.createElement("option");
+              opt.value = optDef.value;
+              opt.textContent = optDef.label;
+              opt.title = optDef.description;
+              if (entry.gate === optDef.value) opt.selected = true;
+              gateSelect.appendChild(opt);
+            }
+            gateSelect.addEventListener("change", () =>
+              post("setToolGate", {
+                connectionId: conn.id,
+                tool: toolDef.name,
+                gate: gateSelect.value,
+              })
+            );
+            gateTd.appendChild(gateSelect);
+
+            const reasonTd = document.createElement("td");
+            reasonTd.className = "center";
+            const reasonCb = document.createElement("input");
+            reasonCb.type = "checkbox";
+            reasonCb.checked = Boolean(entry.requireReason);
+            reasonCb.addEventListener("change", () =>
+              post("setToolRequireReason", {
+                connectionId: conn.id,
+                tool: toolDef.name,
+                requireReason: reasonCb.checked,
+              })
+            );
+            reasonTd.appendChild(reasonCb);
+
+            const rateTd = document.createElement("td");
+            rateTd.className = "center";
+            const rateCb = document.createElement("input");
+            rateCb.type = "checkbox";
+            rateCb.checked = Boolean(entry.rateLimited);
+            rateCb.addEventListener("change", () =>
+              post("setToolRateLimited", {
+                connectionId: conn.id,
+                tool: toolDef.name,
+                rateLimited: rateCb.checked,
+              })
+            );
+            rateTd.appendChild(rateCb);
+
+            row.append(nameTd, gateTd, reasonTd, rateTd);
+            tbody.appendChild(row);
+          }
+          table.appendChild(tbody);
+          card.appendChild(table);
+
+          // DB-sourced skill row
+          const skillRow = el("div", "skill-row");
+          const skillControls = el("div", "skill-controls");
+
+          const skillLabel = el("label", "checkbox-label");
+          const skillCb = document.createElement("input");
+          skillCb.type = "checkbox";
+          skillCb.checked = Boolean(conn.policy.loadDbSkill);
+          skillLabel.appendChild(skillCb);
+          skillLabel.appendChild(
+            el("span", null, "Load DB-stored skill/context table on MCP init")
+          );
+          skillControls.appendChild(skillLabel);
+
+          const skillInput = document.createElement("input");
+          skillInput.type = "text";
+          skillInput.value = conn.policy.dbSkillTable || "";
+          skillInput.placeholder = state.settings.dbSkillTable || "_dripdb_mcp_skill";
+          skillInput.title = "Optional table or view override (leave blank to use global dripdbMcp.dbSkillTable)";
+          skillInput.size = 24;
+
+          const commitSkill = () =>
+            post("setDbSkill", {
+              connectionId: conn.id,
+              loadDbSkill: skillCb.checked,
+              dbSkillTable: skillInput.value,
+            });
+          skillCb.addEventListener("change", commitSkill);
+          skillInput.addEventListener("change", commitSkill);
+
+          skillControls.appendChild(skillInput);
+          skillRow.appendChild(skillControls);
+
+          const copySqlBtn = el("button", "secondary", "Copy Example SQL");
+          copySqlBtn.addEventListener("click", () =>
+            post("copySkillSql", {
+              dialect: conn.dialect,
+              tableName: skillInput.value || state.settings.dbSkillTable,
+            })
+          );
+          skillRow.appendChild(copySqlBtn);
+          card.appendChild(skillRow);
+
+          app.appendChild(card);
+        }
+
+        // Global limits footer
+        const footer = el("div", "footer");
+        const limits = el("div", "limits-list");
+        const s = state.settings;
+        const summaryItems = [
+          "Runtime: " + s.nodeRuntime,
+          "Timeout: " + s.queryTimeoutMs + " ms",
+          "Preview rows: " + s.maxPreviewRows,
+          "Export max rows: " + s.maxExportRows.toLocaleString(),
+          "Rate limit: " + s.maxQueriesPerMinute + " req/min per DB",
+          "Max concurrent: " + s.maxConcurrentQueries,
+          "Export dir: " + s.exportDirectory,
+          "Default skill table: " + s.dbSkillTable,
+        ];
+        for (const text of summaryItems) {
+          limits.appendChild(el("span", "muted", text));
+        }
+        footer.appendChild(limits);
+
+        const editLimitsBtn = el("button", "secondary", "Edit Global Settings");
+        editLimitsBtn.addEventListener("click", () => post("openSettings"));
+        footer.appendChild(editLimitsBtn);
+        app.appendChild(footer);
+      }
+
+      window.addEventListener("message", (event) => {
+        const msg = event.data;
+        if (!msg || typeof msg !== "object") return;
+        if (msg.type === "state") {
+          currentState = msg.state;
+          render();
+        } else if (msg.type === "testResult") {
+          testResults.set(msg.connectionId, {
+            pending: false,
+            ok: Boolean(msg.ok),
+            message: String(msg.message || ""),
+          });
+          render();
+        }
+      });
+
+      post("ready");
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+export class DripDbMcpConfigPanel implements vscode.Disposable {
+  private panel: vscode.WebviewPanel | undefined;
+
+  constructor(private readonly deps: DripDbMcpConfigPanelDeps) {}
+
+  public show(): void {
+    if (this.panel) {
+      this.panel.reveal(vscode.ViewColumn.Active);
+      void this.refresh();
+      return;
+    }
+
+    const panel = vscode.window.createWebviewPanel(
+      "dripdbMcp.configPanel",
+      "DripDB MCP — Server Configuration",
+      vscode.ViewColumn.Active,
+      {
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: [],
+      }
+    );
+    panel.iconPath = vscode.Uri.joinPath(
+      this.deps.extensionUri,
+      "images",
+      "icon.png"
+    );
+
+    const nonce = crypto.randomBytes(16).toString("hex");
+    panel.webview.html = renderHtml(nonce);
+
+    panel.webview.onDidReceiveMessage((msg: unknown) => {
+      void this.handleMessage(msg);
+    });
+
+    panel.onDidDispose(() => {
+      this.panel = undefined;
+    });
+
+    this.panel = panel;
+  }
+
+  public async refresh(): Promise<void> {
+    if (!this.panel) return;
+    const state = await this.buildStateSnapshot();
+    await this.panel.webview.postMessage({ type: "state", state });
+  }
+
+  private async buildStateSnapshot(): Promise<PanelStateSnapshot> {
+    const settings = this.deps.getSettings();
+    const api = await this.deps.getDripDbApi();
+    const rawConnections: DripDbConnectionSummary[] = api
+      ? await api.listConnections()
+      : [];
+
+    const connections: ConnectionViewModel[] = rawConnections.map((conn) => {
+      const policy = this.deps.selectionStore.getPolicy(
+        conn.id,
+        settings.requireQueryReason
+      );
+      return {
+        id: conn.id,
+        name: conn.name,
+        dialect: conn.format,
+        detail: conn.detail,
+        uri: conn.uri,
+        policy,
+        blocked: policy.enabled && this.deps.isBlockedByTrust(conn.id),
+      };
+    });
+
+    return {
+      hasDripDb: Boolean(api),
+      connections,
+      blockedCount: connections.filter((c) => c.blocked).length,
+      exposedCount: connections.filter((c) => c.policy.enabled).length,
+      settings,
+      tools: ALL_TOOL_NAMES.map((name) => ({
+        name,
+        hint: TOOL_HINTS[name],
+        allowedGates: (ALLOWED_POLICIES_BY_TOOL[name] as readonly ToolGatePolicy[]).map(
+          (gate) => ({
+            value: gate,
+            label: formatPolicyLabel(gate),
+            description: formatPolicyDescription(gate, name),
+          })
+        ),
+      })),
+      presets: Object.values(TOOL_PRESETS).map((p) => ({
+        id: p.id,
+        label: p.label,
+        description: p.description,
+      })),
+    };
+  }
+
+  private async handleMessage(raw: unknown): Promise<void> {
+    if (!raw || typeof raw !== "object") return;
+    const msg = raw as Record<string, unknown>;
+    const type = typeof msg.type === "string" ? msg.type : "";
+    const defaultReason = this.deps.getSettings().requireQueryReason;
+
+    switch (type) {
+      case "ready":
+      case "refresh":
+        await this.refresh();
+        break;
+
+      case "toggleConnection": {
+        if (typeof msg.connectionId !== "string") return;
+        await this.deps.selectionStore.setEnabled(
+          msg.connectionId,
+          msg.enabled === true,
+          defaultReason
+        );
+        this.deps.onStateChanged();
+        break;
+      }
+
+      case "applyPreset": {
+        if (
+          typeof msg.connectionId !== "string" ||
+          typeof msg.presetId !== "string" ||
+          !(msg.presetId in TOOL_PRESETS)
+        ) {
+          return;
+        }
+        await this.deps.selectionStore.applyPreset(
+          msg.connectionId,
+          msg.presetId as ToolPresetId,
+          defaultReason
+        );
+        this.deps.onStateChanged();
+        break;
+      }
+
+      case "setToolGate": {
+        if (
+          typeof msg.connectionId !== "string" ||
+          typeof msg.tool !== "string" ||
+          !(ALL_TOOL_NAMES as readonly string[]).includes(msg.tool) ||
+          typeof msg.gate !== "string"
+        ) {
+          return;
+        }
+        await this.deps.selectionStore.setToolPolicy(
+          msg.connectionId,
+          msg.tool as McpToolName,
+          msg.gate as never,
+          defaultReason
+        );
+        this.deps.onStateChanged();
+        break;
+      }
+
+      case "setToolRequireReason": {
+        if (
+          typeof msg.connectionId !== "string" ||
+          typeof msg.tool !== "string" ||
+          !(ALL_TOOL_NAMES as readonly string[]).includes(msg.tool)
+        ) {
+          return;
+        }
+        await this.deps.selectionStore.setToolRequireReason(
+          msg.connectionId,
+          msg.tool as McpToolName,
+          msg.requireReason === true,
+          defaultReason
+        );
+        this.deps.onStateChanged();
+        break;
+      }
+
+      case "setToolRateLimited": {
+        if (
+          typeof msg.connectionId !== "string" ||
+          typeof msg.tool !== "string" ||
+          !(ALL_TOOL_NAMES as readonly string[]).includes(msg.tool)
+        ) {
+          return;
+        }
+        await this.deps.selectionStore.setToolRateLimited(
+          msg.connectionId,
+          msg.tool as McpToolName,
+          msg.rateLimited === true,
+          defaultReason
+        );
+        this.deps.onStateChanged();
+        break;
+      }
+
+      case "setDbSkill": {
+        if (typeof msg.connectionId !== "string") return;
+        const table =
+          typeof msg.dbSkillTable === "string" ? msg.dbSkillTable : "";
+        await this.deps.selectionStore.setDbSkill(
+          msg.connectionId,
+          msg.loadDbSkill === true,
+          table,
+          defaultReason
+        );
+        this.deps.onStateChanged();
+        break;
+      }
+
+      case "testConnection": {
+        if (typeof msg.connectionId !== "string") return;
+        const api = await this.deps.getDripDbApi();
+        const conns = api ? await api.listConnections() : [];
+        const conn = conns.find((c) => c.id === msg.connectionId);
+        if (!api || !conn) {
+          await this.panel?.webview.postMessage({
+            type: "testResult",
+            connectionId: msg.connectionId,
+            ok: false,
+            message: "Connection not found in DripDB.",
+          });
+          return;
+        }
+        if (typeof api.getSchema !== "function") {
+          await this.panel?.webview.postMessage({
+            type: "testResult",
+            connectionId: msg.connectionId,
+            ok: false,
+            message: "Installed DripDB version does not expose getSchema().",
+          });
+          return;
+        }
+        try {
+          const schema = await api.getSchema(conn.uri);
+          const count = Array.isArray(schema?.tables) ? schema.tables.length : 0;
+          await this.panel?.webview.postMessage({
+            type: "testResult",
+            connectionId: msg.connectionId,
+            ok: true,
+            message: `OK (${count} tables)`,
+          });
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          await this.panel?.webview.postMessage({
+            type: "testResult",
+            connectionId: msg.connectionId,
+            ok: false,
+            message: errMsg,
+          });
+        }
+        break;
+      }
+
+      case "copySkillSql": {
+        const dialect: DbDialect =
+          msg.dialect === "postgres" ? "postgres" : "mysql";
+        const tableName =
+          typeof msg.tableName === "string" ? msg.tableName : "";
+        const sql = buildExampleSkillSql(dialect, tableName);
+        await vscode.env.clipboard.writeText(sql);
+        void vscode.window.showInformationMessage(
+          `Copied example ${dialect === "postgres" ? "PostgreSQL" : "MySQL/MariaDB"} skill table SQL to clipboard.`
+        );
+        break;
+      }
+
+      case "addConnection":
+        await vscode.commands.executeCommand("dripdbMcp.addConnection");
+        break;
+
+      case "grantTrust":
+        await vscode.commands.executeCommand("dripdbMcp.grantDripDbTrust");
+        break;
+
+      case "showLogs":
+        await vscode.commands.executeCommand("dripdbMcp.showLogs");
+        break;
+
+      case "openSettings":
+        await vscode.commands.executeCommand(
+          "workbench.action.openSettings",
+          "@ext:dripgrep.dripdb-mcp"
+        );
+        break;
+
+      case "resetCachedTools": {
+        const commands = await vscode.commands.getCommands(true);
+        if (commands.includes("workbench.mcp.resetCachedTools")) {
+          await vscode.commands.executeCommand("workbench.mcp.resetCachedTools");
+        } else {
+          void vscode.window.showInformationMessage(
+            'Run "MCP: Reset Cached Tools" from the Command Palette if your VS Code version exposes it under another name.'
+          );
+        }
+        break;
+      }
+    }
+  }
+
+  public dispose(): void {
+    this.panel?.dispose();
+    this.panel = undefined;
+  }
+}

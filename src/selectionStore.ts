@@ -1,7 +1,8 @@
 import {
   createDefaultConnectionPolicy,
+  createDefaultToolPolicies,
+  sanitizeToolGate,
   sanitizeToolPolicies,
-  sanitizeToolPolicy,
   TOOL_PRESETS,
 } from "./policy";
 import type {
@@ -20,8 +21,8 @@ export interface MementoLike {
 }
 
 /**
- * Tracks per-connection MCP opt-in status, per-tool elicitation policies, and
- * `requireReason` overrides. Connections are never exposed automatically.
+ * Tracks per-connection MCP opt-in status and per-tool `{ gate, requireReason }`
+ * policies. Connections are never exposed automatically.
  */
 export class SelectionStore {
   constructor(private readonly storage: MementoLike) {}
@@ -35,11 +36,18 @@ export class SelectionStore {
         const cleanId = id.trim();
         if (!cleanId || !entry || typeof entry !== "object") continue;
         const obj = entry as Record<string, unknown>;
+        const legacyReason =
+          typeof obj.requireReason === "boolean" ? obj.requireReason : undefined;
         result[cleanId] = {
           enabled: obj.enabled === true,
-          requireReason:
-            typeof obj.requireReason === "boolean" ? obj.requireReason : true,
-          tools: sanitizeToolPolicies(obj.tools),
+          tools: sanitizeToolPolicies(
+            obj.tools,
+            createDefaultToolPolicies(legacyReason ?? true),
+            legacyReason
+          ),
+          loadDbSkill: obj.loadDbSkill === true,
+          dbSkillTable:
+            typeof obj.dbSkillTable === "string" ? obj.dbSkillTable.trim() : "",
         };
       }
       return result;
@@ -76,8 +84,12 @@ export class SelectionStore {
     if (existing) {
       return {
         enabled: existing.enabled,
-        requireReason: existing.requireReason,
-        tools: { ...existing.tools },
+        tools: sanitizeToolPolicies(existing.tools),
+        loadDbSkill: existing.loadDbSkill === true,
+        dbSkillTable:
+          typeof existing.dbSkillTable === "string"
+            ? existing.dbSkillTable.trim()
+            : "",
       };
     }
     return createDefaultConnectionPolicy(defaultRequireReason, false);
@@ -145,19 +157,22 @@ export class SelectionStore {
   public async setToolPolicy<T extends McpToolName>(
     connectionId: string,
     tool: T,
-    policy: ConnectionToolPolicies[T],
+    gate: ConnectionToolPolicies[T]["gate"],
     defaultRequireReason = true
   ): Promise<ConnectionMcpPolicy> {
     const cleanId = connectionId.trim();
     const all = this.readAllRaw();
     const current =
       all[cleanId] ?? createDefaultConnectionPolicy(defaultRequireReason, false);
-    const clamped = sanitizeToolPolicy(tool, policy, current.tools[tool]);
+    const clampedGate = sanitizeToolGate(tool, gate, current.tools[tool].gate);
     const updated: ConnectionMcpPolicy = {
       ...current,
       tools: {
         ...current.tools,
-        [tool]: clamped,
+        [tool]: {
+          ...current.tools[tool],
+          gate: clampedGate,
+        },
       },
     };
     all[cleanId] = updated;
@@ -165,8 +180,9 @@ export class SelectionStore {
     return updated;
   }
 
-  public async setRequireReason(
+  public async setToolRequireReason<T extends McpToolName>(
     connectionId: string,
+    tool: T,
     requireReason: boolean,
     defaultRequireReason = true
   ): Promise<ConnectionMcpPolicy> {
@@ -176,7 +192,38 @@ export class SelectionStore {
       all[cleanId] ?? createDefaultConnectionPolicy(defaultRequireReason, false);
     const updated: ConnectionMcpPolicy = {
       ...current,
-      requireReason,
+      tools: {
+        ...current.tools,
+        [tool]: {
+          ...current.tools[tool],
+          requireReason,
+        },
+      },
+    };
+    all[cleanId] = updated;
+    await this.writeAll(all);
+    return updated;
+  }
+
+  public async setToolRateLimited<T extends McpToolName>(
+    connectionId: string,
+    tool: T,
+    rateLimited: boolean,
+    defaultRequireReason = true
+  ): Promise<ConnectionMcpPolicy> {
+    const cleanId = connectionId.trim();
+    const all = this.readAllRaw();
+    const current =
+      all[cleanId] ?? createDefaultConnectionPolicy(defaultRequireReason, false);
+    const updated: ConnectionMcpPolicy = {
+      ...current,
+      tools: {
+        ...current.tools,
+        [tool]: {
+          ...current.tools[tool],
+          rateLimited,
+        },
+      },
     };
     all[cleanId] = updated;
     await this.writeAll(all);
@@ -195,7 +242,50 @@ export class SelectionStore {
       all[cleanId] ?? createDefaultConnectionPolicy(defaultRequireReason, true);
     const updated: ConnectionMcpPolicy = {
       ...current,
-      tools: { ...preset.tools },
+      tools: {
+        list_tables: { ...current.tools.list_tables, gate: preset.gates.list_tables },
+        describe_table: {
+          ...current.tools.describe_table,
+          gate: preset.gates.describe_table,
+        },
+        explain_query: {
+          ...current.tools.explain_query,
+          gate: preset.gates.explain_query,
+        },
+        run_query: { ...current.tools.run_query, gate: preset.gates.run_query },
+        export_query: {
+          ...current.tools.export_query,
+          gate: preset.gates.export_query,
+        },
+        execute_write: {
+          ...current.tools.execute_write,
+          gate: preset.gates.execute_write,
+        },
+        execute_script: {
+          ...current.tools.execute_script,
+          gate: preset.gates.execute_script,
+        },
+      },
+    };
+    all[cleanId] = updated;
+    await this.writeAll(all);
+    return updated;
+  }
+
+  public async setDbSkill(
+    connectionId: string,
+    loadDbSkill: boolean,
+    dbSkillTable: string,
+    defaultRequireReason = true
+  ): Promise<ConnectionMcpPolicy> {
+    const cleanId = connectionId.trim();
+    const all = this.readAllRaw();
+    const current =
+      all[cleanId] ?? createDefaultConnectionPolicy(defaultRequireReason, false);
+    const updated: ConnectionMcpPolicy = {
+      ...current,
+      loadDbSkill: loadDbSkill === true,
+      dbSkillTable: dbSkillTable.trim(),
     };
     all[cleanId] = updated;
     await this.writeAll(all);

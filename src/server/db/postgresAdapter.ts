@@ -6,6 +6,9 @@ import type {
   ExportResult,
   McpServerEnvConfig,
   QueryPreviewResult,
+  ScriptResult,
+  ScriptStatementSummary,
+  ServerBackendInfo,
   TableSummary,
   WriteResult,
 } from "../../types";
@@ -98,8 +101,51 @@ function mapPgFieldToExportColumn(f: PgFieldLike): ExportColumnMeta {
   }
 }
 
+export function normalizePgScriptResults(
+  resOrArray: unknown,
+  maxPreviewRows: number,
+  maxCellBytes: number
+): ScriptStatementSummary[] {
+  const list = Array.isArray(resOrArray) ? resOrArray : [resOrArray];
+  return list.map((entry, index) => {
+    const res = (entry ?? {}) as {
+      command?: string;
+      rowCount?: number | null;
+      rows?: unknown[];
+      fields?: Array<{ name: string; dataTypeID: number }>;
+    };
+    const rawRows = Array.isArray(res.rows) ? res.rows : [];
+    const columns =
+      Array.isArray(res.fields) && res.fields.length > 0
+        ? res.fields.map((f) => ({
+            name: f.name,
+            type: PG_OID_TYPE_NAMES[f.dataTypeID] ?? `OID(${f.dataTypeID})`,
+          }))
+        : undefined;
+    const rows =
+      rawRows.length > 0
+        ? rawRows
+            .slice(0, maxPreviewRows)
+            .map((r) =>
+              Array.isArray(r)
+                ? r.map((cell) => truncateCell(cell, maxCellBytes))
+                : [truncateCell(r, maxCellBytes)]
+            )
+        : undefined;
+
+    return {
+      index,
+      ...(res.command ? { command: res.command } : {}),
+      affectedRows: typeof res.rowCount === "number" ? res.rowCount : null,
+      ...(columns ? { columns } : {}),
+      ...(rows ? { rows, rowsTruncated: rawRows.length > maxPreviewRows } : {}),
+    };
+  });
+}
+
 export class PostgresAdapter implements DbAdapter {
   private readonly pool: Pool;
+  private cachedInfo: ServerBackendInfo | null = null;
 
   constructor(private readonly config: McpServerEnvConfig) {
     // Size pool to maxConcurrentQueries + 1 so pg_cancel_backend never deadlocks.
@@ -112,6 +158,51 @@ export class PostgresAdapter implements DbAdapter {
       ssl: buildSslOption(config.ssl),
       max: config.maxConcurrentQueries + 1,
     });
+  }
+
+  public async getServerInfo(
+    signal?: AbortSignal
+  ): Promise<ServerBackendInfo | null> {
+    if (this.cachedInfo) return this.cachedInfo;
+    if (signal?.aborted) return null;
+
+    let client: PoolClient | undefined;
+    let settled = false;
+    try {
+      client = await new Promise<PoolClient>((resolve, reject) => {
+        const onAbort = () => {
+          settled = true;
+          reject(new Error("Aborted"));
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        this.pool.connect().then(
+          (c) => {
+            signal?.removeEventListener("abort", onAbort);
+            if (settled) {
+              c.release();
+              return;
+            }
+            resolve(c);
+          },
+          (err) => {
+            signal?.removeEventListener("abort", onAbort);
+            if (!settled) reject(err);
+          }
+        );
+      });
+
+      const res = await this.withAbortHandler(client, signal, () =>
+        client!.query<{ server_version?: string }>("SHOW server_version")
+      );
+      const version = String(res.rows[0]?.server_version ?? "").trim();
+      if (!version) return null;
+      this.cachedInfo = { engine: "PostgreSQL", version };
+      return this.cachedInfo;
+    } catch {
+      return null;
+    } finally {
+      client?.release();
+    }
   }
 
   private async cancelBackend(pid: number | undefined): Promise<void> {
@@ -592,6 +683,43 @@ export class PostgresAdapter implements DbAdapter {
         await client.query("ROLLBACK").catch(() => {});
       }
       client.release();
+    }
+  }
+
+  public async executeScript(
+    sql: string,
+    signal?: AbortSignal
+  ): Promise<ScriptResult> {
+    if (!sql.trim()) {
+      throw new Error("SQL script must not be empty.");
+    }
+
+    const client = await this.pool.connect();
+    const start = performance.now();
+
+    try {
+      await client.query(`SET statement_timeout = ${this.config.queryTimeoutMs}`);
+      const resOrArray = await this.withAbortHandler(client, signal, () =>
+        client.query<unknown[]>({
+          text: sql,
+          rowMode: "array",
+        })
+      );
+
+      const results = normalizePgScriptResults(
+        resOrArray,
+        this.config.maxPreviewRows,
+        this.config.maxCellBytes
+      );
+
+      return {
+        statementCount: results.length,
+        results,
+        executionMs: Math.round(performance.now() - start),
+      };
+    } finally {
+      // Destroy connection after arbitrary scripts (temp tables, GUCs, transactions) so pool stays clean.
+      client.release(true);
     }
   }
 

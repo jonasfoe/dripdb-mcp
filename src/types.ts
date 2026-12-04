@@ -12,7 +12,8 @@ export type McpToolName =
   | "explain_query"
   | "run_query"
   | "export_query"
-  | "execute_write";
+  | "execute_write"
+  | "execute_script";
 
 export type ToolGatePolicy =
   | "off"
@@ -25,13 +26,22 @@ export type ExportToolGatePolicy = "off" | "allow" | "confirm_before";
 
 export type WriteToolGatePolicy = "off" | "allow" | "confirm_before";
 
+export type ScriptToolGatePolicy = "off" | "allow" | "confirm_before";
+
+export interface ToolPolicyEntry<G extends ToolGatePolicy = ToolGatePolicy> {
+  gate: G;
+  requireReason: boolean;
+  rateLimited: boolean;
+}
+
 export interface ConnectionToolPolicies {
-  list_tables: ToolGatePolicy;
-  describe_table: ToolGatePolicy;
-  explain_query: ToolGatePolicy;
-  run_query: ToolGatePolicy;
-  export_query: ExportToolGatePolicy;
-  execute_write: WriteToolGatePolicy;
+  list_tables: ToolPolicyEntry<ToolGatePolicy>;
+  describe_table: ToolPolicyEntry<ToolGatePolicy>;
+  explain_query: ToolPolicyEntry<ToolGatePolicy>;
+  run_query: ToolPolicyEntry<ToolGatePolicy>;
+  export_query: ToolPolicyEntry<ExportToolGatePolicy>;
+  execute_write: ToolPolicyEntry<WriteToolGatePolicy>;
+  execute_script: ToolPolicyEntry<ScriptToolGatePolicy>;
 }
 
 export type ToolPresetId =
@@ -43,8 +53,9 @@ export type ToolPresetId =
 
 export interface ConnectionMcpPolicy {
   enabled: boolean;
-  requireReason: boolean;
   tools: ConnectionToolPolicies;
+  loadDbSkill?: boolean;
+  dbSkillTable?: string;
 }
 
 export interface DripDbConnectionSummary {
@@ -73,6 +84,7 @@ export interface DripDbApiV1 {
   readonly version: 1;
   onDidChangeConnections?(listener: () => void): { dispose(): void };
   listConnections(): Promise<DripDbConnectionSummary[]>;
+  getSchema?(uri: string): Promise<{ tables: unknown[] }>;
   deliverCredentials(
     uri: string,
     requestId: string,
@@ -92,6 +104,7 @@ export interface McpRuntimeSettings {
   maxConcurrentQueries: number;
   maxQueriesPerMinute: number;
   exportDirectory: string;
+  dbSkillTable: string;
 }
 
 export interface McpServerEnvConfig {
@@ -105,7 +118,6 @@ export interface McpServerEnvConfig {
   password: string;
   ssl: SslMode;
   exportDir: string;
-  requireReason: boolean;
   toolPolicies: ConnectionToolPolicies;
   queryTimeoutMs: number;
   maxPreviewRows: number;
@@ -114,6 +126,7 @@ export interface McpServerEnvConfig {
   maxExportRows: number;
   maxConcurrentQueries: number;
   maxQueriesPerMinute: number;
+  dbSkillTable: string | null;
 }
 
 export interface TableSummary {
@@ -161,5 +174,26 @@ export interface WriteResult {
   returnedRowsTruncated?: boolean;
   dryRun: boolean;
   committed: boolean;
+  executionMs: number;
+}
+
+export interface ServerBackendInfo {
+  engine: "MySQL" | "MariaDB" | "PostgreSQL";
+  version: string;
+}
+
+export interface ScriptStatementSummary {
+  index: number;
+  command?: string;
+  affectedRows: number | null;
+  insertId?: string | null;
+  columns?: Array<{ name: string; type: string }>;
+  rows?: unknown[][];
+  rowsTruncated?: boolean;
+}
+
+export interface ScriptResult {
+  statementCount: number;
+  results: ScriptStatementSummary[];
   executionMs: number;
 }

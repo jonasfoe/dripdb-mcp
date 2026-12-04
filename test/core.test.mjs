@@ -14,6 +14,7 @@ const {
   ALLOWED_POLICIES_BY_TOOL,
   assertSingleSqlStatement,
   buildBaseServerEnv,
+  buildServerInstructions,
   buildServerLabel,
   computePolicyVersionSuffix,
   ConcurrencyLimiter,
@@ -21,20 +22,28 @@ const {
   DEFAULT_TOOL_POLICIES,
   executeWithPolicy,
   formatBeforeExecutionMessage,
+  formatDbSkillRows,
   formatDelimitedRow,
+  formatMarkdownTable,
   formatResultReviewMessage,
   injectCredentialsIntoEnv,
   isDdlSqlStatement,
+  isValidSkillTableName,
   loadConfigFromEnv,
+  loadDbSkillFromAdapter,
+  normalizeMysqlScriptResults,
+  normalizePgScriptResults,
   parseToolPolicies,
   receiveConnectionParams,
   redactEnvForDiagnostics,
   resolveExportPath,
   resolveNodeLaunchCommand,
+  sanitizeDbSkillTableName,
   sanitizeToolPolicy,
   SelectionStore,
   summarizeToolPolicies,
   TokenBucketRateLimiter,
+  TOOL_PRESETS,
   truncateCell,
 } = require(path.join(rootDir, "dist", "core.cjs"));
 
@@ -79,42 +88,96 @@ test("SelectionStore manages per-connection policies, presets, legacy migration,
 
   await store.setEnabledIds(["c1", "c2", "c1", "  "], false);
   assert.deepEqual(store.listEnabledIds(), ["c1", "c2"]);
-  assert.equal(store.getPolicy("c1").requireReason, false);
+  assert.equal(store.getPolicy("c1").tools.run_query.requireReason, false);
+  assert.equal(store.getPolicy("c1").tools.list_tables.requireReason, false);
 
   await store.setToolPolicy("c1", "run_query", "review_results");
-  assert.equal(store.getPolicy("c1").tools.run_query, "review_results");
+  assert.equal(store.getPolicy("c1").tools.run_query.gate, "review_results");
 
   // Clamping: export_query must never enter review_results or confirm_and_review
   await store.setToolPolicy("c1", "export_query", "review_results");
-  assert.equal(store.getPolicy("c1").tools.export_query, "confirm_before");
+  assert.equal(store.getPolicy("c1").tools.export_query.gate, "confirm_before");
   await store.setToolPolicy("c1", "export_query", "confirm_and_review");
-  assert.equal(store.getPolicy("c1").tools.export_query, "confirm_before");
+  assert.equal(store.getPolicy("c1").tools.export_query.gate, "confirm_before");
 
-  await store.setRequireReason("c1", true);
-  assert.equal(store.getPolicy("c1").requireReason, true);
+  // Per-tool requireReason and rateLimited toggles are independent per connection & per tool
+  await store.setToolRequireReason("c1", "run_query", true);
+  assert.equal(store.getPolicy("c1").tools.run_query.requireReason, true);
+  assert.equal(store.getPolicy("c1").tools.export_query.requireReason, false);
+  assert.equal(store.getPolicy("c1").tools.list_tables.rateLimited, false);
+  assert.equal(store.getPolicy("c1").tools.run_query.rateLimited, true);
+
+  await store.setToolRateLimited("c1", "list_tables", true);
+  assert.equal(store.getPolicy("c1").tools.list_tables.rateLimited, true);
 
   await store.applyPreset("c2", "schema_only");
-  assert.equal(store.getPolicy("c2").tools.run_query, "off");
-  assert.equal(store.getPolicy("c2").tools.export_query, "off");
+  assert.equal(store.getPolicy("c2").tools.run_query.gate, "off");
+  assert.equal(store.getPolicy("c2").tools.export_query.gate, "off");
 
   const v1 = computePolicyVersionSuffix(store.getPolicy("c1"));
-  await store.setRequireReason("c1", false);
+  await store.setToolRequireReason("c1", "run_query", false);
   const v2 = computePolicyVersionSuffix(store.getPolicy("c1"));
   assert.notEqual(v1, v2);
+  await store.setToolRateLimited("c1", "list_tables", false);
+  const v3 = computePolicyVersionSuffix(store.getPolicy("c1"));
+  assert.notEqual(v2, v3);
 
+  await store.setDbSkill("c1", true, "analytics._skill");
+  assert.equal(store.getPolicy("c1").loadDbSkill, true);
+  assert.equal(store.getPolicy("c1").dbSkillTable, "analytics._skill");
+  const v4 = computePolicyVersionSuffix(store.getPolicy("c1"));
+  assert.notEqual(v3, v4);
+
+  await store.setDbSkill("c1", true, "analytics._skill_v2");
+  const v5 = computePolicyVersionSuffix(store.getPolicy("c1"));
+  assert.notEqual(v4, v5);
+
+  // Legacy flat-string tool policy migration (and missing rateLimited fallback)
+  mem.set("dripdbMcp.connectionPolicies.v1", {
+    "legacy-conn": {
+      enabled: true,
+      requireReason: true,
+      tools: {
+        list_tables: "allow",
+        describe_table: "allow",
+        explain_query: "allow",
+        run_query: "confirm_before",
+        export_query: "review_results",
+      },
+    },
+  });
+  const migrated = store.getPolicy("legacy-conn");
+  assert.equal(migrated.tools.list_tables.rateLimited, false);
+  assert.equal(migrated.tools.run_query.gate, "confirm_before");
+  assert.equal(migrated.tools.run_query.requireReason, true);
+  assert.equal(migrated.tools.run_query.rateLimited, true);
+  assert.equal(migrated.tools.export_query.gate, "confirm_before");
+  assert.equal(migrated.tools.execute_write.gate, "off");
+
+  // Clean up test key back to c1/c2 for prune check
+  await store.setEnabledIds(["c2"]);
   const pruned = await store.pruneUnknownIds(new Set(["c2", "c3"]));
   assert.deepEqual(pruned, ["c2"]);
   assert.deepEqual(store.listEnabledIds(), ["c2"]);
 });
 
-test("policy clamping forbids review_results and confirm_and_review for export_query and execute_write", () => {
-  assert.equal(DEFAULT_TOOL_POLICIES.execute_write, "off");
+test("policy clamping forbids review_results and confirm_and_review for export_query, execute_write, and execute_script", () => {
+  assert.equal(DEFAULT_TOOL_POLICIES.execute_write.gate, "off");
+  assert.equal(DEFAULT_TOOL_POLICIES.execute_script.gate, "off");
+  for (const preset of Object.values(TOOL_PRESETS)) {
+    assert.equal(preset.gates.execute_script, "off");
+  }
   assert.deepEqual(ALLOWED_POLICIES_BY_TOOL.export_query, [
     "off",
     "allow",
     "confirm_before",
   ]);
   assert.deepEqual(ALLOWED_POLICIES_BY_TOOL.execute_write, [
+    "off",
+    "confirm_before",
+    "allow",
+  ]);
+  assert.deepEqual(ALLOWED_POLICIES_BY_TOOL.execute_script, [
     "off",
     "confirm_before",
     "allow",
@@ -129,18 +192,32 @@ test("policy clamping forbids review_results and confirm_and_review for export_q
     sanitizeToolPolicy("execute_write", "confirm_and_review"),
     "confirm_before"
   );
+  assert.equal(sanitizeToolPolicy("execute_script", "review_results"), "confirm_before");
+  assert.equal(
+    sanitizeToolPolicy("execute_script", "confirm_and_review"),
+    "confirm_before"
+  );
   const parsed = parseToolPolicies(
     JSON.stringify({
-      run_query: "review_results",
-      export_query: "review_results",
-      execute_write: "review_results",
+      list_tables: { gate: "allow", requireReason: false },
+      run_query: { gate: "review_results", requireReason: true },
+      export_query: { gate: "review_results", requireReason: false },
+      execute_write: { gate: "review_results", requireReason: true },
+      execute_script: { gate: "review_results", requireReason: true },
     })
   );
-  assert.equal(parsed.run_query, "review_results");
-  assert.equal(parsed.export_query, "confirm_before");
-  assert.equal(parsed.execute_write, "confirm_before");
+  assert.equal(parsed.list_tables.requireReason, false);
+  assert.equal(parsed.run_query.gate, "review_results");
+  assert.equal(parsed.run_query.requireReason, true);
+  assert.equal(parsed.export_query.gate, "confirm_before");
+  assert.equal(parsed.export_query.requireReason, false);
+  assert.equal(parsed.execute_write.gate, "confirm_before");
+  assert.equal(parsed.execute_script.gate, "confirm_before");
   assert.equal(
-    summarizeToolPolicies({ ...DEFAULT_TOOL_POLICIES, execute_write: "confirm_before" }),
+    summarizeToolPolicies({
+      ...DEFAULT_TOOL_POLICIES,
+      execute_write: { gate: "confirm_before", requireReason: true, rateLimited: true },
+    }),
     "Dev Read/Write"
   );
 });
@@ -258,7 +335,7 @@ test("executeWithPolicy enforces fail-closed elicitation for confirm_before, rev
       }),
   });
   assert.equal(executed, 2);
-  assert.match(seenReviewMsg, /Purpose: Inspect active customer emails/);
+  assert.match(seenReviewMsg, /\*\*Purpose:\*\* Inspect active customer emails/);
   assert.match(seenReviewMsg, /secret@example\.com/);
   assert.equal(reviewDecline.declined, true);
   assert.equal("result" in reviewDecline, false);
@@ -294,7 +371,7 @@ test("executeWithPolicy enforces fail-closed elicitation for confirm_before, rev
   assert.deepEqual(bothAccept.result, { count: 42 });
 });
 
-test("formatResultReviewMessage enforces bounded output size", () => {
+test("formatResultReviewMessage and formatMarkdownTable format SQL fences, GFM tables, and bounded output", () => {
   const msg = formatResultReviewMessage({
     toolName: "run_query",
     connectionName: "BigDB",
@@ -304,7 +381,46 @@ test("formatResultReviewMessage enforces bounded output size", () => {
     summaryLine: "Returned 100 rows",
     previewLines: Array.from({ length: 10 }, (_, i) => `row-${i}-${"z".repeat(400)}`),
   });
-  assert.equal(Buffer.byteLength(msg, "utf8") <= 1800, true);
+  assert.equal(Buffer.byteLength(msg, "utf8") <= 2600, true);
+
+  // Single-row wide result -> vertical Column | Value table + preserved COUNT(*) in ```sql fence
+  const wideSingle = formatResultReviewMessage({
+    toolName: "run_query",
+    connectionName: "chinook MySQL",
+    dialect: "mysql",
+    reason: "Summarize catalog size",
+    sql: "SELECT COUNT(*) AS track_count, ROUND(AVG(UnitPrice), 2) AS avg_price FROM Track",
+    summaryLine: "1 row(s), 3 column(s) in 4 ms.",
+    previewTable: {
+      columns: ["artist_count", "track_count", "avg_price"],
+      rows: [[275, 3503, "0.99"]],
+      totalRows: 1,
+    },
+  });
+  assert.match(wideSingle, /```sql\nSELECT COUNT\(\*\)/);
+  assert.match(wideSingle, /\| Column \| Value \|\n\| --- \| --- \|/);
+  assert.match(wideSingle, /\| `artist_count` \| 275 \|/);
+  assert.match(wideSingle, /\| `track_count` \| 3503 \|/);
+
+  // Multi-row result -> horizontal GFM table with escaped pipes & collapsed newlines
+  const multi = formatMarkdownTable({
+    columns: ["id", "note"],
+    rows: [
+      [1, "a | b\nline2"],
+      [2, null],
+    ],
+    totalRows: 5,
+  });
+  assert.match(multi, /\| id \| note \|/);
+  assert.match(multi, /\| 1 \| a \\\| b line2 \|/);
+  assert.match(multi, /\| 2 \| \*NULL\* \|/);
+  assert.match(multi, /Showing 2 of 5 returned rows/);
+
+  // Empty result
+  assert.equal(
+    formatMarkdownTable({ columns: ["a"], rows: [], totalRows: 0 }),
+    "_No rows returned._"
+  );
 });
 
 test("server definition helpers build launch commands and keep passwords out of argv and logs", () => {
@@ -351,18 +467,50 @@ test("server definition helpers build launch commands and keep passwords out of 
       maxConcurrentQueries: 2,
       maxQueriesPerMinute: 60,
       exportDirectory: ".dripdb-exports",
+      dbSkillTable: "_dripdb_mcp_skill",
     },
     policy: {
       enabled: true,
-      requireReason: true,
       tools: { ...DEFAULT_TOOL_POLICIES },
+      loadDbSkill: false,
+      dbSkillTable: "",
     },
     resolvedExportDir: "/ws/.dripdb-exports",
     baseEnv: autoSpec.env,
   });
+  assert.equal(baseEnv.DRIPDB_MCP_DB_SKILL_TABLE, undefined);
 
-  assert.equal(baseEnv.DRIPDB_MCP_REQUIRE_REASON, "1");
-  assert.equal(parseToolPolicies(baseEnv.DRIPDB_MCP_TOOL_POLICIES).run_query, "confirm_before");
+  const skillEnabledEnv = buildBaseServerEnv({
+    conn,
+    settings: {
+      nodeRuntime: "auto",
+      customNodePath: "",
+      requireQueryReason: true,
+      queryTimeoutMs: 15000,
+      maxPreviewRows: 100,
+      maxPayloadBytes: 65536,
+      maxCellBytes: 4096,
+      maxExportRows: 1000000,
+      maxConcurrentQueries: 2,
+      maxQueriesPerMinute: 60,
+      exportDirectory: ".dripdb-exports",
+      dbSkillTable: "_dripdb_mcp_skill",
+    },
+    policy: {
+      enabled: true,
+      tools: { ...DEFAULT_TOOL_POLICIES },
+      loadDbSkill: true,
+      dbSkillTable: "",
+    },
+    resolvedExportDir: "/ws/.dripdb-exports",
+    baseEnv: autoSpec.env,
+  });
+  assert.equal(skillEnabledEnv.DRIPDB_MCP_DB_SKILL_TABLE, "_dripdb_mcp_skill");
+
+  const parsedPolicies = parseToolPolicies(baseEnv.DRIPDB_MCP_TOOL_POLICIES);
+  assert.equal(parsedPolicies.run_query.gate, "confirm_before");
+  assert.equal(parsedPolicies.run_query.requireReason, true);
+  assert.equal(parsedPolicies.list_tables.requireReason, false);
 
   const fullEnv = injectCredentialsIntoEnv(baseEnv, {
     id: "pg-1",
@@ -385,8 +533,17 @@ test("server definition helpers build launch commands and keep passwords out of 
 test("loadConfigFromEnv validates required env vars and parses guardrails and policies", () => {
   assert.throws(() => loadConfigFromEnv({}), /DRIPDB_MCP_DIALECT/);
   assert.throws(
-    () => loadConfigFromEnv({ DRIPDB_MCP_DIALECT: "mysql" }),
-    /DRIPDB_MCP_HOST/
+    () =>
+      loadConfigFromEnv({
+        DRIPDB_MCP_DIALECT: "mysql",
+        DRIPDB_MCP_PASSWORD: "secret-should-not-leak",
+      }),
+    (err) => {
+      assert.match(err.message, /DRIPDB_MCP_HOST/);
+      assert.match(err.message, /DRIPDB_MCP_PASSWORD/);
+      assert.equal(err.message.includes("secret-should-not-leak"), false);
+      return true;
+    }
   );
 
   const cfg = loadConfigFromEnv({
@@ -406,9 +563,9 @@ test("loadConfigFromEnv validates required env vars and parses guardrails and po
   assert.equal(cfg.port, 5432);
   assert.equal(cfg.ssl, "require");
   assert.equal(cfg.queryTimeoutMs, 15000);
-  assert.equal(cfg.requireReason, false);
-  assert.equal(cfg.toolPolicies.run_query, "review_results");
-  assert.equal(cfg.toolPolicies.export_query, "confirm_before");
+  assert.equal(cfg.toolPolicies.run_query.gate, "review_results");
+  assert.equal(cfg.toolPolicies.run_query.requireReason, false);
+  assert.equal(cfg.toolPolicies.export_query.gate, "confirm_before");
 });
 
 test("rate limiter, concurrency limiter, cell truncation, and CSV formatting behave safely", async () => {
@@ -467,4 +624,182 @@ test("resolveExportPath rejects directory traversal, absolute paths, and symlink
   );
 
   fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+test("DB skill validation, formatting, adapter loading, and instructions builder", async () => {
+  assert.equal(isValidSkillTableName("_dripdb_mcp_skill"), true);
+  assert.equal(isValidSkillTableName("analytics.ai_context"), true);
+  assert.equal(isValidSkillTableName("t; DROP TABLE users"), false);
+  assert.equal(isValidSkillTableName("1bad_start"), false);
+  assert.equal(sanitizeDbSkillTableName("  analytics.ai_context  "), "analytics.ai_context");
+  assert.equal(sanitizeDbSkillTableName("bad table"), null);
+
+  const formatted = formatDbSkillRows(
+    [
+      { name: "title", type: "VARCHAR" },
+      { name: "content", type: "TEXT" },
+      { name: "enabled", type: "TINYINT" },
+    ],
+    [
+      ["Customers", "Join CustomerId to Invoice.CustomerId.", 1],
+      ["Disabled Row", "Should not appear", 0],
+      ["Inactive String", "Also skipped", "false"],
+      ["Pricing", "Amounts are USD.", true],
+    ],
+    70
+  );
+  assert.ok(formatted);
+  assert.equal(formatted.rowCount, 2);
+  assert.equal(formatted.truncated, true);
+  assert.equal(Buffer.byteLength(formatted.markdown, "utf8") <= 70, true);
+  assert.equal(formatted.markdown.includes("Should not appear"), false);
+
+  const mockAdapterOk = {
+    async runQuery(sql) {
+      assert.match(sql, /^SELECT \* FROM `_dripdb_mcp_skill` LIMIT 20$/);
+      return {
+        columns: [
+          { name: "topic", type: "VARCHAR" },
+          { name: "guidance", type: "TEXT" },
+        ],
+        rows: [["Invoices", "Use InvoiceDate for fiscal quarters."]],
+        rowsReturned: 1,
+        truncated: false,
+        truncatedReason: null,
+        executionMs: 1,
+      };
+    },
+  };
+  const loaded = await loadDbSkillFromAdapter(
+    mockAdapterOk,
+    "mysql",
+    "_dripdb_mcp_skill"
+  );
+  assert.ok(loaded);
+  assert.match(loaded.markdown, /### Invoices/);
+  assert.match(loaded.markdown, /fiscal quarters/);
+
+  const mockAdapterErr = {
+    async runQuery() {
+      throw new Error("Table does not exist");
+    },
+  };
+  const failed = await loadDbSkillFromAdapter(
+    mockAdapterErr,
+    "postgres",
+    "missing_table"
+  );
+  assert.equal(failed, null);
+
+  const cfg = loadConfigFromEnv({
+    DRIPDB_MCP_DIALECT: "mysql",
+    DRIPDB_MCP_HOST: "127.0.0.1",
+    DRIPDB_MCP_DATABASE: "chinook",
+    DRIPDB_MCP_USER: "ro",
+    DRIPDB_MCP_CONNECTION_NAME: "Chinook MySQL",
+    DRIPDB_MCP_DB_SKILL_TABLE: "_dripdb_mcp_skill",
+  });
+  assert.equal(cfg.dbSkillTable, "_dripdb_mcp_skill");
+
+  const instructions = buildServerInstructions(cfg, loaded, {
+    engine: "MariaDB",
+    version: "11.4.3-MariaDB",
+  });
+  assert.match(instructions, /Chinook MySQL/);
+  assert.match(instructions, /MariaDB 11\.4\.3-MariaDB/);
+  assert.match(instructions, /READ ONLY transactions/);
+  assert.match(instructions, /read-only \(write tools are disabled\)/);
+  assert.equal(/maxQueriesPerMinute|queries\/minute/i.test(instructions), false);
+  assert.equal(instructions.includes("execute_script"), false);
+  assert.match(instructions, /Database-Provided Domain Guidance/);
+  assert.match(instructions, /fiscal quarters/);
+
+  const scriptInstructions = buildServerInstructions(
+    {
+      ...cfg,
+      toolPolicies: {
+        ...cfg.toolPolicies,
+        execute_script: { gate: "confirm_before", requireReason: true, rateLimited: true },
+      },
+    },
+    null,
+    { engine: "PostgreSQL", version: "16.4" }
+  );
+  assert.match(scriptInstructions, /PostgreSQL 16\.4/);
+  assert.match(scriptInstructions, /execute_script/);
+});
+
+test("normalizeMysqlScriptResults and normalizePgScriptResults normalize multi-statement results safely", () => {
+  // Single MySQL ResultSetHeader
+  const singleHeader = normalizeMysqlScriptResults(
+    { affectedRows: 3, insertId: 12 },
+    undefined,
+    10,
+    64
+  );
+  assert.deepEqual(singleHeader, [
+    { index: 0, affectedRows: 3, insertId: "12" },
+  ]);
+
+  // Single MySQL rowset with JSON array cell
+  const singleSelect = normalizeMysqlScriptResults(
+    [[1, [10, 20]]],
+    [
+      { name: "id", type: 3 },
+      { name: "tags", type: 245 },
+    ],
+    10,
+    64
+  );
+  assert.equal(singleSelect.length, 1);
+  assert.equal(singleSelect[0].columns[1].name, "tags");
+  assert.deepEqual(singleSelect[0].rows, [[1, "[10,20]"]]);
+
+  // Multi-statement MySQL: CREATE TEMP TABLE + SELECT with row/cell truncation
+  const multiMysql = normalizeMysqlScriptResults(
+    [
+      { affectedRows: 0, insertId: 0 },
+      [
+        [1, "alpha"],
+        [2, "x".repeat(100)],
+        [3, "gamma"],
+      ],
+    ],
+    [
+      undefined,
+      [
+        { name: "id", type: 3 },
+        { name: "label", type: 253 },
+      ],
+    ],
+    2,
+    24
+  );
+  assert.equal(multiMysql.length, 2);
+  assert.equal(multiMysql[0].affectedRows, 0);
+  assert.equal(multiMysql[0].insertId, null);
+  assert.equal(multiMysql[1].rows.length, 2);
+  assert.equal(multiMysql[1].rowsTruncated, true);
+  assert.equal(Buffer.byteLength(multiMysql[1].rows[1][1], "utf8") <= 24, true);
+
+  // Postgres single + multi QueryResult
+  const multiPg = normalizePgScriptResults(
+    [
+      { command: "CREATE", rowCount: null, rows: [], fields: [] },
+      {
+        command: "SELECT",
+        rowCount: 3,
+        rows: [[1], [2], [3]],
+        fields: [{ name: "n", dataTypeID: 23 }],
+      },
+    ],
+    2,
+    64
+  );
+  assert.equal(multiPg.length, 2);
+  assert.equal(multiPg[0].command, "CREATE");
+  assert.equal(multiPg[0].affectedRows, null);
+  assert.equal(multiPg[1].command, "SELECT");
+  assert.deepEqual(multiPg[1].rows, [[1], [2]]);
+  assert.equal(multiPg[1].rowsTruncated, true);
 });

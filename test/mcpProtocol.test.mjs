@@ -32,14 +32,14 @@ function makeTestConfig(exportDir, overrides = {}) {
     password: "pw",
     ssl: "disable",
     exportDir,
-    requireReason: true,
     toolPolicies: {
-      list_tables: "allow",
-      describe_table: "allow",
-      explain_query: "off",
-      run_query: "review_results",
-      export_query: "confirm_before",
-      execute_write: "off",
+      list_tables: { gate: "allow", requireReason: true, rateLimited: false },
+      describe_table: { gate: "allow", requireReason: false, rateLimited: false },
+      explain_query: { gate: "off", requireReason: false, rateLimited: false },
+      run_query: { gate: "review_results", requireReason: true, rateLimited: true },
+      export_query: { gate: "confirm_before", requireReason: true, rateLimited: true },
+      execute_write: { gate: "off", requireReason: true, rateLimited: true },
+      execute_script: { gate: "off", requireReason: true, rateLimited: true },
     },
     queryTimeoutMs: 5000,
     maxPreviewRows: 50,
@@ -136,6 +136,17 @@ function makeMockAdapter() {
         executionMs: 2,
       };
     },
+    async executeScript(sql) {
+      calls.push(`executeScript:${sql}`);
+      return {
+        statementCount: 2,
+        results: [
+          { index: 0, affectedRows: 0, insertId: null },
+          { index: 1, affectedRows: 1, columns: [{ name: "n", type: "INT" }], rows: [[42]], rowsTruncated: false },
+        ],
+        executionMs: 4,
+      };
+    },
     async close() {},
   };
   return adapter;
@@ -205,7 +216,7 @@ test("MCP protocol: hides off tools, enforces requireReason, fails closed, and h
   assert.equal(declinedRun.isError, true);
   assert.match(declinedRun.content[0].text, /declined sharing results/i);
   assert.equal(declinedRun.content[0].text.includes("hannah@example.com"), false);
-  assert.match(seenMessages.at(-1), /Purpose: Check customer email/);
+  assert.match(seenMessages.at(-1), /\*\*Purpose:\*\* Check customer email/);
   assert.match(seenMessages.at(-1), /hannah@example\.com/);
 
   // review_results returns full payload when accepted
@@ -298,12 +309,13 @@ test("MCP protocol: hides off tools, enforces requireReason, fails closed, and h
   // 3. Opt-in execute_write: confirm_before uses default:false, blocks when declined/false, executes dry_run on accept
   const writeConfig = makeTestConfig(tmpDir, {
     toolPolicies: {
-      list_tables: "allow",
-      describe_table: "allow",
-      explain_query: "off",
-      run_query: "confirm_before",
-      export_query: "confirm_before",
-      execute_write: "confirm_before",
+      list_tables: { gate: "allow", requireReason: false, rateLimited: false },
+      describe_table: { gate: "allow", requireReason: false, rateLimited: false },
+      explain_query: { gate: "off", requireReason: false, rateLimited: false },
+      run_query: { gate: "confirm_before", requireReason: true, rateLimited: true },
+      export_query: { gate: "confirm_before", requireReason: true, rateLimited: true },
+      execute_write: { gate: "confirm_before", requireReason: true, rateLimited: true },
+      execute_script: { gate: "off", requireReason: true, rateLimited: true },
     },
   });
   const writePrompts = [];
@@ -365,5 +377,154 @@ test("MCP protocol: hides off tools, enforces requireReason, fails closed, and h
 
   await writeClient.close();
   await writeServer.close();
+
+  // 4. Per-tool rate limiting: schema tools (rateLimited:false) never consume tokens, while run_query (rateLimited:true) does
+  const rlConfig = makeTestConfig(tmpDir, {
+    maxQueriesPerMinute: 1,
+    toolPolicies: {
+      list_tables: { gate: "allow", requireReason: false, rateLimited: false },
+      describe_table: { gate: "allow", requireReason: false, rateLimited: false },
+      explain_query: { gate: "allow", requireReason: false, rateLimited: false },
+      run_query: { gate: "allow", requireReason: false, rateLimited: true },
+      export_query: { gate: "off", requireReason: false, rateLimited: true },
+      execute_write: { gate: "off", requireReason: false, rateLimited: true },
+      execute_script: { gate: "off", requireReason: false, rateLimited: true },
+    },
+  });
+  const rlServer = createDripDbMcpServer(rlConfig, adapter);
+  const rlClient = new Client({ name: "rl-client", version: "1.0.0" }, {});
+  const [rc, rs] = InMemoryTransport.createLinkedPair();
+  await Promise.all([rlServer.connect(rs), rlClient.connect(rc)]);
+
+  for (let i = 0; i < 3; i++) {
+    const schemaCall = await rlClient.callTool({
+      name: "list_tables",
+      arguments: {},
+    });
+    assert.equal(schemaCall.isError, undefined);
+  }
+
+  const firstRun = await rlClient.callTool({
+    name: "run_query",
+    arguments: { sql: "SELECT 1" },
+  });
+  assert.equal(firstRun.isError, undefined);
+
+  const secondRun = await rlClient.callTool({
+    name: "run_query",
+    arguments: { sql: "SELECT 1" },
+  });
+  assert.equal(secondRun.isError, true);
+  assert.match(secondRun.content[0].text, /Rate limit exceeded/i);
+
+  await rlClient.close();
+  await rlServer.close();
+
+  // 5. MCP instructions and optional DB-sourced skill resource (`dripdb://<id>/skill`)
+  const noSkillServer = createDripDbMcpServer(makeTestConfig(tmpDir), adapter, null);
+  const noSkillClient = new Client({ name: "noskill-client", version: "1.0.0" }, {});
+  const [nsc, nss] = InMemoryTransport.createLinkedPair();
+  await Promise.all([noSkillServer.connect(nss), noSkillClient.connect(nsc)]);
+
+  assert.match(noSkillClient.getInstructions() ?? "", /Test DB/);
+  const noSkillResources = await noSkillClient.listResources();
+  assert.equal(noSkillResources.resources.length, 0);
+
+  await noSkillClient.close();
+  await noSkillServer.close();
+
+  const skillServer = createDripDbMcpServer(makeTestConfig(tmpDir), adapter, {
+    tableName: "_dripdb_mcp_skill",
+    markdown: "### Joins\nAlways join Customer.CustomerId = Invoice.CustomerId.",
+    rowCount: 1,
+    truncated: false,
+  });
+  const skillClient = new Client({ name: "skill-client", version: "1.0.0" }, {});
+  const [sc, ss] = InMemoryTransport.createLinkedPair();
+  await Promise.all([skillServer.connect(ss), skillClient.connect(sc)]);
+
+  const instructions = skillClient.getInstructions() ?? "";
+  assert.match(instructions, /Test DB/);
+  assert.match(instructions, /Database-Provided Domain Guidance/);
+  assert.match(instructions, /Customer\.CustomerId = Invoice\.CustomerId/);
+
+  const resList = await skillClient.listResources();
+  assert.equal(resList.resources.length, 1);
+  assert.equal(resList.resources[0].uri, "dripdb://conn-1/skill");
+  assert.equal(resList.resources[0].mimeType, "text/markdown");
+
+  const readRes = await skillClient.readResource({ uri: "dripdb://conn-1/skill" });
+  assert.equal(readRes.contents.length, 1);
+  assert.match(readRes.contents[0].text, /Customer\.CustomerId/);
+
+  await skillClient.close();
+  await skillServer.close();
+
+  // 6. Opt-in execute_script + backend version surfacing in instructions
+  const scriptConfig = makeTestConfig(tmpDir, {
+    toolPolicies: {
+      list_tables: { gate: "allow", requireReason: false, rateLimited: false },
+      describe_table: { gate: "allow", requireReason: false, rateLimited: false },
+      explain_query: { gate: "off", requireReason: false, rateLimited: false },
+      run_query: { gate: "allow", requireReason: false, rateLimited: true },
+      export_query: { gate: "off", requireReason: false, rateLimited: true },
+      execute_write: { gate: "off", requireReason: false, rateLimited: true },
+      execute_script: { gate: "confirm_before", requireReason: true, rateLimited: true },
+    },
+  });
+  const scriptPrompts = [];
+  const scriptDecisions = [];
+  const scriptServer = createDripDbMcpServer(scriptConfig, adapter, null, {
+    engine: "MariaDB",
+    version: "11.4.3-MariaDB",
+  });
+  const scriptClient = new Client(
+    { name: "script-client", version: "1.0.0" },
+    { capabilities: { elicitation: {} } }
+  );
+  scriptClient.setRequestHandler(ElicitRequestSchema, async (req) => {
+    scriptPrompts.push(req.params);
+    return (
+      scriptDecisions.shift() ?? { action: "accept", content: { approve: false } }
+    );
+  });
+  const [scc, scs] = InMemoryTransport.createLinkedPair();
+  await Promise.all([scriptServer.connect(scs), scriptClient.connect(scc)]);
+
+  assert.match(scriptClient.getInstructions() ?? "", /MariaDB 11\.4\.3-MariaDB/);
+  assert.match(scriptClient.getInstructions() ?? "", /execute_script/);
+
+  const callsBeforeScript = adapter.calls.length;
+  scriptDecisions.push({ action: "accept", content: { approve: false } });
+  const unapprovedScript = await scriptClient.callTool({
+    name: "execute_script",
+    arguments: {
+      sql: "CREATE TEMPORARY TABLE tmp_x (n INT); SELECT 42 AS n;",
+      reason: "Test multi-statement temp table workflow",
+    },
+  });
+  assert.equal(unapprovedScript.isError, true);
+  assert.equal(adapter.calls.length, callsBeforeScript);
+  assert.equal(
+    scriptPrompts[0].requestedSchema.properties.approve.default,
+    false
+  );
+  assert.match(scriptPrompts[0].message, /UNRESTRICTED MULTI-STATEMENT SCRIPT/);
+
+  scriptDecisions.push({ action: "accept", content: { approve: true } });
+  const approvedScript = await scriptClient.callTool({
+    name: "execute_script",
+    arguments: {
+      sql: "CREATE TEMPORARY TABLE tmp_x (n INT); SELECT 42 AS n;",
+      reason: "Test multi-statement temp table workflow",
+    },
+  });
+  assert.equal(approvedScript.isError, undefined);
+  const scriptPayload = JSON.parse(approvedScript.content[0].text);
+  assert.equal(scriptPayload.statementCount, 2);
+  assert.deepEqual(scriptPayload.results[1].rows, [[42]]);
+
+  await scriptClient.close();
+  await scriptServer.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

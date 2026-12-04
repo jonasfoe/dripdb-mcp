@@ -48,20 +48,20 @@
     "dripgrep.dripdb"
   ],
   "activationEvents": [
-    "onView:dripdbMcp.serversView",
+    "onStartupFinished",
+    "onCommand:dripdbMcp.configure",
     "onCommand:dripdbMcp.selectConnections",
     "onCommand:dripdbMcp.showStatus",
-    "onCommand:dripdbMcp.addConnection"
+    "onCommand:dripdbMcp.addConnection",
+    "onCommand:dripdbMcp.grantDripDbTrust",
+    "onCommand:dripdbMcp.showLogs"
   ],
   "contributes": {
-    "views": {
-      "explorer": [
-        {
-          "id": "dripdbMcp.serversView",
-          "name": "DripDB MCP"
-        }
-      ]
-    },
+    "chatSkills": [
+      {
+        "path": "./skills/dripdb-sql/SKILL.md"
+      }
+    ],
     "mcpServerDefinitionProviders": [
       {
         "id": "dripdbMcp.databases",
@@ -69,6 +69,11 @@
       }
     ],
     "commands": [
+      {
+        "command": "dripdbMcp.configure",
+        "title": "DripDB MCP: Configure MCP Servers",
+        "icon": "$(settings-gear)"
+      },
       {
         "command": "dripdbMcp.selectConnections",
         "title": "DripDB MCP: Select Connections to Expose"
@@ -83,65 +88,16 @@
         "icon": "$(add)"
       },
       {
-        "command": "dripdbMcp.toggleConnection",
-        "title": "Toggle MCP Exposure",
-        "icon": "$(plug)"
-      },
-      {
-        "command": "dripdbMcp.applyPreset",
-        "title": "Apply Tool Policy Preset...",
+        "command": "dripdbMcp.grantDripDbTrust",
+        "title": "DripDB MCP: Allow Credential Handoff in DripDB",
         "icon": "$(shield)"
       },
       {
-        "command": "dripdbMcp.configureToolPolicy",
-        "title": "Configure Tool Policy"
-      },
-      {
-        "command": "dripdbMcp.toggleRequireReason",
-        "title": "Toggle Require Query Reason"
-      },
-      {
-        "command": "dripdbMcp.refreshView",
-        "title": "Refresh",
-        "icon": "$(refresh)"
+        "command": "dripdbMcp.showLogs",
+        "title": "DripDB MCP: Show Output Log",
+        "icon": "$(output)"
       }
     ],
-    "menus": {
-      "view/title": [
-        {
-          "command": "dripdbMcp.addConnection",
-          "when": "view == dripdbMcp.serversView",
-          "group": "navigation"
-        },
-        {
-          "command": "dripdbMcp.refreshView",
-          "when": "view == dripdbMcp.serversView",
-          "group": "navigation"
-        }
-      ],
-      "view/item/context": [
-        {
-          "command": "dripdbMcp.toggleConnection",
-          "when": "view == dripdbMcp.serversView && (viewItem == mcpConnectionEnabled || viewItem == mcpConnectionDisabled)",
-          "group": "inline"
-        },
-        {
-          "command": "dripdbMcp.applyPreset",
-          "when": "view == dripdbMcp.serversView && (viewItem == mcpConnectionEnabled || viewItem == mcpConnectionDisabled)",
-          "group": "1_actions"
-        },
-        {
-          "command": "dripdbMcp.configureToolPolicy",
-          "when": "view == dripdbMcp.serversView && viewItem == mcpTool",
-          "group": "inline"
-        },
-        {
-          "command": "dripdbMcp.toggleRequireReason",
-          "when": "view == dripdbMcp.serversView && viewItem == mcpRequireReason",
-          "group": "inline"
-        }
-      ]
-    },
     "configuration": {
       "title": "DripDB MCP",
       "properties": {
@@ -163,7 +119,7 @@
         "dripdbMcp.requireQueryReason": {
           "type": "boolean",
           "default": true,
-          "description": "Default for new MCP connections: require agents to supply a 'reason' explaining query purpose (surfaced in elicitation prompts; toggleable per connection)."
+          "description": "Default for run_query, export_query, and execute_write on newly added connections: require agents to supply a 'reason' explaining purpose (toggleable per connection, per tool)."
         },
         "dripdbMcp.queryTimeoutMs": {
           "type": "number",
@@ -214,6 +170,11 @@
           "type": "string",
           "default": ".dripdb-exports",
           "description": "Workspace-relative (or absolute allowlisted) directory where export_query writes CSV, TSV, and Parquet dumps."
+        },
+        "dripdbMcp.dbSkillTable": {
+          "type": "string",
+          "default": "_dripdb_mcp_skill",
+          "description": "Default table or view name queried on MCP server startup when 'Load DB skill on init' is enabled for a connection."
         }
       }
     }

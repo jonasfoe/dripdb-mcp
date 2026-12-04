@@ -1,10 +1,18 @@
 import * as path from "path";
 import { parseToolPolicies } from "../policy";
 import type { DbDialect, McpServerEnvConfig, SslMode } from "../types";
+import { sanitizeDbSkillTableName } from "./dbSkill";
 
 export function logStderr(level: "info" | "warn" | "error", message: string): void {
   const ts = new Date().toISOString();
   process.stderr.write(`[dripdb-mcp ${ts}] [${level}] ${message}\n`);
+}
+
+function getSafeEnvDiagnosticSuffix(env: NodeJS.ProcessEnv): string {
+  const keys = Object.keys(env)
+    .filter((k) => k.startsWith("DRIPDB_MCP_"))
+    .sort();
+  return ` (received DRIPDB_MCP_* keys: ${JSON.stringify(keys)})`;
 }
 
 function parsePositiveInt(
@@ -26,10 +34,13 @@ function parseBooleanEnv(raw: string | undefined, fallback: boolean): boolean {
   return fallback;
 }
 
-function parseDialect(raw: string | undefined): DbDialect {
+function parseDialect(
+  raw: string | undefined,
+  envForDiag: NodeJS.ProcessEnv
+): DbDialect {
   if (raw === "mysql" || raw === "postgres") return raw;
   throw new Error(
-    `Missing or invalid DRIPDB_MCP_DIALECT (${raw ?? "unset"}); expected "mysql" or "postgres".`
+    `Missing or invalid DRIPDB_MCP_DIALECT (${raw ?? "unset"}); expected "mysql" or "postgres".${getSafeEnvDiagnosticSuffix(envForDiag)}`
   );
 }
 
@@ -43,20 +54,21 @@ function parseSslMode(raw: string | undefined): SslMode {
 export function loadConfigFromEnv(
   env: NodeJS.ProcessEnv = process.env
 ): McpServerEnvConfig {
-  const dialect = parseDialect(env.DRIPDB_MCP_DIALECT);
+  const diag = getSafeEnvDiagnosticSuffix(env);
+  const dialect = parseDialect(env.DRIPDB_MCP_DIALECT, env);
   const host = env.DRIPDB_MCP_HOST?.trim() ?? "";
   if (!host) {
-    throw new Error("Missing DRIPDB_MCP_HOST in MCP server environment.");
+    throw new Error(`Missing DRIPDB_MCP_HOST in MCP server environment.${diag}`);
   }
 
   const database = env.DRIPDB_MCP_DATABASE?.trim() ?? "";
   if (!database) {
-    throw new Error("Missing DRIPDB_MCP_DATABASE in MCP server environment.");
+    throw new Error(`Missing DRIPDB_MCP_DATABASE in MCP server environment.${diag}`);
   }
 
   const user = env.DRIPDB_MCP_USER?.trim() ?? "";
   if (!user) {
-    throw new Error("Missing DRIPDB_MCP_USER in MCP server environment.");
+    throw new Error(`Missing DRIPDB_MCP_USER in MCP server environment.${diag}`);
   }
 
   const defaultPort = dialect === "postgres" ? 5432 : 3306;
@@ -67,6 +79,16 @@ export function loadConfigFromEnv(
 
   const exportDirRaw = env.DRIPDB_MCP_EXPORT_DIR?.trim() || ".dripdb-exports";
   const exportDir = path.resolve(exportDirRaw);
+
+  const legacyReason = parseBooleanEnv(env.DRIPDB_MCP_REQUIRE_REASON, true);
+  const rawDbSkillTable = env.DRIPDB_MCP_DB_SKILL_TABLE?.trim() || "";
+  const dbSkillTable = sanitizeDbSkillTableName(rawDbSkillTable);
+  if (rawDbSkillTable && !dbSkillTable) {
+    logStderr(
+      "warn",
+      `Ignoring invalid DRIPDB_MCP_DB_SKILL_TABLE identifier "${rawDbSkillTable}".`
+    );
+  }
 
   return {
     connectionId: env.DRIPDB_MCP_CONNECTION_ID?.trim() || "default",
@@ -79,8 +101,7 @@ export function loadConfigFromEnv(
     password: env.DRIPDB_MCP_PASSWORD ?? "",
     ssl: parseSslMode(env.DRIPDB_MCP_SSL),
     exportDir,
-    requireReason: parseBooleanEnv(env.DRIPDB_MCP_REQUIRE_REASON, true),
-    toolPolicies: parseToolPolicies(env.DRIPDB_MCP_TOOL_POLICIES),
+    toolPolicies: parseToolPolicies(env.DRIPDB_MCP_TOOL_POLICIES, legacyReason),
     queryTimeoutMs: parsePositiveInt(env.DRIPDB_MCP_QUERY_TIMEOUT_MS, 15000, 1000),
     maxPreviewRows: parsePositiveInt(env.DRIPDB_MCP_MAX_PREVIEW_ROWS, 100, 1),
     maxPayloadBytes: parsePositiveInt(env.DRIPDB_MCP_MAX_PAYLOAD_BYTES, 65536, 4096),
@@ -88,5 +109,6 @@ export function loadConfigFromEnv(
     maxExportRows: parsePositiveInt(env.DRIPDB_MCP_MAX_EXPORT_ROWS, 1000000, 1),
     maxConcurrentQueries: parsePositiveInt(env.DRIPDB_MCP_MAX_CONCURRENT, 2, 1),
     maxQueriesPerMinute: parsePositiveInt(env.DRIPDB_MCP_MAX_QPM, 60, 1),
+    dbSkillTable,
   };
 }

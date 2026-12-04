@@ -3,11 +3,14 @@ import type {
   ExportFormat,
   ExportResult,
   QueryPreviewResult,
+  ScriptResult,
+  ServerBackendInfo,
   TableSummary,
   WriteResult,
 } from "../../types";
 
 export interface DbAdapter {
+  getServerInfo?(signal?: AbortSignal): Promise<ServerBackendInfo | null>;
   listTables(signal?: AbortSignal): Promise<TableSummary[]>;
   describeTable(
     table: string,
@@ -32,6 +35,7 @@ export interface DbAdapter {
     dryRun: boolean,
     signal?: AbortSignal
   ): Promise<WriteResult>;
+  executeScript(sql: string, signal?: AbortSignal): Promise<ScriptResult>;
   close(): Promise<void>;
 }
 

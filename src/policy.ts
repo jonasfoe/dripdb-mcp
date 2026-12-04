@@ -4,7 +4,9 @@ import type {
   ConnectionToolPolicies,
   ExportToolGatePolicy,
   McpToolName,
+  ScriptToolGatePolicy,
   ToolGatePolicy,
+  ToolPolicyEntry,
   ToolPresetId,
   WriteToolGatePolicy,
 } from "./types";
@@ -16,6 +18,7 @@ export const ALL_TOOL_NAMES: readonly McpToolName[] = [
   "run_query",
   "export_query",
   "execute_write",
+  "execute_script",
 ] as const;
 
 export const TOOL_LABELS: Record<McpToolName, string> = {
@@ -25,6 +28,7 @@ export const TOOL_LABELS: Record<McpToolName, string> = {
   run_query: "run_query",
   export_query: "export_query",
   execute_write: "execute_write",
+  execute_script: "execute_script",
 };
 
 const STANDARD_POLICIES: readonly ToolGatePolicy[] = [
@@ -47,6 +51,12 @@ const WRITE_POLICIES: readonly WriteToolGatePolicy[] = [
   "allow",
 ] as const;
 
+const SCRIPT_POLICIES: readonly ScriptToolGatePolicy[] = [
+  "off",
+  "confirm_before",
+  "allow",
+] as const;
+
 export const ALLOWED_POLICIES_BY_TOOL: {
   list_tables: readonly ToolGatePolicy[];
   describe_table: readonly ToolGatePolicy[];
@@ -54,6 +64,7 @@ export const ALLOWED_POLICIES_BY_TOOL: {
   run_query: readonly ToolGatePolicy[];
   export_query: readonly ExportToolGatePolicy[];
   execute_write: readonly WriteToolGatePolicy[];
+  execute_script: readonly ScriptToolGatePolicy[];
 } = {
   list_tables: STANDARD_POLICIES,
   describe_table: STANDARD_POLICIES,
@@ -61,119 +72,169 @@ export const ALLOWED_POLICIES_BY_TOOL: {
   run_query: STANDARD_POLICIES,
   export_query: EXPORT_POLICIES,
   execute_write: WRITE_POLICIES,
+  execute_script: SCRIPT_POLICIES,
 };
 
-export const DEFAULT_TOOL_POLICIES: ConnectionToolPolicies = {
-  list_tables: "allow",
-  describe_table: "allow",
-  explain_query: "allow",
-  run_query: "confirm_before",
-  export_query: "confirm_before",
-  execute_write: "off",
-};
+export function createDefaultToolPolicies(
+  defaultRequireReason = true
+): ConnectionToolPolicies {
+  return {
+    list_tables: { gate: "allow", requireReason: false, rateLimited: false },
+    describe_table: { gate: "allow", requireReason: false, rateLimited: false },
+    explain_query: { gate: "allow", requireReason: false, rateLimited: false },
+    run_query: {
+      gate: "confirm_before",
+      requireReason: defaultRequireReason,
+      rateLimited: true,
+    },
+    export_query: {
+      gate: "confirm_before",
+      requireReason: defaultRequireReason,
+      rateLimited: true,
+    },
+    execute_write: {
+      gate: "off",
+      requireReason: defaultRequireReason,
+      rateLimited: true,
+    },
+    execute_script: {
+      gate: "off",
+      requireReason: defaultRequireReason,
+      rateLimited: true,
+    },
+  };
+}
+
+export const DEFAULT_TOOL_POLICIES: ConnectionToolPolicies =
+  createDefaultToolPolicies(true);
+
+export interface ToolGateMap {
+  list_tables: ToolGatePolicy;
+  describe_table: ToolGatePolicy;
+  explain_query: ToolGatePolicy;
+  run_query: ToolGatePolicy;
+  export_query: ExportToolGatePolicy;
+  execute_write: WriteToolGatePolicy;
+  execute_script: ScriptToolGatePolicy;
+}
 
 export interface ToolPresetDefinition {
   id: ToolPresetId;
   label: string;
   description: string;
-  tools: ConnectionToolPolicies;
+  gates: ToolGateMap;
 }
 
 export const TOOL_PRESETS: Record<ToolPresetId, ToolPresetDefinition> = {
   safe_read: {
     id: "safe_read",
     label: "Safe Read (Confirm Query & Export)",
-    description: "Schema/explain allowed; confirm_before on run_query and export_query; writes off",
-    tools: {
+    description:
+      "Schema/explain allowed; confirm_before on run_query and export_query; writes/scripts off",
+    gates: {
       list_tables: "allow",
       describe_table: "allow",
       explain_query: "allow",
       run_query: "confirm_before",
       export_query: "confirm_before",
       execute_write: "off",
+      execute_script: "off",
     },
   },
   review_results: {
     id: "review_results",
     label: "Review Query Results Before Sharing",
-    description: "Schema/explain allowed; review_results on run_query; confirm_before on export_query; writes off",
-    tools: {
+    description:
+      "Schema/explain allowed; review_results on run_query; confirm_before on export_query; writes/scripts off",
+    gates: {
       list_tables: "allow",
       describe_table: "allow",
       explain_query: "allow",
       run_query: "review_results",
       export_query: "confirm_before",
       execute_write: "off",
+      execute_script: "off",
     },
   },
   schema_only: {
     id: "schema_only",
     label: "Schema Only",
-    description: "list_tables, describe_table, explain_query allowed; run_query, export_query, and writes off",
-    tools: {
+    description:
+      "list_tables, describe_table, explain_query allowed; run_query, export_query, and writes/scripts off",
+    gates: {
       list_tables: "allow",
       describe_table: "allow",
       explain_query: "allow",
       run_query: "off",
       export_query: "off",
       execute_write: "off",
+      execute_script: "off",
     },
   },
   unrestricted_read: {
     id: "unrestricted_read",
     label: "Unrestricted Read-Only",
-    description: "All 5 read-only tools allowed without server-side elicitation prompts; writes off",
-    tools: {
+    description:
+      "All 5 read-only tools allowed without server-side elicitation prompts; writes/scripts off",
+    gates: {
       list_tables: "allow",
       describe_table: "allow",
       explain_query: "allow",
       run_query: "allow",
       export_query: "allow",
       execute_write: "off",
+      execute_script: "off",
     },
   },
   dev_read_write: {
     id: "dev_read_write",
     label: "Dev Read/Write (Confirm Writes)",
-    description: "Schema/explain allowed; confirm_before on run_query, export_query, and execute_write",
-    tools: {
+    description:
+      "Schema/explain allowed; confirm_before on run_query, export_query, and execute_write; execute_script off",
+    gates: {
       list_tables: "allow",
       describe_table: "allow",
       explain_query: "allow",
       run_query: "confirm_before",
       export_query: "confirm_before",
       execute_write: "confirm_before",
+      execute_script: "off",
     },
   },
 };
 
 export function createDefaultConnectionPolicy(
-  defaultRequireReason: boolean,
+  defaultRequireReason = true,
   enabled = false
 ): ConnectionMcpPolicy {
   return {
     enabled,
-    requireReason: defaultRequireReason,
-    tools: { ...DEFAULT_TOOL_POLICIES },
+    tools: createDefaultToolPolicies(defaultRequireReason),
+    loadDbSkill: false,
+    dbSkillTable: "",
   };
 }
 
 /**
- * Clamp and validate a policy value for a given tool.
+ * Clamp and validate a gate policy value for a given tool.
  * `export_query` and `execute_write` strictly forbid `review_results` and
  * `confirm_and_review`, coercing any such input to `confirm_before`.
  */
-export function sanitizeToolPolicy<T extends McpToolName>(
+export function sanitizeToolGate<T extends McpToolName>(
   tool: T,
   raw: unknown,
-  fallback: ConnectionToolPolicies[T] = DEFAULT_TOOL_POLICIES[tool]
-): ConnectionToolPolicies[T] {
-  if (tool === "export_query" || tool === "execute_write") {
+  fallback: ConnectionToolPolicies[T]["gate"] = DEFAULT_TOOL_POLICIES[tool].gate
+): ConnectionToolPolicies[T]["gate"] {
+  if (
+    tool === "export_query" ||
+    tool === "execute_write" ||
+    tool === "execute_script"
+  ) {
     if (raw === "off" || raw === "allow" || raw === "confirm_before") {
-      return raw as ConnectionToolPolicies[T];
+      return raw as ConnectionToolPolicies[T]["gate"];
     }
     if (raw === "review_results" || raw === "confirm_and_review") {
-      return "confirm_before" as ConnectionToolPolicies[T];
+      return "confirm_before" as ConnectionToolPolicies[T]["gate"];
     }
     return fallback;
   }
@@ -185,39 +246,95 @@ export function sanitizeToolPolicy<T extends McpToolName>(
     raw === "review_results" ||
     raw === "confirm_and_review"
   ) {
-    return raw as ConnectionToolPolicies[T];
+    return raw as ConnectionToolPolicies[T]["gate"];
   }
   return fallback;
 }
 
+export const sanitizeToolPolicy = sanitizeToolGate;
+
+function sanitizeToolEntry<T extends McpToolName>(
+  tool: T,
+  raw: unknown,
+  fallback: ToolPolicyEntry<ConnectionToolPolicies[T]["gate"]>,
+  legacyRequireReason?: boolean
+): ToolPolicyEntry<ConnectionToolPolicies[T]["gate"]> {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    return {
+      gate: sanitizeToolGate(tool, obj.gate, fallback.gate),
+      requireReason:
+        typeof obj.requireReason === "boolean"
+          ? obj.requireReason
+          : fallback.requireReason,
+      rateLimited:
+        typeof obj.rateLimited === "boolean"
+          ? obj.rateLimited
+          : fallback.rateLimited,
+    };
+  }
+  if (typeof raw === "string") {
+    return {
+      gate: sanitizeToolGate(tool, raw, fallback.gate),
+      requireReason:
+        typeof legacyRequireReason === "boolean"
+          ? legacyRequireReason
+          : fallback.requireReason,
+      rateLimited: fallback.rateLimited,
+    };
+  }
+  return { ...fallback };
+}
+
 export function sanitizeToolPolicies(
   raw: unknown,
-  fallback: ConnectionToolPolicies = DEFAULT_TOOL_POLICIES
+  fallback: ConnectionToolPolicies = DEFAULT_TOOL_POLICIES,
+  legacyRequireReason?: boolean
 ): ConnectionToolPolicies {
   const obj =
     raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   return {
-    list_tables: sanitizeToolPolicy("list_tables", obj.list_tables, fallback.list_tables),
-    describe_table: sanitizeToolPolicy(
+    list_tables: sanitizeToolEntry(
+      "list_tables",
+      obj.list_tables,
+      fallback.list_tables,
+      legacyRequireReason
+    ),
+    describe_table: sanitizeToolEntry(
       "describe_table",
       obj.describe_table,
-      fallback.describe_table
+      fallback.describe_table,
+      legacyRequireReason
     ),
-    explain_query: sanitizeToolPolicy(
+    explain_query: sanitizeToolEntry(
       "explain_query",
       obj.explain_query,
-      fallback.explain_query
+      fallback.explain_query,
+      legacyRequireReason
     ),
-    run_query: sanitizeToolPolicy("run_query", obj.run_query, fallback.run_query),
-    export_query: sanitizeToolPolicy(
+    run_query: sanitizeToolEntry(
+      "run_query",
+      obj.run_query,
+      fallback.run_query,
+      legacyRequireReason
+    ),
+    export_query: sanitizeToolEntry(
       "export_query",
       obj.export_query,
-      fallback.export_query
+      fallback.export_query,
+      legacyRequireReason
     ),
-    execute_write: sanitizeToolPolicy(
+    execute_write: sanitizeToolEntry(
       "execute_write",
       obj.execute_write,
-      fallback.execute_write
+      fallback.execute_write,
+      legacyRequireReason
+    ),
+    execute_script: sanitizeToolEntry(
+      "execute_script",
+      obj.execute_script,
+      fallback.execute_script,
+      legacyRequireReason
     ),
   };
 }
@@ -227,16 +344,25 @@ export function serializeToolPolicies(policies: ConnectionToolPolicies): string 
 }
 
 export function parseToolPolicies(
-  rawJson: string | undefined
+  rawJson: string | undefined,
+  legacyRequireReason?: boolean
 ): ConnectionToolPolicies {
+  const fallback =
+    typeof legacyRequireReason === "boolean"
+      ? createDefaultToolPolicies(legacyRequireReason)
+      : DEFAULT_TOOL_POLICIES;
   if (!rawJson || !rawJson.trim()) {
-    return { ...DEFAULT_TOOL_POLICIES };
+    return createDefaultToolPolicies(
+      typeof legacyRequireReason === "boolean" ? legacyRequireReason : true
+    );
   }
   try {
     const parsed: unknown = JSON.parse(rawJson);
-    return sanitizeToolPolicies(parsed);
+    return sanitizeToolPolicies(parsed, fallback, legacyRequireReason);
   } catch {
-    return { ...DEFAULT_TOOL_POLICIES };
+    return createDefaultToolPolicies(
+      typeof legacyRequireReason === "boolean" ? legacyRequireReason : true
+    );
   }
 }
 
@@ -259,6 +385,9 @@ export function formatPolicyDescription(
   policy: ToolGatePolicy,
   tool?: McpToolName
 ): string {
+  if (tool === "execute_script" && policy === "allow") {
+    return "Executes unrestricted multi-statement SQL without server-side confirmation (dangerous — local dev only)";
+  }
   if (tool === "execute_write" && policy === "allow") {
     return "Executes writes without server-side confirmation (local dev only)";
   }
@@ -279,7 +408,7 @@ export function formatPolicyDescription(
 export function summarizeToolPolicies(tools: ConnectionToolPolicies): string {
   for (const preset of Object.values(TOOL_PRESETS)) {
     const matches = ALL_TOOL_NAMES.every(
-      (name) => tools[name] === preset.tools[name]
+      (name) => tools[name].gate === preset.gates[name]
     );
     if (matches) {
       switch (preset.id) {
@@ -296,14 +425,15 @@ export function summarizeToolPolicies(tools: ConnectionToolPolicies): string {
       }
     }
   }
-  const activeCount = ALL_TOOL_NAMES.filter((t) => tools[t] !== "off").length;
+  const activeCount = ALL_TOOL_NAMES.filter((t) => tools[t].gate !== "off").length;
   return `Custom (${activeCount}/${ALL_TOOL_NAMES.length} tools)`;
 }
 
 export function computePolicyVersionSuffix(policy: ConnectionMcpPolicy): string {
   const canonical = JSON.stringify({
-    requireReason: policy.requireReason,
     tools: sanitizeToolPolicies(policy.tools),
+    loadDbSkill: policy.loadDbSkill === true,
+    dbSkillTable: (policy.dbSkillTable ?? "").trim(),
   });
   return crypto.createHash("sha256").update(canonical).digest("hex").slice(0, 8);
 }

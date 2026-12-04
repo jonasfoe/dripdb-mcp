@@ -1,7 +1,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { McpServerEnvConfig } from "../types";
+import type { McpServerEnvConfig, ServerBackendInfo } from "../types";
 import type { DbAdapter } from "./db/adapter";
+import { buildServerInstructions, type LoadedDbSkill } from "./dbSkill";
 import {
   executeWithPolicy,
   formatBeforeExecutionMessage,
@@ -56,30 +57,23 @@ function buildReasonSchema(required: boolean) {
     : base.optional();
 }
 
-function formatPreviewRows(
-  columns: Array<{ name: string; type: string }>,
-  rows: unknown[][]
-): string[] {
-  const header = columns.map((c) => c.name).join(" | ");
-  const lines = header ? [header] : [];
-  for (const row of rows.slice(0, 5)) {
-    lines.push(row.map((cell) => JSON.stringify(cell)).join(" | "));
-  }
-  return lines;
-}
-
 export function createDripDbMcpServer(
   config: McpServerEnvConfig,
-  adapter: DbAdapter
+  adapter: DbAdapter,
+  dbSkill?: LoadedDbSkill | null,
+  backendInfo?: ServerBackendInfo | null
 ): McpServer {
   const rateLimiter = new TokenBucketRateLimiter(config.maxQueriesPerMinute);
   const concurrency = new ConcurrencyLimiter(config.maxConcurrentQueries);
 
   const runGuarded = async <T>(
     signal: AbortSignal | undefined,
+    rateLimited: boolean,
     fn: () => Promise<T>
   ): Promise<T> => {
-    rateLimiter.assertAllowed();
+    if (rateLimited) {
+      rateLimiter.assertAllowed();
+    }
     return concurrency.run(async () => {
       if (signal?.aborted) {
         throw new Error("Request aborted.");
@@ -88,21 +82,49 @@ export function createDripDbMcpServer(
     });
   };
 
-  const server = new McpServer({
-    name: "dripdb-mcp",
-    version: "0.1.0",
-  });
+  const server = new McpServer(
+    {
+      name: "dripdb-mcp",
+      version: "0.1.0",
+    },
+    {
+      capabilities: {
+        resources: {},
+      },
+      instructions: buildServerInstructions(config, dbSkill, backendInfo),
+    }
+  );
 
-  const reasonSchema = buildReasonSchema(config.requireReason);
+  if (dbSkill?.markdown) {
+    server.registerResource(
+      "database-skill",
+      `dripdb://${encodeURIComponent(config.connectionId)}/skill`,
+      {
+        title: `${config.connectionName} — Database Skill`,
+        description: `Domain guidance loaded from ${dbSkill.tableName} on ${config.connectionName}`,
+        mimeType: "text/markdown",
+      },
+      async (uri) => ({
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: "text/markdown",
+            text: dbSkill.markdown,
+          },
+        ],
+      })
+    );
+  }
 
-  if (config.toolPolicies.list_tables !== "off") {
+  const listPolicy = config.toolPolicies.list_tables;
+  if (listPolicy.gate !== "off") {
     server.registerTool(
       "list_tables",
       {
         title: "List Database Tables",
         description: `List tables and views in "${config.connectionName}" (${config.dialect}) with estimated row counts.`,
         inputSchema: {
-          reason: reasonSchema,
+          reason: buildReasonSchema(listPolicy.requireReason),
         },
         annotations: {
           readOnlyHint: true,
@@ -116,7 +138,7 @@ export function createDripDbMcpServer(
           const outcome = await executeWithPolicy({
             client: server.server,
             toolName: "list_tables",
-            policy: config.toolPolicies.list_tables,
+            policy: listPolicy.gate,
             beforeMessage: formatBeforeExecutionMessage({
               toolName: "list_tables",
               connectionName: config.connectionName,
@@ -125,7 +147,9 @@ export function createDripDbMcpServer(
               detailLines: [`Database: ${config.database}`],
             }),
             execute: () =>
-              runGuarded(extra.signal, () => adapter.listTables(extra.signal)),
+              runGuarded(extra.signal, listPolicy.rateLimited, () =>
+                adapter.listTables(extra.signal)
+              ),
             formatReviewMessage: (tables) =>
               formatResultReviewMessage({
                 toolName: "list_tables",
@@ -133,12 +157,13 @@ export function createDripDbMcpServer(
                 dialect: config.dialect,
                 reason,
                 summaryLine: `Found ${tables.length} table(s)/view(s).`,
-                previewLines: tables
-                  .slice(0, 5)
-                  .map(
-                    (t) =>
-                      `${t.qualifiedName} (${t.tableType}, ~${t.estimatedRows ?? "?"} rows)`
-                  ),
+                previewTable: {
+                  columns: ["Table", "Type", "Est. Rows"],
+                  rows: tables
+                    .slice(0, 5)
+                    .map((t) => [t.qualifiedName, t.tableType, t.estimatedRows]),
+                  totalRows: tables.length,
+                },
               }),
           });
           if (outcome.declined) return errorContent(outcome.message);
@@ -155,7 +180,8 @@ export function createDripDbMcpServer(
     );
   }
 
-  if (config.toolPolicies.describe_table !== "off") {
+  const describePolicy = config.toolPolicies.describe_table;
+  if (describePolicy.gate !== "off") {
     server.registerTool(
       "describe_table",
       {
@@ -171,7 +197,7 @@ export function createDripDbMcpServer(
             .describe(
               "Schema name (PostgreSQL defaults to 'public'; MySQL uses the connected database)."
             ),
-          reason: reasonSchema,
+          reason: buildReasonSchema(describePolicy.requireReason),
         },
         annotations: {
           readOnlyHint: true,
@@ -187,7 +213,7 @@ export function createDripDbMcpServer(
           const outcome = await executeWithPolicy({
             client: server.server,
             toolName: "describe_table",
-            policy: config.toolPolicies.describe_table,
+            policy: describePolicy.gate,
             beforeMessage: formatBeforeExecutionMessage({
               toolName: "describe_table",
               connectionName: config.connectionName,
@@ -196,7 +222,7 @@ export function createDripDbMcpServer(
               detailLines: [`Target: ${targetSchema}.${table}`],
             }),
             execute: () =>
-              runGuarded(extra.signal, () =>
+              runGuarded(extra.signal, describePolicy.rateLimited, () =>
                 adapter.describeTable(table, schema, extra.signal)
               ),
             formatReviewMessage: (columns) =>
@@ -206,12 +232,18 @@ export function createDripDbMcpServer(
                 dialect: config.dialect,
                 reason,
                 summaryLine: `${targetSchema}.${table}: ${columns.length} column(s).`,
-                previewLines: columns
-                  .slice(0, 5)
-                  .map(
-                    (c) =>
-                      `${c.name}: ${c.columnType}${c.nullable ? " NULL" : " NOT NULL"}`
-                  ),
+                previewTable: {
+                  columns: ["Column", "Type", "Nullable", "Key"],
+                  rows: columns
+                    .slice(0, 5)
+                    .map((c) => [
+                      c.name,
+                      c.columnType,
+                      c.nullable ? "YES" : "NO",
+                      c.key,
+                    ]),
+                  totalRows: columns.length,
+                },
               }),
           });
           if (outcome.declined) return errorContent(outcome.message);
@@ -227,7 +259,8 @@ export function createDripDbMcpServer(
     );
   }
 
-  if (config.toolPolicies.explain_query !== "off") {
+  const explainPolicy = config.toolPolicies.explain_query;
+  if (explainPolicy.gate !== "off") {
     server.registerTool(
       "explain_query",
       {
@@ -239,7 +272,7 @@ export function createDripDbMcpServer(
             .string()
             .min(1)
             .describe("SQL query to explain (without leading EXPLAIN)."),
-          reason: reasonSchema,
+          reason: buildReasonSchema(explainPolicy.requireReason),
         },
         annotations: {
           readOnlyHint: true,
@@ -253,7 +286,7 @@ export function createDripDbMcpServer(
           const outcome = await executeWithPolicy({
             client: server.server,
             toolName: "explain_query",
-            policy: config.toolPolicies.explain_query,
+            policy: explainPolicy.gate,
             beforeMessage: formatBeforeExecutionMessage({
               toolName: "explain_query",
               connectionName: config.connectionName,
@@ -262,7 +295,7 @@ export function createDripDbMcpServer(
               sql,
             }),
             execute: () =>
-              runGuarded(extra.signal, () =>
+              runGuarded(extra.signal, explainPolicy.rateLimited, () =>
                 adapter.explainQuery(sql, extra.signal)
               ),
             formatReviewMessage: (plan) =>
@@ -273,7 +306,11 @@ export function createDripDbMcpServer(
                 reason,
                 sql,
                 summaryLine: `Plan returned ${plan.rowsReturned} row(s) in ${plan.executionMs} ms${plan.truncated ? " (truncated)" : ""}.`,
-                previewLines: formatPreviewRows(plan.columns, plan.rows),
+                previewTable: {
+                  columns: plan.columns.map((c) => c.name),
+                  rows: plan.rows,
+                  totalRows: plan.rowsReturned,
+                },
               }),
           });
           if (outcome.declined) return errorContent(outcome.message);
@@ -285,7 +322,8 @@ export function createDripDbMcpServer(
     );
   }
 
-  if (config.toolPolicies.run_query !== "off") {
+  const runPolicy = config.toolPolicies.run_query;
+  if (runPolicy.gate !== "off") {
     server.registerTool(
       "run_query",
       {
@@ -301,7 +339,7 @@ export function createDripDbMcpServer(
             .max(config.maxPreviewRows)
             .optional()
             .describe(`Optional row cap (1-${config.maxPreviewRows}).`),
-          reason: reasonSchema,
+          reason: buildReasonSchema(runPolicy.requireReason),
         },
         annotations: {
           readOnlyHint: true,
@@ -316,7 +354,7 @@ export function createDripDbMcpServer(
           const outcome = await executeWithPolicy({
             client: server.server,
             toolName: "run_query",
-            policy: config.toolPolicies.run_query,
+            policy: runPolicy.gate,
             beforeMessage: formatBeforeExecutionMessage({
               toolName: "run_query",
               connectionName: config.connectionName,
@@ -326,7 +364,7 @@ export function createDripDbMcpServer(
               sql,
             }),
             execute: () =>
-              runGuarded(extra.signal, () =>
+              runGuarded(extra.signal, runPolicy.rateLimited, () =>
                 adapter.runQuery(sql, limit, extra.signal)
               ),
             formatReviewMessage: (res) =>
@@ -336,8 +374,12 @@ export function createDripDbMcpServer(
                 dialect: config.dialect,
                 reason,
                 sql,
-                summaryLine: `Returned ${res.rowsReturned} row(s), ${res.columns.length} column(s) in ${res.executionMs} ms${res.truncated ? ` (truncated: ${res.truncatedReason})` : ""}.`,
-                previewLines: formatPreviewRows(res.columns, res.rows),
+                summaryLine: `${res.rowsReturned} row(s), ${res.columns.length} column(s) in ${res.executionMs} ms${res.truncated ? ` (truncated: ${res.truncatedReason})` : ""}.`,
+                previewTable: {
+                  columns: res.columns.map((c) => c.name),
+                  rows: res.rows,
+                  totalRows: res.rowsReturned,
+                },
               }),
           });
           if (outcome.declined) return errorContent(outcome.message);
@@ -349,7 +391,8 @@ export function createDripDbMcpServer(
     );
   }
 
-  if (config.toolPolicies.export_query !== "off") {
+  const exportPolicy = config.toolPolicies.export_query;
+  if (exportPolicy.gate !== "off") {
     server.registerTool(
       "export_query",
       {
@@ -373,7 +416,7 @@ export function createDripDbMcpServer(
             .max(config.maxExportRows)
             .optional()
             .describe(`Optional maximum row cap (up to ${config.maxExportRows}).`),
-          reason: reasonSchema,
+          reason: buildReasonSchema(exportPolicy.requireReason),
         },
         annotations: {
           readOnlyHint: true,
@@ -390,7 +433,7 @@ export function createDripDbMcpServer(
           const outcome = await executeWithPolicy({
             client: server.server,
             toolName: "export_query",
-            policy: config.toolPolicies.export_query,
+            policy: exportPolicy.gate,
             beforeMessage: formatBeforeExecutionMessage({
               toolName: "export_query",
               connectionName: config.connectionName,
@@ -404,7 +447,7 @@ export function createDripDbMcpServer(
               sql,
             }),
             execute: () =>
-              runGuarded(extra.signal, () =>
+              runGuarded(extra.signal, exportPolicy.rateLimited, () =>
                 adapter.exportQuery(sql, format, outputPath, limit, extra.signal)
               ),
             formatReviewMessage: () => "",
@@ -418,7 +461,8 @@ export function createDripDbMcpServer(
     );
   }
 
-  if (config.toolPolicies.execute_write !== "off") {
+  const writePolicy = config.toolPolicies.execute_write;
+  if (writePolicy.gate !== "off") {
     server.registerTool(
       "execute_write",
       {
@@ -431,7 +475,7 @@ export function createDripDbMcpServer(
             .boolean()
             .default(false)
             .describe("If true, runs inside a transaction and rolls back instead of committing."),
-          reason: reasonSchema,
+          reason: buildReasonSchema(writePolicy.requireReason),
         },
         annotations: {
           readOnlyHint: false,
@@ -446,7 +490,7 @@ export function createDripDbMcpServer(
           const outcome = await executeWithPolicy({
             client: server.server,
             toolName: "execute_write",
-            policy: config.toolPolicies.execute_write,
+            policy: writePolicy.gate,
             defaultApprove: false,
             beforeMessage: formatBeforeExecutionMessage({
               toolName: "execute_write",
@@ -462,8 +506,61 @@ export function createDripDbMcpServer(
               sql,
             }),
             execute: () =>
-              runGuarded(extra.signal, () =>
+              runGuarded(extra.signal, writePolicy.rateLimited, () =>
                 adapter.executeWrite(sql, dry_run, extra.signal)
+              ),
+            formatReviewMessage: () => "",
+          });
+          if (outcome.declined) return errorContent(outcome.message);
+          return jsonContent(outcome.result);
+        } catch (err) {
+          return errorContent(formatErrorMessage(err));
+        }
+      }
+    );
+  }
+
+  const scriptPolicy = config.toolPolicies.execute_script;
+  if (scriptPolicy.gate !== "off") {
+    server.registerTool(
+      "execute_script",
+      {
+        title: "Execute Multi-Statement SQL Script",
+        description:
+          `Execute an unrestricted multi-statement SQL script (DDL/DML/temp tables/multiple statements) against "${config.connectionName}" (${config.dialect}) outside the read-only pool. Disabled by default across all presets; requires explicit opt-in per connection.`,
+        inputSchema: {
+          sql: z.string().min(1).describe("Multi-statement SQL script to execute."),
+          reason: buildReasonSchema(scriptPolicy.requireReason),
+        },
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: true,
+          idempotentHint: false,
+          openWorldHint: false,
+        },
+      },
+      async ({ sql, reason }, extra) => {
+        try {
+          // execute_script strictly permits only off | confirm_before | allow, with defaultApprove=false.
+          const outcome = await executeWithPolicy({
+            client: server.server,
+            toolName: "execute_script",
+            policy: scriptPolicy.gate,
+            defaultApprove: false,
+            beforeMessage: formatBeforeExecutionMessage({
+              toolName: "execute_script",
+              connectionName: config.connectionName,
+              dialect: config.dialect,
+              reason,
+              detailLines: [
+                "Mode: UNRESTRICTED MULTI-STATEMENT SCRIPT (MAY COMMIT / MODIFY SCHEMA OR DATA)",
+                `Database: ${config.database}`,
+              ],
+              sql,
+            }),
+            execute: () =>
+              runGuarded(extra.signal, scriptPolicy.rateLimited, () =>
+                adapter.executeScript(sql, extra.signal)
               ),
             formatReviewMessage: () => "",
           });

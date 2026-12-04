@@ -50,13 +50,12 @@ export function buildBaseServerEnv(opts: {
   resolvedExportDir: string;
   baseEnv?: Record<string, string>;
 }): Record<string, string> {
-  return {
+  const env: Record<string, string> = {
     ...(opts.baseEnv ?? {}),
     DRIPDB_MCP_CONNECTION_ID: opts.conn.id,
     DRIPDB_MCP_CONNECTION_NAME: opts.conn.name,
     DRIPDB_MCP_DIALECT: opts.conn.format,
     DRIPDB_MCP_EXPORT_DIR: opts.resolvedExportDir,
-    DRIPDB_MCP_REQUIRE_REASON: opts.policy.requireReason ? "1" : "0",
     DRIPDB_MCP_TOOL_POLICIES: serializeToolPolicies(opts.policy.tools),
     DRIPDB_MCP_QUERY_TIMEOUT_MS: String(opts.settings.queryTimeoutMs),
     DRIPDB_MCP_MAX_PREVIEW_ROWS: String(opts.settings.maxPreviewRows),
@@ -66,6 +65,14 @@ export function buildBaseServerEnv(opts: {
     DRIPDB_MCP_MAX_CONCURRENT: String(opts.settings.maxConcurrentQueries),
     DRIPDB_MCP_MAX_QPM: String(opts.settings.maxQueriesPerMinute),
   };
+  if (opts.policy.loadDbSkill === true) {
+    const resolvedTable =
+      opts.policy.dbSkillTable?.trim() || opts.settings.dbSkillTable.trim();
+    if (resolvedTable) {
+      env.DRIPDB_MCP_DB_SKILL_TABLE = resolvedTable;
+    }
+  }
+  return env;
 }
 
 /**

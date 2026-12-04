@@ -25,6 +25,12 @@ export interface ElicitationClientLike {
   }>;
 }
 
+export interface PreviewTableInput {
+  columns: string[];
+  rows: unknown[][];
+  totalRows?: number;
+}
+
 export function assertElicitationSupported(
   client: ElicitationClientLike,
   toolName: McpToolName
@@ -37,6 +43,140 @@ export function assertElicitationSupported(
   }
 }
 
+function formatSqlFence(sql: string, maxBytes: number): string {
+  const truncated = truncateUtf8String(sql.trim(), maxBytes);
+  const fence = truncated.includes("```") ? "````" : "```";
+  return `${fence}sql\n${truncated}\n${fence}`;
+}
+
+function escapePipe(text: string): string {
+  return text.replace(/\|/g, "\\|");
+}
+
+function formatTableCell(value: unknown, maxCellChars: number): string {
+  if (value === null || value === undefined) return "*NULL*";
+  let raw: string;
+  if (
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "boolean" ||
+    typeof value === "bigint"
+  ) {
+    raw = String(value);
+  } else if (value instanceof Date) {
+    raw = value.toISOString();
+  } else if (Buffer.isBuffer(value)) {
+    raw = `0x${value.toString("hex")}`;
+  } else {
+    try {
+      raw = JSON.stringify(value);
+    } catch {
+      raw = String(value);
+    }
+  }
+
+  const normalized = raw.replace(/\s+/g, " ").trim();
+  const clipped =
+    normalized.length > maxCellChars
+      ? `${normalized.slice(0, Math.max(1, maxCellChars - 1))}…`
+      : normalized;
+  return escapePipe(clipped);
+}
+
+/**
+ * Format tabular results as a clean GFM Markdown table. Uses a vertical
+ * Column/Value layout for single-row wide results (>= 3 columns) and a compact
+ * horizontal grid for multi-row or narrow results.
+ */
+export function formatMarkdownTable(
+  table: PreviewTableInput,
+  opts?: { maxRows?: number; maxCols?: number; maxCellChars?: number }
+): string {
+  const maxRows = opts?.maxRows ?? 5;
+  const maxCols = opts?.maxCols ?? 6;
+  const maxCellChars = opts?.maxCellChars ?? 48;
+
+  if (table.rows.length === 0) {
+    return "_No rows returned._";
+  }
+
+  if (table.columns.length === 0) {
+    return "_Result contains no columns._";
+  }
+
+  // Single-row wide results read far more clearly as vertical key/value pairs.
+  if (table.rows.length === 1 && table.columns.length >= 3) {
+    const row = table.rows[0] ?? [];
+    const maxVerticalCols = 12;
+    const shownCount = Math.min(table.columns.length, maxVerticalCols);
+    const lines: string[] = ["| Column | Value |", "| --- | --- |"];
+    for (let i = 0; i < shownCount; i += 1) {
+      const colName = escapePipe(
+        table.columns[i].replace(/[`\s]+/g, " ").trim() || `col_${i + 1}`
+      );
+      lines.push(`| \`${colName}\` | ${formatTableCell(row[i], maxCellChars)} |`);
+    }
+    if (table.columns.length > shownCount) {
+      lines.push(
+        "",
+        `_… and ${table.columns.length - shownCount} more column(s)._`
+      );
+    }
+    return lines.join("\n");
+  }
+
+  const extraCols = Math.max(0, table.columns.length - maxCols);
+  const shownColCount = Math.min(table.columns.length, maxCols);
+  const headerCells = table.columns
+    .slice(0, shownColCount)
+    .map((c, idx) => escapePipe(c.replace(/\s+/g, " ").trim() || `col_${idx + 1}`));
+  if (extraCols > 0) {
+    headerCells.push(`… (+${extraCols} cols)`);
+  }
+
+  const lines: string[] = [
+    `| ${headerCells.join(" | ")} |`,
+    `| ${headerCells.map(() => "---").join(" | ")} |`,
+  ];
+
+  const shownRows = table.rows.slice(0, maxRows);
+  for (const row of shownRows) {
+    const cells: string[] = [];
+    for (let i = 0; i < shownColCount; i += 1) {
+      cells.push(formatTableCell(row[i], maxCellChars));
+    }
+    if (extraCols > 0) {
+      cells.push("…");
+    }
+    lines.push(`| ${cells.join(" | ")} |`);
+  }
+
+  const totalRows = table.totalRows ?? table.rows.length;
+  if (totalRows > shownRows.length) {
+    lines.push("", `_Showing ${shownRows.length} of ${totalRows} returned rows._`);
+  }
+
+  return lines.join("\n");
+}
+
+function boundMarkdownMessage(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) {
+    return text;
+  }
+  const suffix = "\n…[truncated]";
+  const clipped = truncateUtf8String(
+    text,
+    Math.max(64, maxBytes - Buffer.byteLength(suffix, "utf8"))
+  );
+  // Close any dangling triple/quadruple code fence introduced by truncation.
+  const fenceMatches = clipped.match(/^`{3,4}/gm);
+  if (fenceMatches && fenceMatches.length % 2 === 1) {
+    const opener = fenceMatches[fenceMatches.length - 1];
+    return truncateUtf8String(`${clipped}\n${opener}`, maxBytes);
+  }
+  return clipped;
+}
+
 export function formatBeforeExecutionMessage(opts: {
   toolName: McpToolName;
   connectionName: string;
@@ -45,21 +185,23 @@ export function formatBeforeExecutionMessage(opts: {
   sql?: string;
   detailLines?: string[];
 }): string {
-  const lines: string[] = [
-    `Approve ${opts.toolName} on "${opts.connectionName}" (${opts.dialect})?`,
+  const blocks: string[] = [
+    `Approve **\`${opts.toolName}\`** on **"${opts.connectionName}"** (\`${opts.dialect}\`)?`,
   ];
   if (opts.reason?.trim()) {
-    lines.push(`Purpose: ${truncateUtf8String(opts.reason.trim(), 280)}`);
+    blocks.push(`**Purpose:** ${truncateUtf8String(opts.reason.trim(), 280)}`);
   }
-  if (opts.detailLines) {
-    for (const line of opts.detailLines) {
-      lines.push(truncateUtf8String(line, 240));
-    }
+  if (opts.detailLines && opts.detailLines.length > 0) {
+    blocks.push(
+      opts.detailLines
+        .map((line) => `- ${truncateUtf8String(line, 240)}`)
+        .join("\n")
+    );
   }
   if (opts.sql?.trim()) {
-    lines.push(`SQL: ${truncateUtf8String(opts.sql.trim(), 600)}`);
+    blocks.push(formatSqlFence(opts.sql, 700));
   }
-  return truncateUtf8String(lines.join("\n"), 1200);
+  return boundMarkdownMessage(blocks.join("\n\n"), 1800);
 }
 
 export function formatResultReviewMessage(opts: {
@@ -69,25 +211,32 @@ export function formatResultReviewMessage(opts: {
   reason?: string;
   sql?: string;
   summaryLine: string;
+  previewTable?: PreviewTableInput;
   previewLines?: string[];
 }): string {
-  const lines: string[] = [
-    `Share ${opts.toolName} results from "${opts.connectionName}" (${opts.dialect}) with the assistant?`,
+  const blocks: string[] = [
+    `Share **\`${opts.toolName}\`** results from **"${opts.connectionName}"** (\`${opts.dialect}\`) with the assistant?`,
   ];
   if (opts.reason?.trim()) {
-    lines.push(`Purpose: ${truncateUtf8String(opts.reason.trim(), 240)}`);
+    blocks.push(`**Purpose:** ${truncateUtf8String(opts.reason.trim(), 240)}`);
   }
   if (opts.sql?.trim()) {
-    lines.push(`SQL: ${truncateUtf8String(opts.sql.trim(), 360)}`);
+    blocks.push(formatSqlFence(opts.sql, 500));
   }
-  lines.push(truncateUtf8String(opts.summaryLine, 240));
-  if (opts.previewLines && opts.previewLines.length > 0) {
-    lines.push("Preview:");
-    for (const rowLine of opts.previewLines.slice(0, 5)) {
-      lines.push(truncateUtf8String(rowLine, 220));
-    }
+  blocks.push(`**Result:** ${truncateUtf8String(opts.summaryLine, 240)}`);
+
+  if (opts.previewTable) {
+    blocks.push(formatMarkdownTable(opts.previewTable));
+  } else if (opts.previewLines && opts.previewLines.length > 0) {
+    blocks.push(
+      opts.previewLines
+        .slice(0, 5)
+        .map((rowLine) => `- ${truncateUtf8String(rowLine, 220)}`)
+        .join("\n")
+    );
   }
-  return truncateUtf8String(lines.join("\n"), 1800);
+
+  return boundMarkdownMessage(blocks.join("\n\n"), 2600);
 }
 
 export async function requestUserConfirmation(

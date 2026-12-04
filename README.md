@@ -2,83 +2,108 @@
   <img src="images/icon.png" alt="DripDB MCP logo" width="80" />
   <h1>DripDB MCP — MySQL, MariaDB &amp; PostgreSQL MCP Server (<code>dripgrep.dripdb-mcp</code>)</h1>
   <p>
-    Universal, pure-JS Model Context Protocol (MCP) server extension for VS Code Copilot, reusing <a href="https://github.com/jonasfoe/dripgrep-vscode-db">DripDB</a> connections with zero native binary dependencies.
+    Expose saved <a href="https://github.com/jonasfoe/dripgrep-vscode-db">DripDB</a> MySQL, MariaDB, and PostgreSQL connections to VS Code Copilot &amp; MCP agents — read-only by default, per-tool approval gates, and typed Parquet exports.
   </p>
   <p>
-    <a href="#features"><img src="https://img.shields.io/badge/MySQL_%2F_MariaDB-4479A1?style=flat-square" alt="MySQL and MariaDB" /></a>
-    <a href="#features"><img src="https://img.shields.io/badge/PostgreSQL-4169E1?style=flat-square" alt="PostgreSQL" /></a>
-    <a href="#architecture"><img src="https://img.shields.io/badge/DripDB_Companion-EA580C?style=flat-square" alt="DripDB Companion" /></a>
+    <strong>Secure &amp; zero-dependency by design:</strong> pure JS + lazy WASM with no Python, Docker, or external DB binaries, no telemetry, passwords stay in VS Code <code>SecretStorage</code> (never in <code>mcp.json</code>), and every connection &amp; tool has granular per-tool approval gates.
+  </p>
+  <p>
+    <a href="#tools--guardrails"><img src="https://img.shields.io/badge/MySQL_%2F_MariaDB-4479A1?style=flat-square" alt="MySQL and MariaDB" /></a>
+    <a href="#tools--guardrails"><img src="https://img.shields.io/badge/PostgreSQL-4169E1?style=flat-square" alt="PostgreSQL" /></a>
+    <a href="#why-dripdb-mcp"><img src="https://img.shields.io/badge/MCP_Server-10B981?style=flat-square" alt="MCP Server" /></a>
+    <a href="#tools--guardrails"><img src="https://img.shields.io/badge/Parquet_Export-50ABF1?style=flat-square" alt="Apache Parquet Export" /></a>
+    <a href="https://marketplace.visualstudio.com/items?itemName=dripgrep.dripdb"><img src="https://img.shields.io/badge/DripDB_Companion-EA580C?style=flat-square" alt="DripDB Companion" /></a>
     <a href="#ai-native-development"><img src="https://img.shields.io/badge/development-AI--native-06B6D4?style=flat-square" alt="AI-Native Development" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0F172A?style=flat-square" alt="MIT License" /></a>
   </p>
 </div>
 
-## Overview
+<!-- Placeholder hero screenshot; replace images/screenshot_dripdb_mcp.png in-place with a final cropped showcase capture if desired -->
+<p align="center">
+  <img src="images/screenshot_dripdb_mcp.png" alt="DripDB MCP Server Configuration panel in VS Code" width="860" />
+  <br />
+  <sub><em><strong>DripDB MCP — Server Configuration</strong> panel showing per-connection opt-in, presets, human-only connection test, per-tool elicitation gates, <code>Require Reason</code> &amp; <code>Rate Limited</code> toggles, and DB-stored init skills.</em></sub>
+</p>
 
-**DripDB MCP** pairs with **[DripDB](https://github.com/jonasfoe/dripgrep-vscode-db)** (`extensionDependencies: ["dripgrep.dripdb"]`) to expose explicitly opted-in MySQL, MariaDB, and PostgreSQL connections to VS Code Copilot and MCP-compatible agents:
+## Why DripDB MCP?
 
-- **No duplicate credential setup:** Add connections once in DripDB (`SecretStorage`); opt individual connections in/out and configure per-tool policies in the **DripDB MCP** Explorer view (or **DripDB MCP: Select Connections to Expose**).
-- **Per-connection isolation:** Registers one `McpStdioServerDefinition` per opted-in database and pushes credentials non-interactively in `resolveMcpServerDefinition` via child `env` only (never `argv` or disk).
-- **Per-tool MCP elicitation gates & `reason` requirement:** Every tool (`list_tables`, `describe_table`, `explain_query`, `run_query`, `export_query`, and opt-in `execute_write`) can be configured per connection using hard server-side MCP `elicitInput` gates (`off`, `allow`, `confirm_before`, `review_results`, `confirm_and_review` — with `export_query` and `execute_write` capped against post-execution review) plus an optional required `reason` field describing query purpose. Fails closed if the MCP client does not support elicitation.
-- **Read-only by default with opt-in writes:** `execute_write` is `off` by default (never registered unless explicitly enabled per connection or via the **Dev Read/Write** preset), enforces single-statement SQL, defaults its confirmation checkbox to `false`, and supports `dry_run=true` rollback previews.
-- **Universal `.vsix`:** Pure-JS runtime (`@modelcontextprotocol/sdk`, `mysql2`, `pg`) bundled into `dist/extension.js` and `dist/mcp-server.cjs`, running on VS Code's built-in Node runtime (`ELECTRON_RUN_AS_NODE=1`) or `node`.
-
-## Architecture
-
-```text
-DripDB (SecretStorage)
-  └─ push-only deliverCredentials ──▶ DripDB MCP Extension Host (resolveMcpServerDefinition)
-                                        └─ stdio + env ──▶ dist/mcp-server.cjs (per opted-in DB)
-                                                             ├─ list_tables / describe_table / explain_query
-                                                             ├─ run_query (row & byte capped preview)
-                                                             └─ export_query (allowlisted workspace dumps)
-```
-
-## Features & Tools
-
-- **`list_tables`**: Lists tables/views and estimated row counts (`readOnlyHint: true`).
-- **`describe_table`**: Inspects column names, data types, nullability, and key/index hints (`readOnlyHint: true`).
-- **`explain_query`**: Runs `EXPLAIN` for query plan inspection before executing expensive queries (`readOnlyHint: true`).
-- **`run_query`**: Executes read-only SQL previews with hard row/byte caps (`maxPreviewRows`, `maxPayloadBytes`, `maxCellBytes`) and `truncated` metadata.
-- **`export_query`**: Streams query results into an allowlisted workspace folder (`dripdbMcp.exportDirectory`), returning only the file path, schema, row count, and a 5-row sample. Supports `csv` (default), `tsv`, and lazy-loaded `parquet` (`apache-arrow` + `parquet-wasm`, loaded on demand only when Parquet is requested) so exported `.parquet` dumps open in one click in **DripView**, are searchable by **DripGrep**, and preserve exact database types for **DuckDB** MCP / Polars / R workflows.
-- **`execute_write` *(off by default)*:** Opt-in single-statement write/DDL tool for dev workflows, annotated `destructiveHint: true`, supporting `dry_run=true` transactional rollback (blocked on non-transactional MySQL/MariaDB DDL), defaulting its elicitation approval checkbox to `false`, and resetting pooled MySQL/MariaDB connections back to `transaction_read_only = 1` afterward.
-
-### Guardrails
-
-- **DB-layer read-only enforcement:** Use a dedicated `SELECT`-only database user. The server enforces `multipleStatements: false`, `SET SESSION transaction_read_only = 1` + `START TRANSACTION READ ONLY` (MySQL/MariaDB), and `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` + `BEGIN TRANSACTION READ ONLY` (PostgreSQL).
-- **Timeouts & cancellation:** Server-side execution limits (`max_execution_time` on MySQL, `max_statement_time` on MariaDB, `statement_timeout` on PostgreSQL) paired with client-side `KILL QUERY` / `pg_cancel_backend` on a spare pool connection.
-- **Concurrency & rate limits:** Configurable `maxConcurrentQueries` and `maxQueriesPerMinute` token bucket per server process.
+- **VS Code `SecretStorage` — never plaintext `mcp.json`:** Reuses connections stored in **[DripDB](https://github.com/jonasfoe/dripgrep-vscode-db)** via push-only trusted-recipient credential handoff (`dripgrepDb.trustedCredentialExtensions`). Each opted-in database runs in its own isolated `McpStdioServerDefinition` process (`env` only, never `argv` or disk), with an automatic startup refresh so updates invalidate cached definitions.
+- **Full granular per-connection, per-tool permissions:** Nothing is exposed until you opt in. Configure every tool (`list_tables`, `describe_table`, `explain_query`, `run_query`, `export_query`, and opt-in `execute_write` / `execute_script`) in one matrix with hard server-side MCP `elicitInput` gates (`Off`, `Allow`, `Confirm before`, `Review results`, `Confirm + Review` — failing closed if the client lacks elicitation), independent `Require Reason` toggles, and per-tool `Rate Limited` toggles. `export_query` writes only to an allowlisted directory, while `execute_write` (single-statement + `dry_run`) and `execute_script` (multi-statement, isolated off the read-only pool) are `Off` by default with `defaultApprove: false`.
+- **Zero external runtimes or native binaries:** Universal pure-JS `.vsix` running on VS Code's built-in Node runtime (`ELECTRON_RUN_AS_NODE=1`, with `"node"` and `"custom"` fallbacks) — no Python, `uv`/`npx`, Docker, or system ODBC/database binaries required. Parquet export (`apache-arrow` + `parquet-wasm`) loads lazily on demand only when Parquet is requested.
+- **Agent Skills, exact backend awareness & DB-stored context:** Bundles an open-standard SQL workflow skill ([`skills/dripdb-sql/SKILL.md`](skills/dripdb-sql/SKILL.md) via `chatSkills`), auto-detects the exact backend engine and version on startup (`MySQL`, `MariaDB`, or `PostgreSQL`) for MCP `instructions` alongside read-only/single-statement rules, and optionally loads domain notes from a designated DB table or view (`_dripdb_mcp_skill`) into `instructions` and the `dripdb://<connectionId>/skill` MCP resource.
 
 ## Getting Started
 
-1. Install **DripDB** (`dripgrep.dripdb`) and **DripDB MCP** (`dripgrep.dripdb-mcp`).
-2. Add a read-only database connection in DripDB (**DripDB: Add Database Connection** or **DripDB MCP: Add Database Connection (via DripDB)**).
-3. Run **DripDB MCP: Select Connections to Expose** from the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`) and check the databases you want Copilot to access.
+1. **Install the extensions** — Install **[DripDB](https://marketplace.visualstudio.com/items?itemName=dripgrep.dripdb)** (`dripgrep.dripdb`) and **DripDB MCP** (`dripgrep.dripdb-mcp`).
+2. **Add a connection once in DripDB** — Open **Explorer → DripDB Connections → `+`** (or run **DripDB: Add Database Connection**) to save a MySQL, MariaDB, or PostgreSQL connection in VS Code `SecretStorage`.
+3. **Configure exposure & gates** — Click **`DripDB MCP`** in the bottom-right status bar (or run **DripDB MCP: Configure MCP Servers**) to open the configuration panel:
+   - Toggle connections on/off, pick a preset, or set each tool's **Gate Policy**, **Require Reason**, and **Rate Limited** flags per connection.
+   - Optionally enable **Load DB-stored skill/context table on MCP init** (default `_dripdb_mcp_skill`) and click **Copy Example SQL** to seed database conventions.
+   - Use **Test Connection** to verify connectivity without spending LLM turns, and **Allow DripDB MCP in DripDB** if credential handoff is declined.
+4. **Use in Copilot Chat** — Open Copilot Chat → **Tools** (`Configure Tools`) and enable the `DripDB: <name>` server(s). Use **Output Log** (`DripDB MCP: Show Output Log`) or **Reset MCP Cache** if a server fails to start.
 
-### Recommended Copilot Permissions & Sandbox
+## Tools & Guardrails
 
-- Enable Copilot's built-in MCP server sandbox in User `settings.json`:
+| Tool | Default Gate | Scope & Guardrails |
+| --- | --- | --- |
+| **`list_tables`** | `Allow` (`Rate Limited: Off`) | Lists tables/views and estimated row counts (`readOnlyHint: true`). |
+| **`describe_table`** | `Allow` (`Rate Limited: Off`) | Inspects columns, types, nullability, and keys/indexes (`readOnlyHint: true`). |
+| **`explain_query`** | `Allow` (`Rate Limited: Off`) | Runs `EXPLAIN` on query plans without returning table rows (`readOnlyHint: true`). |
+| **`run_query`** | `Confirm before` (`Reason` & `Rate Limited: On`) | Single-statement `READ ONLY` preview capped by `maxPreviewRows`, `maxPayloadBytes`, and `maxCellBytes`. Supports `review_results` preview gating. |
+| **`export_query`** | `Confirm before` (`Reason` & `Rate Limited: On`) | Streams `csv`, `tsv`, or lazy-loaded typed `parquet` directly into `dripdbMcp.exportDirectory`, returning only path, schema, row count, and a 5-row sample (openable directly in **DripView** and DuckDB). Post-execution review disabled (`off` / `allow` / `confirm_before` only). |
+| **`execute_write`** | `Off` *(opt-in)* | Single-statement write/DDL with `dry_run=true` rollback (rejects non-transactional MySQL/MariaDB DDL), `defaultApprove: false`, and automatic reset back to `transaction_read_only = 1`. |
+| **`execute_script`** | `Off` *(omitted from all presets)* | Unrestricted multi-statement SQL script (DDL/DML/temp tables) running outside the read-only pool on an isolated `multipleStatements: true` MySQL/MariaDB connection or discarded PostgreSQL session, with `defaultApprove: false`. |
+
+### Architecture
+
+```text
+DripDB (SecretStorage)
+  └─ push-only deliverCredentials ──▶ DripDB MCP Extension Host (provideMcpServerDefinitions / resolveMcpServerDefinition)
+                                        └─ stdio + env ──▶ dist/mcp-server.cjs (1 isolated process per opted-in DB)
+                                                             ├─ list_tables / describe_table / explain_query
+                                                             ├─ run_query (READ ONLY, row & byte capped preview)
+                                                             ├─ export_query (allowlisted CSV / TSV / lazy Parquet)
+                                                             └─ execute_write / execute_script (opt-in, defaultApprove: false)
+```
+
+### Guardrails & Recommended Copilot Sandbox
+
+- **DB-layer read-only enforcement:** Prefer a dedicated `SELECT`-only database account for read-only workflows. Read queries enforce `multipleStatements: false`, `SET SESSION transaction_read_only = 1` + `START TRANSACTION READ ONLY` (MySQL/MariaDB), and `BEGIN TRANSACTION READ ONLY` (PostgreSQL).
+- **Timeouts & cancellation:** Enforces `max_execution_time` (MySQL), `max_statement_time` (MariaDB), and `statement_timeout` (PostgreSQL), backed by client-side `KILL QUERY` / `pg_cancel_backend` on a spare pool connection.
+- **Per-connection rate & concurrency limits:** `maxConcurrentQueries` and `maxQueriesPerMinute` apply independently per exposed connection, with per-tool inclusion checkboxes so schema/explain calls don't burn query budget by default.
+- **Copilot sandbox + hooks:** Enable Copilot's MCP sandbox in User `settings.json`, and optionally pair with a Copilot `preToolUse` hook (`.github/hooks/*.json` or `~/.copilot/hooks/*.json`) for client-side SQL filtering:
   ```json
   {
     "chat.agent.sandbox.mcpServers": true
   }
   ```
-- **Per-tool elicitation gates (`DripDB MCP` Explorer view):** Even under Assisted Permissions, setting a tool to `confirm_before`, `review_results` (executes read-only and previews rows before sharing with the LLM), or `confirm_and_review` forces a native VS Code confirmation dialog (`elicitInput`), failing closed if unsupported. `export_query` only allows `off`, `allow`, or `confirm_before` so files are never written before approval.
-- Pair with a Copilot `preToolUse` hook (`.github/hooks/*.json` or `~/.copilot/hooks/*.json`) if you also want client-side tool-argument filtering.
+
+## Drip Ecosystem
+
+Each tool works standalone and integrates seamlessly when installed together (`code --install-extension dripgrep.<id>`):
+
+| Project | Role | Links |
+| --- | --- | --- |
+| **DripDB MCP** *(this extension)* | Secure MySQL, MariaDB & PostgreSQL MCP server (`dripgrep.dripdb-mcp`) | [GitHub](https://github.com/jonasfoe/dripdb-mcp) |
+| **DripDB** *(required dependency)* | MySQL, MariaDB & PostgreSQL connection provider (`dripgrep.dripdb`) | [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=dripgrep.dripdb) · [Open VSX](https://open-vsx.org/extension/dripgrep/dripdb) · [GitHub](https://github.com/jonasfoe/dripgrep-vscode-db) |
+| **DripGrep** | `Ctrl+Shift+F`-style Data Search sidebar (`dripgrep.dripgrep`) | [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=dripgrep.dripgrep) · [Open VSX](https://open-vsx.org/extension/dripgrep/dripgrep) · [GitHub](https://github.com/jonasfoe/dripgrep-vscode) |
+| **DripView** | DuckDB, Parquet, Arrow, SQLite, Excel & CSV/TSV viewer + `@dripview` AI (`dripgrep.dripview`) | [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=dripgrep.dripview) · [Open VSX](https://open-vsx.org/extension/dripgrep/dripview) · [GitHub](https://github.com/jonasfoe/dripview) |
+| **`dripgrep` CLI** | Standalone Rust CLI & Python (`uvx dripgrep`) search engine | [GitHub](https://github.com/jonasfoe/dripgrep) |
 
 ## Settings
 
 - `dripdbMcp.nodeRuntime` (default `"auto"`) — `"auto"` (`process.execPath` + `ELECTRON_RUN_AS_NODE=1`), `"node"`, or `"custom"`.
 - `dripdbMcp.customNodePath` (default `""`) — Custom Node.js executable path when `nodeRuntime` is `"custom"`.
-- `dripdbMcp.requireQueryReason` (default `true`) — Default for new connections: require agents to supply a `reason` explaining query purpose (toggleable per connection in the **DripDB MCP** view).
+- `dripdbMcp.requireQueryReason` (default `true`) — Default for `run_query`, `export_query`, and `execute_write` on newly added connections: require agents to supply a `reason` explaining purpose (toggleable per connection, per tool in **DripDB MCP: Configure MCP Servers**).
 - `dripdbMcp.queryTimeoutMs` (default `15000`) — Query execution timeout in milliseconds.
 - `dripdbMcp.maxPreviewRows` (default `100`) — Max rows returned inline by `run_query`.
 - `dripdbMcp.maxPayloadBytes` (default `65536`) — Max inline UTF-8 payload bytes for `run_query`.
 - `dripdbMcp.maxCellBytes` (default `4096`) — Max UTF-8 bytes per cell in `run_query`.
 - `dripdbMcp.maxExportRows` (default `1000000`) — Max rows written by `export_query`.
 - `dripdbMcp.maxConcurrentQueries` (default `2`) — Max concurrent queries per MCP server process.
-- `dripdbMcp.maxQueriesPerMinute` (default `60`) — Rate limit per MCP server process.
+- `dripdbMcp.maxQueriesPerMinute` (default `60`) — Rate limit applied per connection (toggleable per tool in **DripDB MCP: Configure MCP Servers**).
 - `dripdbMcp.exportDirectory` (default `".dripdb-exports"`) — Allowlisted directory for `export_query` output files.
+- `dripdbMcp.dbSkillTable` (default `"_dripdb_mcp_skill"`) — Default table/view queried on MCP startup when DB-sourced skill loading is enabled for a connection.
 
 ## Development & Testing
 
@@ -89,6 +114,13 @@ npm run build
 npm test
 ```
 
+To run the optional live MySQL, MariaDB, or PostgreSQL integration tests (e.g., against Chinook):
+
+```bash
+DRIPDB_MCP_TEST_MYSQL_HOST=127.0.0.1 DRIPDB_MCP_TEST_MYSQL_DB=chinook DRIPDB_MCP_TEST_MYSQL_USER=test DRIPDB_MCP_TEST_MYSQL_PASSWORD=test npm test
+DRIPDB_MCP_TEST_PG_HOST=127.0.0.1 DRIPDB_MCP_TEST_PG_DB=chinook DRIPDB_MCP_TEST_PG_USER=test DRIPDB_MCP_TEST_PG_PASSWORD=test npm test
+```
+
 ## AI-Native Development
 
 This project is built using an **AI-native workflow**: AI coding agents write a large share of the implementation, while architecture, design decisions, review, and automated verification are human-directed. Every change is still expected to meet normal engineering standards — clean architecture, strict typing, tests, and real verification against actual databases.
@@ -97,6 +129,12 @@ This project is built using an **AI-native workflow**: AI coding agents write a 
 
 If you prefer software developed strictly without AI assistance, this probably isn't the project for you — no hard feelings.
 
-## License
+## Acknowledgments & Licenses
+
+- **[@modelcontextprotocol/sdk](https://github.com/modelcontextprotocol/typescript-sdk)** — Official Model Context Protocol TypeScript SDK (`MIT`).
+- **[mysql2](https://github.com/sidorares/node-mysql2)** — Pure-JS MySQL & MariaDB client driver for Node.js (`MIT`).
+- **[node-postgres (`pg`)](https://github.com/brianc/node-postgres)** & **[pg-query-stream](https://github.com/brianc/node-postgres)** — Pure-JS PostgreSQL client & streaming query cursor (`MIT`).
+- **[Apache Arrow®](https://arrow.apache.org/)** & **[parquet-wasm](https://github.com/kylebarron/parquet-wasm)** — Lazy-loaded columnar Parquet writer (`Apache-2.0` / `MIT`).
+- **[DripDB](https://github.com/jonasfoe/dripgrep-vscode-db)**, **[DripGrep](https://github.com/jonasfoe/dripgrep-vscode)** & **[DripView](https://github.com/jonasfoe/dripview)** — Companion database store, search, and viewer extensions.
 
 MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

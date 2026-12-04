@@ -11,6 +11,7 @@ test("required runtime assets, manifest fields, and .vscodeignore rules are vali
   const expectedAssets = [
     "images/icon.png",
     "images/icon.svg",
+    "skills/dripdb-sql/SKILL.md",
     "dist/extension.js",
     "dist/mcp-server.cjs",
     "dist/parquet-exporter.cjs",
@@ -24,6 +25,12 @@ test("required runtime assets, manifest fields, and .vscodeignore rules are vali
     );
   }
 
+  const skillText = fs.readFileSync(
+    path.join(rootDir, "skills/dripdb-sql/SKILL.md"),
+    "utf8"
+  );
+  assert.match(skillText, /^---\r?\n[\s\S]*name:\s*dripdb-sql\b/);
+
   const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
   assert.equal(pkg.name, "dripdb-mcp");
   assert.equal(pkg.publisher, "dripgrep");
@@ -35,15 +42,39 @@ test("required runtime assets, manifest fields, and .vscodeignore rules are vali
       ),
     true
   );
+  assert.equal(pkg.contributes?.views, undefined);
   assert.equal(
-    Array.isArray(pkg.contributes?.views?.explorer) &&
-      pkg.contributes.views.explorer.some(
-        (v) => v.id === "dripdbMcp.serversView"
+    Array.isArray(pkg.contributes?.chatSkills) &&
+      pkg.contributes.chatSkills.some(
+        (s) => s.path === "./skills/dripdb-sql/SKILL.md"
       ),
     true
   );
   assert.equal(
     pkg.contributes?.configuration?.properties?.["dripdbMcp.requireQueryReason"]?.default,
+    true
+  );
+  assert.equal(
+    pkg.contributes?.configuration?.properties?.["dripdbMcp.dbSkillTable"]?.default,
+    "_dripdb_mcp_skill"
+  );
+  assert.equal(
+    Array.isArray(pkg.contributes?.commands) &&
+      pkg.contributes.commands.some(
+        (c) => c.command === "dripdbMcp.configure"
+      ),
+    true
+  );
+  assert.equal(
+    Array.isArray(pkg.contributes?.commands) &&
+      pkg.contributes.commands.some(
+        (c) => c.command === "dripdbMcp.grantDripDbTrust"
+      ),
+    true
+  );
+  assert.equal(
+    Array.isArray(pkg.contributes?.commands) &&
+      pkg.contributes.commands.some((c) => c.command === "dripdbMcp.showLogs"),
     true
   );
 
@@ -56,6 +87,7 @@ test("required runtime assets, manifest fields, and .vscodeignore rules are vali
   );
 
   assert.equal(rules.has("dist/core.cjs"), true);
+  assert.equal(rules.has("skills/**"), false);
   assert.equal(rules.has("dist/mcp-server.cjs"), false);
   assert.equal(rules.has("dist/parquet-exporter.cjs"), false);
   assert.equal(rules.has("dist/parquet_wasm_bg.wasm"), false);
