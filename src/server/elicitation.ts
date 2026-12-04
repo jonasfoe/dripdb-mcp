@@ -1,25 +1,38 @@
 import type { DbDialect, McpToolName, ToolGatePolicy } from "../types";
 import { truncateUtf8String } from "./guardrails";
 
+/**
+ * Interactive confirmation / result-review prompts wait on a human, not the DB.
+ * Override MCP SDK's default 60s request timeout cleanly below Node's 32-bit
+ * signed `setTimeout` max (2^31 - 1 ms) so open review dialogs do not expire.
+ */
+export const ELICITATION_TIMEOUT_MS = 24 * 60 * 60 * 1000;
+
 export interface ElicitationClientLike {
   getClientCapabilities(): { elicitation?: unknown } | undefined;
-  elicitInput(params: {
-    mode?: "form";
-    message: string;
-    requestedSchema: {
-      type: "object";
-      properties: Record<
-        string,
-        {
-          type: "boolean";
-          title?: string;
-          description?: string;
-          default?: boolean;
-        }
-      >;
-      required?: string[];
-    };
-  }): Promise<{
+  elicitInput(
+    params: {
+      mode?: "form";
+      message: string;
+      requestedSchema: {
+        type: "object";
+        properties: Record<
+          string,
+          {
+            type: "boolean";
+            title?: string;
+            description?: string;
+            default?: boolean;
+          }
+        >;
+        required?: string[];
+      };
+    },
+    options?: {
+      timeout?: number;
+      signal?: AbortSignal;
+    }
+  ): Promise<{
     action: "accept" | "decline" | "cancel";
     content?: Record<string, unknown>;
   }>;
@@ -244,24 +257,31 @@ export async function requestUserConfirmation(
   toolName: McpToolName,
   message: string,
   approveTitle: string,
-  defaultApprove = true
+  defaultApprove = true,
+  signal?: AbortSignal
 ): Promise<{ approved: boolean; action: "accept" | "decline" | "cancel" }> {
   assertElicitationSupported(client, toolName);
-  const res = await client.elicitInput({
-    mode: "form",
-    message,
-    requestedSchema: {
-      type: "object",
-      properties: {
-        approve: {
-          type: "boolean",
-          title: approveTitle,
-          default: defaultApprove,
+  const res = await client.elicitInput(
+    {
+      mode: "form",
+      message,
+      requestedSchema: {
+        type: "object",
+        properties: {
+          approve: {
+            type: "boolean",
+            title: approveTitle,
+            default: defaultApprove,
+          },
         },
+        required: ["approve"],
       },
-      required: ["approve"],
     },
-  });
+    {
+      timeout: ELICITATION_TIMEOUT_MS,
+      ...(signal ? { signal } : {}),
+    }
+  );
   const approved = res.action === "accept" && res.content?.approve === true;
   return { approved, action: res.action };
 }
@@ -278,6 +298,7 @@ export async function executeWithPolicy<T>(opts: {
   execute: () => Promise<T>;
   formatReviewMessage: (result: T) => string;
   defaultApprove?: boolean;
+  signal?: AbortSignal;
 }): Promise<PolicyOutcome<T>> {
   if (opts.policy === "off") {
     return {
@@ -295,7 +316,8 @@ export async function executeWithPolicy<T>(opts: {
       opts.toolName,
       opts.beforeMessage,
       `Approve executing ${opts.toolName}`,
-      opts.defaultApprove ?? true
+      opts.defaultApprove ?? true,
+      opts.signal
     );
     if (!pre.approved) {
       return {
@@ -317,7 +339,8 @@ export async function executeWithPolicy<T>(opts: {
       opts.toolName,
       reviewMsg,
       `Share ${opts.toolName} results with assistant`,
-      opts.defaultApprove ?? true
+      opts.defaultApprove ?? true,
+      opts.signal
     );
     if (!post.approved) {
       return {

@@ -38,6 +38,7 @@ export {
 export { createDripDbMcpServer } from "./server/server";
 export {
   assertElicitationSupported,
+  ELICITATION_TIMEOUT_MS,
   executeWithPolicy,
   formatBeforeExecutionMessage,
   formatMarkdownTable,

@@ -20,6 +20,7 @@ const {
   ConcurrencyLimiter,
   createCredentialRequest,
   DEFAULT_TOOL_POLICIES,
+  ELICITATION_TIMEOUT_MS,
   executeWithPolicy,
   formatBeforeExecutionMessage,
   formatDbSkillRows,
@@ -340,18 +341,22 @@ test("executeWithPolicy enforces fail-closed elicitation for confirm_before, rev
   assert.equal(reviewDecline.declined, true);
   assert.equal("result" in reviewDecline, false);
 
-  // 5. confirm_and_review prompts twice and succeeds when both accepted
+  // 5. confirm_and_review prompts twice, forwards { timeout: ELICITATION_TIMEOUT_MS, signal }, and succeeds when both accepted
   let promptCount = 0;
+  let seenOptions = null;
+  const controller = new AbortController();
   const bothAccept = await executeWithPolicy({
     client: {
       getClientCapabilities: () => ({ elicitation: {} }),
-      elicitInput: async () => {
+      elicitInput: async (_params, options) => {
         promptCount += 1;
+        seenOptions = options;
         return { action: "accept", content: { approve: true } };
       },
     },
     toolName: "run_query",
     policy: "confirm_and_review",
+    signal: controller.signal,
     beforeMessage: formatBeforeExecutionMessage({
       toolName: "run_query",
       connectionName: "Prod",
@@ -366,6 +371,8 @@ test("executeWithPolicy enforces fail-closed elicitation for confirm_before, rev
     formatReviewMessage: () => "review count 42",
   });
   assert.equal(promptCount, 2);
+  assert.equal(seenOptions?.timeout, ELICITATION_TIMEOUT_MS);
+  assert.equal(seenOptions?.signal, controller.signal);
   assert.equal(executed, 3);
   assert.equal(bothAccept.declined, false);
   assert.deepEqual(bothAccept.result, { count: 42 });

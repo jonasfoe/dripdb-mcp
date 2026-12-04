@@ -139,6 +139,7 @@ export function createDripDbMcpServer(
             client: server.server,
             toolName: "list_tables",
             policy: listPolicy.gate,
+            signal: extra.signal,
             beforeMessage: formatBeforeExecutionMessage({
               toolName: "list_tables",
               connectionName: config.connectionName,
@@ -214,6 +215,7 @@ export function createDripDbMcpServer(
             client: server.server,
             toolName: "describe_table",
             policy: describePolicy.gate,
+            signal: extra.signal,
             beforeMessage: formatBeforeExecutionMessage({
               toolName: "describe_table",
               connectionName: config.connectionName,
@@ -287,6 +289,7 @@ export function createDripDbMcpServer(
             client: server.server,
             toolName: "explain_query",
             policy: explainPolicy.gate,
+            signal: extra.signal,
             beforeMessage: formatBeforeExecutionMessage({
               toolName: "explain_query",
               connectionName: config.connectionName,
@@ -355,6 +358,7 @@ export function createDripDbMcpServer(
             client: server.server,
             toolName: "run_query",
             policy: runPolicy.gate,
+            signal: extra.signal,
             beforeMessage: formatBeforeExecutionMessage({
               toolName: "run_query",
               connectionName: config.connectionName,
@@ -434,6 +438,7 @@ export function createDripDbMcpServer(
             client: server.server,
             toolName: "export_query",
             policy: exportPolicy.gate,
+            signal: extra.signal,
             beforeMessage: formatBeforeExecutionMessage({
               toolName: "export_query",
               connectionName: config.connectionName,
@@ -492,6 +497,7 @@ export function createDripDbMcpServer(
             toolName: "execute_write",
             policy: writePolicy.gate,
             defaultApprove: false,
+            signal: extra.signal,
             beforeMessage: formatBeforeExecutionMessage({
               toolName: "execute_write",
               connectionName: config.connectionName,
@@ -547,6 +553,7 @@ export function createDripDbMcpServer(
             toolName: "execute_script",
             policy: scriptPolicy.gate,
             defaultApprove: false,
+            signal: extra.signal,
             beforeMessage: formatBeforeExecutionMessage({
               toolName: "execute_script",
               connectionName: config.connectionName,
