@@ -56,6 +56,14 @@ export {
 } from "./server/guardrails";
 export { formatDelimitedRow } from "./server/db/adapter";
 export {
+  buildMysqlTlsOptions,
+  buildPostgresTlsConfig,
+  computeCertFingerprint256,
+  normalizeCertFingerprint256,
+  PinnedPostgresTlsStream,
+  verifyPeerCertificatePin,
+} from "./server/db/tls";
+export {
   MysqlAdapter,
   normalizeMysqlScriptResults,
 } from "./server/db/mysqlAdapter";

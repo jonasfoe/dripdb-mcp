@@ -20,14 +20,7 @@ import {
   truncateCell,
 } from "../guardrails";
 import type { DbAdapter } from "./adapter";
-
-function buildSslOption(
-  ssl: McpServerEnvConfig["ssl"]
-): mysql.SslOptions | undefined {
-  if (ssl === "disable") return undefined;
-  if (ssl === "require") return { rejectUnauthorized: true };
-  return { rejectUnauthorized: false };
-}
+import { buildMysqlTlsOptions } from "./tls";
 
 function quoteMysqlIdent(ident: string): string {
   return `\`${ident.replace(/`/g, "``")}\``;
@@ -290,7 +283,7 @@ export class MysqlAdapter implements DbAdapter {
       database: config.database,
       user: config.user,
       password: config.password,
-      ssl: buildSslOption(config.ssl),
+      ssl: buildMysqlTlsOptions(config.ssl, config.sslCertFingerprint256),
       connectionLimit: config.maxConcurrentQueries + 1,
       multipleStatements: false,
       supportBigNumbers: true,
@@ -842,7 +835,7 @@ export class MysqlAdapter implements DbAdapter {
       database: this.config.database,
       user: this.config.user,
       password: this.config.password,
-      ssl: buildSslOption(this.config.ssl),
+      ssl: buildMysqlTlsOptions(this.config.ssl, this.config.sslCertFingerprint256),
       multipleStatements: true,
       supportBigNumbers: true,
       bigNumberStrings: true,

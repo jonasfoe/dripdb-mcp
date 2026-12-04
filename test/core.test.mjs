@@ -519,7 +519,32 @@ test("server definition helpers build launch commands and keep passwords out of 
   assert.equal(parsedPolicies.run_query.requireReason, true);
   assert.equal(parsedPolicies.list_tables.requireReason, false);
 
-  const fullEnv = injectCredentialsIntoEnv(baseEnv, {
+  const fullEnv = injectCredentialsIntoEnv(
+    {
+      ...baseEnv,
+      DRIPDB_MCP_SSL_CERT_SHA256: "stale-pin-that-must-be-cleared",
+    },
+    {
+      id: "pg-1",
+      name: "Analytics PG",
+      dialect: "postgres",
+      host: "db.internal",
+      port: 5432,
+      database: "analytics",
+      user: "ro",
+      password: "super-secret-value",
+      ssl: "require",
+      readOnly: true,
+    }
+  );
+
+  assert.equal(fullEnv.DRIPDB_MCP_PASSWORD, "super-secret-value");
+  assert.equal(fullEnv.DRIPDB_MCP_SSL, "require");
+  assert.equal("DRIPDB_MCP_SSL_CERT_SHA256" in fullEnv, false);
+  const redacted = redactEnvForDiagnostics(fullEnv);
+  assert.equal(redacted.DRIPDB_MCP_PASSWORD, "<redacted>");
+
+  const pinnedEnv = injectCredentialsIntoEnv(baseEnv, {
     id: "pg-1",
     name: "Analytics PG",
     dialect: "postgres",
@@ -528,13 +553,12 @@ test("server definition helpers build launch commands and keep passwords out of 
     database: "analytics",
     user: "ro",
     password: "super-secret-value",
-    ssl: "require",
+    ssl: "pin-cert",
+    sslCertFingerprint256: "AA:BB",
     readOnly: true,
   });
-
-  assert.equal(fullEnv.DRIPDB_MCP_PASSWORD, "super-secret-value");
-  const redacted = redactEnvForDiagnostics(fullEnv);
-  assert.equal(redacted.DRIPDB_MCP_PASSWORD, "<redacted>");
+  assert.equal(pinnedEnv.DRIPDB_MCP_SSL, "pin-cert");
+  assert.equal(pinnedEnv.DRIPDB_MCP_SSL_CERT_SHA256, "AA:BB");
 });
 
 test("loadConfigFromEnv validates required env vars and parses guardrails and policies", () => {
@@ -569,10 +593,69 @@ test("loadConfigFromEnv validates required env vars and parses guardrails and po
   });
   assert.equal(cfg.port, 5432);
   assert.equal(cfg.ssl, "require");
+  assert.equal(cfg.sslCertFingerprint256, null);
   assert.equal(cfg.queryTimeoutMs, 15000);
   assert.equal(cfg.toolPolicies.run_query.gate, "review_results");
   assert.equal(cfg.toolPolicies.run_query.requireReason, false);
   assert.equal(cfg.toolPolicies.export_query.gate, "confirm_before");
+
+  // Defaults unset DRIPDB_MCP_SSL to fail-secure "require"
+  const defaultSslCfg = loadConfigFromEnv({
+    DRIPDB_MCP_DIALECT: "mysql",
+    DRIPDB_MCP_HOST: "127.0.0.1",
+    DRIPDB_MCP_DATABASE: "chinook",
+    DRIPDB_MCP_USER: "ro",
+  });
+  assert.equal(defaultSslCfg.ssl, "require");
+  assert.equal(defaultSslCfg.sslCertFingerprint256, null);
+
+  // Rejects invalid SSL mode and pin-cert without valid fingerprint
+  assert.throws(
+    () =>
+      loadConfigFromEnv({
+        DRIPDB_MCP_DIALECT: "mysql",
+        DRIPDB_MCP_HOST: "127.0.0.1",
+        DRIPDB_MCP_DATABASE: "chinook",
+        DRIPDB_MCP_USER: "ro",
+        DRIPDB_MCP_SSL: "bogus",
+      }),
+    /Invalid DRIPDB_MCP_SSL/
+  );
+  assert.throws(
+    () =>
+      loadConfigFromEnv({
+        DRIPDB_MCP_DIALECT: "mysql",
+        DRIPDB_MCP_HOST: "127.0.0.1",
+        DRIPDB_MCP_DATABASE: "chinook",
+        DRIPDB_MCP_USER: "ro",
+        DRIPDB_MCP_SSL: "pin-cert",
+      }),
+    /DRIPDB_MCP_SSL_CERT_SHA256/
+  );
+  assert.throws(
+    () =>
+      loadConfigFromEnv({
+        DRIPDB_MCP_DIALECT: "mysql",
+        DRIPDB_MCP_HOST: "127.0.0.1",
+        DRIPDB_MCP_DATABASE: "chinook",
+        DRIPDB_MCP_USER: "ro",
+        DRIPDB_MCP_SSL: "pin-cert",
+        DRIPDB_MCP_SSL_CERT_SHA256: "not-a-sha256",
+      }),
+    /Invalid DRIPDB_MCP_SSL_CERT_SHA256/
+  );
+
+  const validPinRaw = "0a1b".repeat(16);
+  const pinnedCfg = loadConfigFromEnv({
+    DRIPDB_MCP_DIALECT: "postgres",
+    DRIPDB_MCP_HOST: "127.0.0.1",
+    DRIPDB_MCP_DATABASE: "chinook",
+    DRIPDB_MCP_USER: "ro",
+    DRIPDB_MCP_SSL: "pin-cert",
+    DRIPDB_MCP_SSL_CERT_SHA256: `SHA256:${validPinRaw}`,
+  });
+  assert.equal(pinnedCfg.ssl, "pin-cert");
+  assert.match(pinnedCfg.sslCertFingerprint256, /^0A:1B:/);
 });
 
 test("rate limiter, concurrency limiter, cell truncation, and CSV formatting behave safely", async () => {

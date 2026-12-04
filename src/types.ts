@@ -1,6 +1,6 @@
 export type DbDialect = "mysql" | "postgres";
 
-export type SslMode = "disable" | "require" | "skip-verify";
+export type SslMode = "require" | "pin-cert" | "disable" | "skip-verify";
 
 export type ExportFormat = "csv" | "tsv" | "parquet";
 
@@ -77,6 +77,8 @@ export interface DbConnectionParams {
   user: string;
   password: string;
   ssl: SslMode;
+  sslCertFingerprint256?: string;
+  sslCertSummary?: string;
   readOnly: true;
 }
 
@@ -117,6 +119,7 @@ export interface McpServerEnvConfig {
   user: string;
   password: string;
   ssl: SslMode;
+  sslCertFingerprint256: string | null;
   exportDir: string;
   toolPolicies: ConnectionToolPolicies;
   queryTimeoutMs: number;

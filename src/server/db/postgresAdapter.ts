@@ -17,17 +17,10 @@ import { createRowExporter } from "../exporters";
 import type { ExportColumnMeta, RowExporter } from "../exporters/types";
 import { assertSingleSqlStatement, truncateCell } from "../guardrails";
 import type { DbAdapter } from "./adapter";
+import { buildPostgresTlsConfig } from "./tls";
 
 // Preserve INT8 / BIGINT (OID 20) as exact string rather than lossy JS number.
 pgTypes.setTypeParser(20, (val: string) => val);
-
-function buildSslOption(
-  ssl: McpServerEnvConfig["ssl"]
-): boolean | { rejectUnauthorized: boolean } | undefined {
-  if (ssl === "disable") return undefined;
-  if (ssl === "require") return { rejectUnauthorized: true };
-  return { rejectUnauthorized: false };
-}
 
 const PG_OID_TYPE_NAMES: Record<number, string> = {
   16: "BOOL",
@@ -155,7 +148,7 @@ export class PostgresAdapter implements DbAdapter {
       database: config.database,
       user: config.user,
       password: config.password,
-      ssl: buildSslOption(config.ssl),
+      ...buildPostgresTlsConfig(config.ssl, config.sslCertFingerprint256),
       max: config.maxConcurrentQueries + 1,
     });
   }

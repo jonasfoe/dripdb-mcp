@@ -83,7 +83,7 @@ export function injectCredentialsIntoEnv(
   existingEnv: Record<string, string | number | null>,
   params: DbConnectionParams
 ): Record<string, string | number | null> {
-  return {
+  const result: Record<string, string | number | null> = {
     ...existingEnv,
     DRIPDB_MCP_CONNECTION_ID: params.id,
     DRIPDB_MCP_CONNECTION_NAME: params.name,
@@ -95,6 +95,13 @@ export function injectCredentialsIntoEnv(
     DRIPDB_MCP_PASSWORD: params.password,
     DRIPDB_MCP_SSL: params.ssl,
   };
+  const pin = params.sslCertFingerprint256?.trim();
+  if (pin) {
+    result.DRIPDB_MCP_SSL_CERT_SHA256 = pin;
+  } else {
+    delete result.DRIPDB_MCP_SSL_CERT_SHA256;
+  }
+  return result;
 }
 
 export function redactEnvForDiagnostics(

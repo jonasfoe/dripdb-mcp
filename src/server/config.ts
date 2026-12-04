@@ -1,6 +1,7 @@
 import * as path from "path";
 import { parseToolPolicies } from "../policy";
 import type { DbDialect, McpServerEnvConfig, SslMode } from "../types";
+import { normalizeCertFingerprint256 } from "./db/tls";
 import { sanitizeDbSkillTableName } from "./dbSkill";
 
 export function logStderr(level: "info" | "warn" | "error", message: string): void {
@@ -44,11 +45,25 @@ function parseDialect(
   );
 }
 
-function parseSslMode(raw: string | undefined): SslMode {
-  if (raw === "disable" || raw === "require" || raw === "skip-verify") {
-    return raw;
+function parseSslMode(
+  raw: string | undefined,
+  envForDiag: NodeJS.ProcessEnv
+): SslMode {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return "require";
   }
-  return "disable";
+  if (
+    trimmed === "require" ||
+    trimmed === "pin-cert" ||
+    trimmed === "disable" ||
+    trimmed === "skip-verify"
+  ) {
+    return trimmed;
+  }
+  throw new Error(
+    `Invalid DRIPDB_MCP_SSL (${trimmed}); expected "require", "pin-cert", "disable", or "skip-verify".${getSafeEnvDiagnosticSuffix(envForDiag)}`
+  );
 }
 
 export function loadConfigFromEnv(
@@ -90,6 +105,24 @@ export function loadConfigFromEnv(
     );
   }
 
+  const ssl = parseSslMode(env.DRIPDB_MCP_SSL, env);
+  const rawPin = env.DRIPDB_MCP_SSL_CERT_SHA256?.trim() ?? "";
+  let sslCertFingerprint256: string | null = null;
+  if (rawPin) {
+    const normalized = normalizeCertFingerprint256(rawPin);
+    if (!normalized) {
+      throw new Error(
+        `Invalid DRIPDB_MCP_SSL_CERT_SHA256 fingerprint in MCP server environment.${diag}`
+      );
+    }
+    sslCertFingerprint256 = normalized;
+  }
+  if (ssl === "pin-cert" && !sslCertFingerprint256) {
+    throw new Error(
+      `DRIPDB_MCP_SSL="pin-cert" requires a valid DRIPDB_MCP_SSL_CERT_SHA256 fingerprint.${diag}`
+    );
+  }
+
   return {
     connectionId: env.DRIPDB_MCP_CONNECTION_ID?.trim() || "default",
     connectionName: env.DRIPDB_MCP_CONNECTION_NAME?.trim() || `${database} (${host})`,
@@ -99,7 +132,8 @@ export function loadConfigFromEnv(
     database,
     user,
     password: env.DRIPDB_MCP_PASSWORD ?? "",
-    ssl: parseSslMode(env.DRIPDB_MCP_SSL),
+    ssl,
+    sslCertFingerprint256,
     exportDir,
     toolPolicies: parseToolPolicies(env.DRIPDB_MCP_TOOL_POLICIES, legacyReason),
     queryTimeoutMs: parsePositiveInt(env.DRIPDB_MCP_QUERY_TIMEOUT_MS, 15000, 1000),
