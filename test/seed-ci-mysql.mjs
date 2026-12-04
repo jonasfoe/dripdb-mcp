@@ -10,7 +10,14 @@ async function connectWithRetry(retries = 20, delayMs = 1000) {
   let lastErr;
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
-      return await mysql.createConnection({ host, port, user, password, database });
+      return await mysql.createConnection({
+        host,
+        port,
+        user,
+        password,
+        database,
+        allowPublicKeyRetrieval: true,
+      });
     } catch (err) {
       lastErr = err;
       await new Promise((r) => setTimeout(r, delayMs));
