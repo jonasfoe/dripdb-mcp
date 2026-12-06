@@ -534,7 +534,7 @@ test("formatResultReviewMessage and formatMarkdownTable format SQL fences, GFM t
   assert.match(multi, /\| id \| note \|/);
   assert.match(multi, /\| 1 \| a \\\| b line2 \|/);
   assert.match(multi, /\| 2 \| \*NULL\* \|/);
-  assert.match(multi, /Showing 2 of 5 returned rows/);
+  assert.match(multi, /\| _… \(\+3 more rows\)_ \| \|/);
 
   // Empty result
   assert.equal(
@@ -542,7 +542,7 @@ test("formatResultReviewMessage and formatMarkdownTable format SQL fences, GFM t
     "_No rows returned._"
   );
 
-  // >6 columns: omit anonymous '… (+3 cols)' column and list omitted column names explicitly
+  // >6 columns: show '… (+3 cols)*' in-table column, inline '+N more rows' row, and named footnote below
   const wideMulti = formatMarkdownTable({
     columns: [
       "TrackId",
@@ -561,8 +561,8 @@ test("formatResultReviewMessage and formatMarkdownTable format SQL fences, GFM t
     ],
     totalRows: 100,
   });
-  assert.equal(wideMulti.includes("+3 cols"), false);
-  assert.match(wideMulti, /Showing 2 of 100 returned rows/);
+  assert.match(wideMulti, /… \(\+3 cols\)\*/);
+  assert.match(wideMulti, /\| _… \(\+98 more rows\)_ \|/);
   assert.match(
     wideMulti,
     /Additional columns \(3\): `Milliseconds`, `Bytes`, `UnitPrice`\./

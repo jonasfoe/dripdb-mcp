@@ -194,6 +194,22 @@ function formatTableCell(value: unknown, maxCellChars: number): string {
   return escapePipe(clipped);
 }
 
+function formatOmittedColumnsFootnote(
+  omittedCols: string[],
+  startIndex: number
+): string {
+  const maxListedCols = 12;
+  const shownOmitted = omittedCols
+    .slice(0, maxListedCols)
+    .map(
+      (c, idx) =>
+        `\`${escapePipe(c.replace(/[`\s]+/g, " ").trim() || `col_${startIndex + idx + 1}`)}\``
+    );
+  const moreCount = omittedCols.length - shownOmitted.length;
+  const moreSuffix = moreCount > 0 ? `, … (+${moreCount} more)` : "";
+  return `_\\* Additional columns (${omittedCols.length}): ${shownOmitted.join(", ")}${moreSuffix}._`;
+}
+
 /**
  * Format tabular results as a clean GFM Markdown table. Uses a vertical
  * Column/Value layout for single-row wide results (>= 3 columns) and a compact
@@ -228,18 +244,21 @@ export function formatMarkdownTable(
       lines.push(`| \`${colName}\` | ${formatTableCell(row[i], maxCellChars)} |`);
     }
     if (table.columns.length > shownCount) {
-      lines.push(
-        "",
-        `_… and ${table.columns.length - shownCount} more column(s)._`
-      );
+      const omittedCols = table.columns.slice(shownCount);
+      lines.push(`| _… (+${omittedCols.length} more cols)*_ | |`);
+      lines.push("", formatOmittedColumnsFootnote(omittedCols, shownCount));
     }
     return lines.join("\n");
   }
 
+  const extraCols = Math.max(0, table.columns.length - maxCols);
   const shownColCount = Math.min(table.columns.length, maxCols);
   const headerCells = table.columns
     .slice(0, shownColCount)
     .map((c, idx) => escapePipe(c.replace(/\s+/g, " ").trim() || `col_${idx + 1}`));
+  if (extraCols > 0) {
+    headerCells.push(`… (+${extraCols} cols)*`);
+  }
 
   const lines: string[] = [
     `| ${headerCells.join(" | ")} |`,
@@ -252,31 +271,24 @@ export function formatMarkdownTable(
     for (let i = 0; i < shownColCount; i += 1) {
       cells.push(formatTableCell(row[i], maxCellChars));
     }
+    if (extraCols > 0) {
+      cells.push("…");
+    }
     lines.push(`| ${cells.join(" | ")} |`);
   }
 
   const totalRows = table.totalRows ?? table.rows.length;
-  const footerNotes: string[] = [];
-  if (totalRows > shownRows.length) {
-    footerNotes.push(`_Showing ${shownRows.length} of ${totalRows} returned rows._`);
+  const extraRows = Math.max(0, totalRows - shownRows.length);
+  if (extraRows > 0) {
+    const filler = Array(headerCells.length - 1).fill("").join(" | ");
+    lines.push(`| _… (+${extraRows} more rows)_ |${filler ? ` ${filler}` : ""} |`);
   }
-  if (table.columns.length > shownColCount) {
-    const omittedCols = table.columns.slice(shownColCount);
-    const maxListedCols = 12;
-    const shownOmitted = omittedCols
-      .slice(0, maxListedCols)
-      .map(
-        (c, idx) =>
-          `\`${escapePipe(c.replace(/[`\s]+/g, " ").trim() || `col_${shownColCount + idx + 1}`)}\``
-      );
-    const moreCount = omittedCols.length - shownOmitted.length;
-    const moreSuffix = moreCount > 0 ? `, … (+${moreCount} more)` : "";
-    footerNotes.push(
-      `_Additional columns (${omittedCols.length}): ${shownOmitted.join(", ")}${moreSuffix}._`
+
+  if (extraCols > 0) {
+    lines.push(
+      "",
+      formatOmittedColumnsFootnote(table.columns.slice(shownColCount), shownColCount)
     );
-  }
-  if (footerNotes.length > 0) {
-    lines.push("", footerNotes.join(" "));
   }
 
   return lines.join("\n");
