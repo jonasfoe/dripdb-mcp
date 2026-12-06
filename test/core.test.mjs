@@ -673,6 +673,45 @@ test("buildServerLabel and buildConfigFromConnectionParams validate connection c
   assert.equal(cfg.ssl, "require");
   assert.equal(cfg.sslCertFingerprint256, null);
   assert.equal(cfg.queryTimeoutMs, 15000);
+  assert.equal(cfg.exportStageRamBytes, 100 * 1024 * 1024);
+
+  const stageZeroCfg = buildConfigFromConnectionParams({
+    params: {
+      id: "pg-stage-0",
+      name: "Stage Zero",
+      dialect: "postgres",
+      host: "127.0.0.1",
+      port: 5432,
+      database: "chinook",
+      user: "ro",
+      password: "pw",
+      ssl: "require",
+      readOnly: true,
+    },
+    settings: { ...baseSettings, exportStageRamMb: 0 },
+    policy: { enabled: true, tools: { ...DEFAULT_TOOL_POLICIES } },
+    resolvedExportDir: "/tmp/exports",
+  });
+  assert.equal(stageZeroCfg.exportStageRamBytes, 0);
+
+  const stageCustomCfg = buildConfigFromConnectionParams({
+    params: {
+      id: "pg-stage-250",
+      name: "Stage 250",
+      dialect: "postgres",
+      host: "127.0.0.1",
+      port: 5432,
+      database: "chinook",
+      user: "ro",
+      password: "pw",
+      ssl: "require",
+      readOnly: true,
+    },
+    settings: { ...baseSettings, exportStageRamMb: 250 },
+    policy: { enabled: true, tools: { ...DEFAULT_TOOL_POLICIES } },
+    resolvedExportDir: "/tmp/exports",
+  });
+  assert.equal(stageCustomCfg.exportStageRamBytes, 250 * 1024 * 1024);
   assert.equal(cfg.toolPolicies.run_query.gate, "review_results");
   assert.equal(cfg.toolPolicies.run_query.requireReason, false);
   assert.equal(cfg.toolPolicies.export_query.gate, "review_results");
@@ -1227,22 +1266,48 @@ test("StagedFileSink buffers in RAM under threshold, spills to AES-256-GCM encry
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dripdb-mcp-stage-"));
 
-  // 1. RAM-only path (< threshold): nothing written to disk until commit()
+  // 1. Multi-chunk RAM-only path (< threshold): nothing written to disk until commit()
   const ramTarget = path.join(tmpDir, "ram.csv");
   const ramSink = new StagedFileSink(ramTarget, {
     overwrite: false,
     ramThresholdBytes: 1024,
     chunkBytes: 256,
   });
+  for (const part of ["id,name\n", "1,alice\n", "2,bob\n"]) {
+    await new Promise((resolve, reject) => {
+      ramSink.writable.write(Buffer.from(part, "utf8"), (err) =>
+        err ? reject(err) : resolve()
+      );
+    });
+  }
   await new Promise((resolve, reject) => {
     ramSink.writable.on("error", reject);
-    ramSink.writable.end(Buffer.from("id,name\n1,alice\n", "utf8"), resolve);
+    ramSink.writable.end(resolve);
   });
   const ramMeta = await ramSink.finishStaging();
   assert.equal(ramMeta.spilledToDisk, false);
   assert.equal(fs.readdirSync(tmpDir).length, 0);
   await ramSink.commit();
-  assert.equal(fs.readFileSync(ramTarget, "utf8"), "id,name\n1,alice\n");
+  assert.equal(
+    fs.readFileSync(ramTarget, "utf8"),
+    "id,name\n1,alice\n2,bob\n"
+  );
+
+  // 1b. Zero RAM threshold spills immediately to encrypted disk on first write
+  const zeroTarget = path.join(tmpDir, "zero.csv");
+  const zeroSink = new StagedFileSink(zeroTarget, {
+    overwrite: false,
+    ramThresholdBytes: 0,
+    chunkBytes: 1024,
+  });
+  await new Promise((resolve, reject) => {
+    zeroSink.writable.on("error", reject);
+    zeroSink.writable.end(Buffer.from("k,v\na,1\n", "utf8"), resolve);
+  });
+  const zeroMeta = await zeroSink.finishStaging();
+  assert.equal(zeroMeta.spilledToDisk, true);
+  await zeroSink.commit();
+  assert.equal(fs.readFileSync(zeroTarget, "utf8"), "k,v\na,1\n");
 
   // assertExportTargetAvailable enforces overwrite flag
   assert.throws(

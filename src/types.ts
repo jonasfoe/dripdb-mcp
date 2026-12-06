@@ -111,6 +111,7 @@ export interface McpRuntimeSettings {
   maxCellBytes: number;
   maxExportRows: number;
   maxExportMb: number;
+  exportStageRamMb?: number;
   maxConcurrentQueries: number;
   maxQueriesPerMinute: number;
   exportDirectory: string;
@@ -136,6 +137,7 @@ export interface McpServerConfig {
   maxCellBytes: number;
   maxExportRows: number;
   maxExportBytes: number;
+  exportStageRamBytes?: number;
   maxConcurrentQueries: number;
   maxQueriesPerMinute: number;
   dbSkillTable: string | null;

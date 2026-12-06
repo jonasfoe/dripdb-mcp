@@ -124,6 +124,10 @@ export function buildConfigFromConnectionParams(opts: {
   const limits = sanitizeConnectionLimits(policy.limits);
   const customInstructions = sanitizeCustomInstructions(policy.customInstructions);
   const maxExportMb = clampInt(limits?.maxExportMb ?? settings.maxExportMb, 100, 0);
+  const exportStageRamMb = Math.min(
+    2048,
+    clampInt(settings.exportStageRamMb ?? 100, 100, 0)
+  );
 
   return {
     connectionId: params.id.trim() || "default",
@@ -148,6 +152,7 @@ export function buildConfigFromConnectionParams(opts: {
     maxCellBytes: clampInt(settings.maxCellBytes, 4096, 256),
     maxExportRows: clampInt(limits?.maxExportRows ?? settings.maxExportRows, 1000000, 0),
     maxExportBytes: maxExportMb > 0 ? maxExportMb * 1024 * 1024 : 0,
+    exportStageRamBytes: exportStageRamMb * 1024 * 1024,
     maxConcurrentQueries: clampInt(
       limits?.maxConcurrentQueries ?? settings.maxConcurrentQueries,
       2,

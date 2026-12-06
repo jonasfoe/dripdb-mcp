@@ -557,6 +557,7 @@ export function createDripDbMcpServer(
                     {
                       staged: isReviewGated,
                       overwrite,
+                      ramThresholdBytes: config.exportStageRamBytes,
                       onStaged: (handle) => {
                         stagedHandle = handle;
                       },

@@ -614,7 +614,11 @@ export class MysqlAdapter implements DbAdapter {
     const start = performance.now();
     let exporter: RowExporter | null = null;
     const exporterOpts = options
-      ? { staged: options.staged, overwrite: options.overwrite }
+      ? {
+          staged: options.staged,
+          overwrite: options.overwrite,
+          ramThresholdBytes: options.ramThresholdBytes,
+        }
       : undefined;
 
     try {

@@ -125,7 +125,7 @@ export class StagedFileSink {
   ) {
     this.overwrite = opts.overwrite === true;
     this.ramThresholdBytes = Math.max(
-      1,
+      0,
       opts.ramThresholdBytes ?? DEFAULT_STAGE_RAM_THRESHOLD_BYTES
     );
     this.chunkBytes = Math.max(
@@ -326,11 +326,43 @@ export class StagedFileSink {
       await fs.promises.mkdir(path.dirname(this.finalPath), { recursive: true });
 
       if (!this.spilledToDisk) {
-        const data = Buffer.concat(this.ramBuffers, this.totalBytes);
+        const buffers = this.ramBuffers;
         this.ramBuffers = [];
-        await fs.promises.writeFile(this.finalPath, data, {
-          flag: this.overwrite ? "w" : "wx",
-        });
+        let handle: fs.promises.FileHandle | null = null;
+        let opened = false;
+        try {
+          handle = await fs.promises.open(
+            this.finalPath,
+            this.overwrite ? "w" : "wx"
+          );
+          opened = true;
+          for (const buf of buffers) {
+            let written = 0;
+            while (written < buf.length) {
+              const res = await handle.write(
+                buf,
+                written,
+                buf.length - written
+              );
+              written += res.bytesWritten;
+            }
+            buf.fill(0);
+          }
+        } catch (err) {
+          for (const buf of buffers) {
+            buf.fill(0);
+          }
+          if (opened && !this.overwrite) {
+            await fs.promises
+              .rm(this.finalPath, { force: true })
+              .catch(() => {});
+          }
+          throw err;
+        } finally {
+          if (handle) {
+            await handle.close().catch(() => {});
+          }
+        }
         this.closed = true;
         return this.totalBytes;
       }

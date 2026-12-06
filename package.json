@@ -134,6 +134,13 @@
           "minimum": 0,
           "description": "Default approximate raw data volume budget in megabytes (MB) for export_query across CSV, TSV, and Parquet (0 = unlimited; overridable per connection)."
         },
+        "dripdbMcp.exportStageRamMb": {
+          "type": "number",
+          "default": 100,
+          "minimum": 0,
+          "maximum": 2048,
+          "description": "Maximum in-RAM buffer size in megabytes (MB) for review-gated export_query results before spilling to encrypted disk staging (0 = always spill to encrypted disk)."
+        },
         "dripdbMcp.maxConcurrentQueries": {
           "type": "number",
           "default": 2,

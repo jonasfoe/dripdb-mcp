@@ -18,6 +18,7 @@ export interface StagedExportHandle {
 export interface ExportQueryOptions {
   staged?: boolean;
   overwrite?: boolean;
+  ramThresholdBytes?: number;
   onStaged?: (handle: StagedExportHandle) => void;
 }
 

@@ -98,6 +98,7 @@ Each tool works standalone and integrates seamlessly when installed together (`c
 - `dripdbMcp.maxCellBytes` (default `4096`) — Max UTF-8 bytes per cell in `run_query`.
 - `dripdbMcp.maxExportRows` (default `1000000`) — Default max rows written by `export_query` (`0` = unlimited; overridable per connection).
 - `dripdbMcp.maxExportMb` (default `100`) — Default approximate raw data volume budget in megabytes (MB) for `export_query` across CSV, TSV, and Parquet (`0` = unlimited; overridable per connection).
+- `dripdbMcp.exportStageRamMb` (default `100`, max `2048`) — Maximum in-RAM buffer size in megabytes (MB) for review-gated `export_query` results before spilling to encrypted disk staging (`0` = always spill directly to encrypted disk).
 - `dripdbMcp.maxConcurrentQueries` (default `2`) — Default max concurrent queries per exposed connection (overridable per connection).
 - `dripdbMcp.maxQueriesPerMinute` (default `5`) — Default rate limit per exposed connection (`0` = unlimited; overridable per connection and toggleable per tool in **DripDB MCP: Configure MCP Servers**).
 - `dripdbMcp.exportDirectory` (default `".dripdb-exports"`) — Allowlisted directory for `export_query` output files.
