@@ -1,6 +1,6 @@
 import * as path from "path";
 import {
-  createDefaultToolPolicies,
+  DEFAULT_TOOL_POLICIES,
   sanitizeConnectionLimits,
   sanitizeCustomInstructions,
   sanitizeToolPolicies,
@@ -123,6 +123,7 @@ export function buildConfigFromConnectionParams(opts: {
 
   const limits = sanitizeConnectionLimits(policy.limits);
   const customInstructions = sanitizeCustomInstructions(policy.customInstructions);
+  const maxExportMb = clampInt(limits?.maxExportMb ?? settings.maxExportMb, 100, 0);
 
   return {
     connectionId: params.id.trim() || "default",
@@ -136,11 +137,7 @@ export function buildConfigFromConnectionParams(opts: {
     ssl,
     sslCertFingerprint256,
     exportDir: path.resolve(resolvedExportDir.trim() || ".dripdb-exports"),
-    toolPolicies: sanitizeToolPolicies(
-      policy.tools,
-      createDefaultToolPolicies(settings.requireQueryReason),
-      settings.requireQueryReason
-    ),
+    toolPolicies: sanitizeToolPolicies(policy.tools, DEFAULT_TOOL_POLICIES),
     queryTimeoutMs: clampInt(
       limits?.queryTimeoutMs ?? settings.queryTimeoutMs,
       15000,
@@ -149,7 +146,8 @@ export function buildConfigFromConnectionParams(opts: {
     maxPreviewRows: clampInt(settings.maxPreviewRows, 100, 1),
     maxPayloadBytes: clampInt(settings.maxPayloadBytes, 65536, 4096),
     maxCellBytes: clampInt(settings.maxCellBytes, 4096, 256),
-    maxExportRows: clampInt(settings.maxExportRows, 1000000, 1),
+    maxExportRows: clampInt(limits?.maxExportRows ?? settings.maxExportRows, 1000000, 0),
+    maxExportBytes: maxExportMb > 0 ? maxExportMb * 1024 * 1024 : 0,
     maxConcurrentQueries: clampInt(
       limits?.maxConcurrentQueries ?? settings.maxConcurrentQueries,
       2,

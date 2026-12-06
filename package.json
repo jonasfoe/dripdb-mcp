@@ -96,11 +96,6 @@
     "configuration": {
       "title": "DripDB MCP",
       "properties": {
-        "dripdbMcp.requireQueryReason": {
-          "type": "boolean",
-          "default": true,
-          "description": "Default for run_query, export_query, and execute_write on newly added connections: require agents to supply a 'reason' explaining purpose (toggleable per connection, per tool)."
-        },
         "dripdbMcp.queryTimeoutMs": {
           "type": "number",
           "default": 15000,
@@ -130,8 +125,14 @@
         "dripdbMcp.maxExportRows": {
           "type": "number",
           "default": 1000000,
-          "minimum": 1,
-          "description": "Maximum number of rows written by export_query."
+          "minimum": 0,
+          "description": "Default maximum number of rows written by export_query (0 = unlimited; overridable per connection)."
+        },
+        "dripdbMcp.maxExportMb": {
+          "type": "number",
+          "default": 100,
+          "minimum": 0,
+          "description": "Default approximate raw data volume budget in megabytes (MB) for export_query across CSV, TSV, and Parquet (0 = unlimited; overridable per connection)."
         },
         "dripdbMcp.maxConcurrentQueries": {
           "type": "number",

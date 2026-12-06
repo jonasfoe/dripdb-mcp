@@ -16,10 +16,11 @@ import { createRowExporter } from "../exporters";
 import type { ExportColumnMeta, RowExporter } from "../exporters/types";
 import {
   assertSingleSqlStatement,
+  estimateRowBytes,
   isDdlSqlStatement,
   truncateCell,
 } from "../guardrails";
-import type { DbAdapter } from "./adapter";
+import { resolveEffectiveExportRowCap, type DbAdapter } from "./adapter";
 import { buildMysqlTlsOptions } from "./tls";
 
 function quoteMysqlIdent(ident: string): string {
@@ -609,7 +610,12 @@ export class MysqlAdapter implements DbAdapter {
 
     try {
       await this.prepareReadOnlySession(conn);
-      const effectiveMax = Math.min(maxRows, this.config.maxExportRows);
+      const effectiveMaxRows = resolveEffectiveExportRowCap(
+        maxRows,
+        this.config.maxExportRows
+      );
+      const effectiveMaxBytes =
+        this.config.maxExportBytes > 0 ? this.config.maxExportBytes : Infinity;
 
       return await this.withTimeoutAndAbort(conn, signal, () => {
         return new Promise<ExportResult>((resolve, reject) => {
@@ -617,7 +623,9 @@ export class MysqlAdapter implements DbAdapter {
           let columns: Array<{ name: string; type: string }> = [];
           let exportColumns: ExportColumnMeta[] = [];
           let rowCount = 0;
+          let estimatedBytes = 0;
           let truncated = false;
+          let truncatedReason: "row_limit" | "byte_limit" | null = null;
           const sampleRows: unknown[][] = [];
           let finished = false;
           let writing = false;
@@ -644,6 +652,7 @@ export class MysqlAdapter implements DbAdapter {
                 columns,
                 rowCount,
                 truncated,
+                truncatedReason,
                 sampleRows,
                 executionMs: Math.round(performance.now() - start),
               });
@@ -670,8 +679,20 @@ export class MysqlAdapter implements DbAdapter {
 
             void (async () => {
               try {
-                if (rowCount >= effectiveMax) {
+                if (rowCount >= effectiveMaxRows) {
                   truncated = true;
+                  truncatedReason = "row_limit";
+                  stream.destroy();
+                  void this.cancelConnection(conn.threadId);
+                  await finalize();
+                  return;
+                }
+
+                const arr = Array.isArray(row) ? row : [row];
+                const rowBytes = estimateRowBytes(arr);
+                if (estimatedBytes + rowBytes > effectiveMaxBytes) {
+                  truncated = true;
+                  truncatedReason = "byte_limit";
                   stream.destroy();
                   void this.cancelConnection(conn.threadId);
                   await finalize();
@@ -682,7 +703,7 @@ export class MysqlAdapter implements DbAdapter {
                   exporter = createRowExporter(format, outputPath, exportColumns);
                 }
 
-                const arr = Array.isArray(row) ? row : [row];
+                estimatedBytes += rowBytes;
                 rowCount += 1;
                 if (sampleRows.length < 5) {
                   sampleRows.push(

@@ -23,12 +23,14 @@ const {
   createDefaultToolPolicies,
   DEFAULT_TOOL_POLICIES,
   ELICITATION_TIMEOUT_MS,
+  estimateRowBytes,
   executeWithPolicy,
   formatBeforeExecutionMessage,
   formatDbSkillRows,
   formatDelimitedRow,
   formatMarkdownTable,
   formatResultReviewMessage,
+  formatSqlForDisplay,
   isDdlSqlStatement,
   isValidSkillTableName,
   loadDbSkillFromAdapter,
@@ -246,6 +248,8 @@ test("SelectionStore persists per-connection limit overrides and custom instruct
     maxQueriesPerMinute: 0,
     maxConcurrentQueries: 4,
     queryTimeoutMs: 45000,
+    maxExportRows: 0,
+    maxExportMb: 250,
   });
   await store.setCustomInstructions("c1", "Always filter deleted_at IS NULL.");
 
@@ -254,6 +258,8 @@ test("SelectionStore persists per-connection limit overrides and custom instruct
     maxQueriesPerMinute: 0,
     maxConcurrentQueries: 4,
     queryTimeoutMs: 45000,
+    maxExportRows: 0,
+    maxExportMb: 250,
   });
   assert.equal(policy.customInstructions, "Always filter deleted_at IS NULL.");
   assert.notEqual(computePolicyVersionSuffix(policy), vBase);
@@ -535,6 +541,50 @@ test("formatResultReviewMessage and formatMarkdownTable format SQL fences, GFM t
     formatMarkdownTable({ columns: ["a"], rows: [], totalRows: 0 }),
     "_No rows returned._"
   );
+
+  // >6 columns: omit anonymous '… (+3 cols)' column and list omitted column names explicitly
+  const wideMulti = formatMarkdownTable({
+    columns: [
+      "TrackId",
+      "Name",
+      "AlbumId",
+      "MediaTypeId",
+      "GenreId",
+      "Composer",
+      "Milliseconds",
+      "Bytes",
+      "UnitPrice",
+    ],
+    rows: [
+      [1, "Track 1", 1, 1, 1, "Band", 1000, 2000, "0.99"],
+      [2, "Track 2", 1, 1, 1, "Band", 1200, 2400, "0.99"],
+    ],
+    totalRows: 100,
+  });
+  assert.equal(wideMulti.includes("+3 cols"), false);
+  assert.match(wideMulti, /Showing 2 of 100 returned rows/);
+  assert.match(
+    wideMulti,
+    /Additional columns \(3\): `Milliseconds`, `Bytes`, `UnitPrice`\./
+  );
+
+  // formatSqlForDisplay adds top-level clause line breaks without mangling literals or subqueries
+  const singleLineSql =
+    "SELECT * FROM Track WHERE Name != 'A FROM B' AND AlbumId IN (SELECT AlbumId FROM Album WHERE Title = 'x') ORDER BY TrackId LIMIT 100 OFFSET 0";
+  const formattedSql = formatSqlForDisplay(singleLineSql);
+  assert.equal(
+    formattedSql,
+    [
+      "SELECT *",
+      "FROM Track",
+      "WHERE Name != 'A FROM B' AND AlbumId IN (SELECT AlbumId FROM Album WHERE Title = 'x')",
+      "ORDER BY TrackId",
+      "LIMIT 100 OFFSET 0",
+    ].join("\n")
+  );
+  // Already multi-line SQL is preserved untouched
+  const alreadyMultiline = "SELECT 1\n  FROM Track";
+  assert.equal(formatSqlForDisplay(alreadyMultiline), alreadyMultiline);
 });
 
 test("buildServerLabel and buildConfigFromConnectionParams validate connection config in memory", () => {
@@ -549,12 +599,12 @@ test("buildServerLabel and buildConfigFromConnectionParams validate connection c
   assert.equal(buildServerLabel(conn), "DripDB: Analytics PG (PostgreSQL)");
 
   const baseSettings = {
-    requireQueryReason: false,
     queryTimeoutMs: 15000,
     maxPreviewRows: 100,
     maxPayloadBytes: 65536,
     maxCellBytes: 4096,
     maxExportRows: 1000000,
+    maxExportMb: 100,
     maxConcurrentQueries: 2,
     maxQueriesPerMinute: 60,
     exportDirectory: ".dripdb-exports",
@@ -730,6 +780,8 @@ test("buildServerLabel and buildConfigFromConnectionParams validate connection c
         maxQueriesPerMinute: 0,
         maxConcurrentQueries: 5,
         queryTimeoutMs: 30000,
+        maxExportRows: 0,
+        maxExportMb: 25,
       },
       customInstructions: "  Default schema is analytics.  ",
     },
@@ -740,7 +792,33 @@ test("buildServerLabel and buildConfigFromConnectionParams validate connection c
   assert.equal(pinnedCfg.maxQueriesPerMinute, 0);
   assert.equal(pinnedCfg.maxConcurrentQueries, 5);
   assert.equal(pinnedCfg.queryTimeoutMs, 30000);
+  assert.equal(pinnedCfg.maxExportRows, 0);
+  assert.equal(pinnedCfg.maxExportBytes, 25 * 1024 * 1024);
   assert.equal(pinnedCfg.customInstructions, "Default schema is analytics.");
+
+  // 0 MB -> unlimited (0 bytes)
+  const unlimitedMbCfg = buildConfigFromConnectionParams({
+    params: {
+      id: "pg-2",
+      name: "Unlimited Export PG",
+      dialect: "postgres",
+      host: "127.0.0.1",
+      port: 5432,
+      database: "chinook",
+      user: "ro",
+      password: "pw",
+      ssl: "require",
+      readOnly: true,
+    },
+    settings: baseSettings,
+    policy: {
+      enabled: true,
+      tools: { ...DEFAULT_TOOL_POLICIES },
+      limits: { maxExportMb: 0 },
+    },
+    resolvedExportDir: "/tmp/exports",
+  });
+  assert.equal(unlimitedMbCfg.maxExportBytes, 0);
 });
 
 test("rate limiter, concurrency limiter, cell truncation, and CSV formatting behave safely", async () => {
@@ -780,6 +858,11 @@ test("rate limiter, concurrency limiter, cell truncation, and CSV formatting beh
   assert.equal(
     formatDelimitedRow(["id", 'a,"b"', "line\n2"], ","),
     'id,"a,""b""","line\n2"\n'
+  );
+
+  assert.equal(
+    estimateRowBytes([null, "abc", Buffer.from([1, 2, 3, 4, 5]), 42, { k: 1 }]),
+    4 + 3 + 5 + 8 + 7
   );
 });
 
@@ -886,12 +969,12 @@ test("DB skill validation, formatting, adapter loading, and instructions builder
       readOnly: true,
     },
     settings: {
-      requireQueryReason: true,
       queryTimeoutMs: 15000,
       maxPreviewRows: 100,
       maxPayloadBytes: 65536,
       maxCellBytes: 4096,
       maxExportRows: 1000000,
+      maxExportMb: 100,
       maxConcurrentQueries: 2,
       maxQueriesPerMinute: 60,
       exportDirectory: ".dripdb-exports",
@@ -1069,12 +1152,12 @@ test("setServerLogger captures server/config warnings and resets cleanly", (t) =
       readOnly: true,
     },
     settings: {
-      requireQueryReason: true,
       queryTimeoutMs: 15000,
       maxPreviewRows: 100,
       maxPayloadBytes: 65536,
       maxCellBytes: 4096,
       maxExportRows: 1000000,
+      maxExportMb: 100,
       maxConcurrentQueries: 2,
       maxQueriesPerMinute: 60,
       exportDirectory: ".dripdb-exports",
@@ -1109,12 +1192,12 @@ test("setServerLogger captures server/config warnings and resets cleanly", (t) =
       readOnly: true,
     },
     settings: {
-      requireQueryReason: true,
       queryTimeoutMs: 15000,
       maxPreviewRows: 100,
       maxPayloadBytes: 65536,
       maxCellBytes: 4096,
       maxExportRows: 1000000,
+      maxExportMb: 100,
       maxConcurrentQueries: 2,
       maxQueriesPerMinute: 60,
       exportDirectory: ".dripdb-exports",

@@ -381,12 +381,12 @@ test("MysqlAdapter and PostgresAdapter enforce pinned server certificates pre-au
   const exportDir = path.join(dir, "exports");
 
   const tlsTestSettings = {
-    requireQueryReason: true,
     queryTimeoutMs: 15000,
     maxPreviewRows: 100,
     maxPayloadBytes: 65536,
     maxCellBytes: 4096,
     maxExportRows: 1000000,
+    maxExportMb: 100,
     maxConcurrentQueries: 2,
     maxQueriesPerMinute: 60,
     exportDirectory: exportDir,

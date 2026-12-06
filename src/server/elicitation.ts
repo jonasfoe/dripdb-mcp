@@ -56,8 +56,106 @@ export function assertElicitationSupported(
   }
 }
 
+const TOP_LEVEL_SQL_CLAUSE_RE =
+  /^(LEFT\s+OUTER\s+JOIN|RIGHT\s+OUTER\s+JOIN|FULL\s+OUTER\s+JOIN|INNER\s+JOIN|LEFT\s+JOIN|RIGHT\s+JOIN|FULL\s+JOIN|CROSS\s+JOIN|GROUP\s+BY|ORDER\s+BY|UNION\s+ALL|FROM|WHERE|JOIN|HAVING|LIMIT|UNION|EXCEPT|INTERSECT|SET|VALUES|RETURNING)(?=[\s(;]|$)/i;
+
+/**
+ * Format single-line SQL with readable top-level clause line breaks for review
+ * dialogs while preserving multi-line SQL, string literals, and subqueries.
+ */
+export function formatSqlForDisplay(sql: string): string {
+  const trimmed = sql.trim();
+  if (!trimmed || trimmed.includes("\n")) {
+    return trimmed;
+  }
+
+  let out = "";
+  let i = 0;
+  let depth = 0;
+  const len = trimmed.length;
+
+  while (i < len) {
+    const ch = trimmed[i];
+
+    // Comments
+    if ((ch === "-" && trimmed[i + 1] === "-") || ch === "#") {
+      out += trimmed.slice(i);
+      break;
+    }
+    if (ch === "/" && trimmed[i + 1] === "*") {
+      const closeIdx = trimmed.indexOf("*/", i + 2);
+      const endIdx = closeIdx >= 0 ? closeIdx + 2 : len;
+      out += trimmed.slice(i, endIdx);
+      i = endIdx;
+      continue;
+    }
+
+    // Quoted strings / identifiers
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const start = i;
+      const quote = ch;
+      i += 1;
+      while (i < len) {
+        if (trimmed[i] === "\\" && quote !== "`" && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (trimmed[i] === quote) {
+          if (trimmed[i + 1] === quote) {
+            i += 2;
+          } else {
+            i += 1;
+            break;
+          }
+        } else {
+          i += 1;
+        }
+      }
+      out += trimmed.slice(start, i);
+      continue;
+    }
+
+    if (ch === "(") {
+      depth += 1;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      depth = Math.max(0, depth - 1);
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      let wsEnd = i + 1;
+      while (wsEnd < len && /\s/.test(trimmed[wsEnd])) {
+        wsEnd += 1;
+      }
+      if (depth === 0 && out.length > 0) {
+        const match = TOP_LEVEL_SQL_CLAUSE_RE.exec(trimmed.slice(wsEnd));
+        if (match) {
+          out += `\n${match[1]}`;
+          i = wsEnd + match[1].length;
+          continue;
+        }
+      }
+      out += trimmed.slice(i, wsEnd);
+      i = wsEnd;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
 function formatSqlFence(sql: string, maxBytes: number): string {
-  const truncated = truncateUtf8String(sql.trim(), maxBytes);
+  const formatted = formatSqlForDisplay(sql);
+  const truncated = truncateUtf8String(formatted, maxBytes);
   const fence = truncated.includes("```") ? "````" : "```";
   return `${fence}sql\n${truncated}\n${fence}`;
 }
@@ -138,14 +236,10 @@ export function formatMarkdownTable(
     return lines.join("\n");
   }
 
-  const extraCols = Math.max(0, table.columns.length - maxCols);
   const shownColCount = Math.min(table.columns.length, maxCols);
   const headerCells = table.columns
     .slice(0, shownColCount)
     .map((c, idx) => escapePipe(c.replace(/\s+/g, " ").trim() || `col_${idx + 1}`));
-  if (extraCols > 0) {
-    headerCells.push(`… (+${extraCols} cols)`);
-  }
 
   const lines: string[] = [
     `| ${headerCells.join(" | ")} |`,
@@ -158,15 +252,31 @@ export function formatMarkdownTable(
     for (let i = 0; i < shownColCount; i += 1) {
       cells.push(formatTableCell(row[i], maxCellChars));
     }
-    if (extraCols > 0) {
-      cells.push("…");
-    }
     lines.push(`| ${cells.join(" | ")} |`);
   }
 
   const totalRows = table.totalRows ?? table.rows.length;
+  const footerNotes: string[] = [];
   if (totalRows > shownRows.length) {
-    lines.push("", `_Showing ${shownRows.length} of ${totalRows} returned rows._`);
+    footerNotes.push(`_Showing ${shownRows.length} of ${totalRows} returned rows._`);
+  }
+  if (table.columns.length > shownColCount) {
+    const omittedCols = table.columns.slice(shownColCount);
+    const maxListedCols = 12;
+    const shownOmitted = omittedCols
+      .slice(0, maxListedCols)
+      .map(
+        (c, idx) =>
+          `\`${escapePipe(c.replace(/[`\s]+/g, " ").trim() || `col_${shownColCount + idx + 1}`)}\``
+      );
+    const moreCount = omittedCols.length - shownOmitted.length;
+    const moreSuffix = moreCount > 0 ? `, … (+${moreCount} more)` : "";
+    footerNotes.push(
+      `_Additional columns (${omittedCols.length}): ${shownOmitted.join(", ")}${moreSuffix}._`
+    );
+  }
+  if (footerNotes.length > 0) {
+    lines.push("", footerNotes.join(" "));
   }
 
   return lines.join("\n");

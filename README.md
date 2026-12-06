@@ -70,7 +70,7 @@ DripDB (SecretStorage)
 
 - **DB-layer read-only enforcement:** Prefer a dedicated `SELECT`-only database account for read-only workflows. Read queries enforce `multipleStatements: false`, `SET SESSION transaction_read_only = 1` + `START TRANSACTION READ ONLY` (MySQL/MariaDB), and `BEGIN TRANSACTION READ ONLY` (PostgreSQL).
 - **Timeouts & cancellation:** Enforces `max_execution_time` (MySQL), `max_statement_time` (MariaDB), and `statement_timeout` (PostgreSQL), backed by client-side `KILL QUERY` / `pg_cancel_backend` on a spare pool connection.
-- **Per-connection rate, concurrency & timeout limits:** `maxConcurrentQueries`, `maxQueriesPerMinute` (`0` = unlimited), and `queryTimeoutMs` can be overridden per exposed connection (inside **Limits & Context**), with per-tool rate-limit checkboxes so schema/explain calls don't burn query budget by default.
+- **Per-connection rate, concurrency & export limits:** `maxConcurrentQueries`, `maxQueriesPerMinute` (`0` = unlimited), `queryTimeoutMs`, `maxExportRows` (`0` = unlimited), and `maxExportMb` (`0` = unlimited) can all be overridden per exposed connection (inside **Limits & Context**), with per-tool rate-limit checkboxes so schema/explain calls don't burn query budget by default.
 - **Copilot sandbox + hooks:** Keep Copilot's MCP sandbox enabled in User `settings.json` — it isolates third-party stdio MCPs while DripDB MCP serves over Extension-Host loopback HTTP so DB passwords stay out of the sandbox. Optionally pair with a Copilot `preToolUse` hook (`.github/hooks/*.json` or `~/.copilot/hooks/*.json`) for client-side SQL filtering:
   ```json
   {
@@ -92,12 +92,12 @@ Each tool works standalone and integrates seamlessly when installed together (`c
 
 ## Settings
 
-- `dripdbMcp.requireQueryReason` (default `true`) — Default for `run_query`, `export_query`, and `execute_write` on newly added connections: require agents to supply a `reason` explaining purpose (toggleable per connection, per tool in **DripDB MCP: Configure MCP Servers**).
 - `dripdbMcp.queryTimeoutMs` (default `15000`) — Default query execution timeout in milliseconds (overridable per connection).
 - `dripdbMcp.maxPreviewRows` (default `100`) — Max rows returned inline by `run_query`.
 - `dripdbMcp.maxPayloadBytes` (default `65536`) — Max inline UTF-8 payload bytes for `run_query`.
 - `dripdbMcp.maxCellBytes` (default `4096`) — Max UTF-8 bytes per cell in `run_query`.
-- `dripdbMcp.maxExportRows` (default `1000000`) — Max rows written by `export_query`.
+- `dripdbMcp.maxExportRows` (default `1000000`) — Default max rows written by `export_query` (`0` = unlimited; overridable per connection).
+- `dripdbMcp.maxExportMb` (default `100`) — Default approximate raw data volume budget in megabytes (MB) for `export_query` across CSV, TSV, and Parquet (`0` = unlimited; overridable per connection).
 - `dripdbMcp.maxConcurrentQueries` (default `2`) — Default max concurrent queries per exposed connection (overridable per connection).
 - `dripdbMcp.maxQueriesPerMinute` (default `60`) — Default rate limit per exposed connection (`0` = unlimited; overridable per connection and toggleable per tool in **DripDB MCP: Configure MCP Servers**).
 - `dripdbMcp.exportDirectory` (default `".dripdb-exports"`) — Allowlisted directory for `export_query` output files.

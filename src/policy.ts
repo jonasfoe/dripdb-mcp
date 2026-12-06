@@ -238,6 +238,14 @@ export function sanitizeConnectionLimits(
   if (maxQueriesPerMinute !== undefined) {
     out.maxQueriesPerMinute = maxQueriesPerMinute;
   }
+  const maxExportRows = clampOverrideInt(obj.maxExportRows, 0);
+  if (maxExportRows !== undefined) {
+    out.maxExportRows = maxExportRows;
+  }
+  const maxExportMb = clampOverrideInt(obj.maxExportMb, 0);
+  if (maxExportMb !== undefined) {
+    out.maxExportMb = maxExportMb;
+  }
   return Object.keys(out).length > 0 ? out : undefined;
 }
 

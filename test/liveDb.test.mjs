@@ -53,6 +53,7 @@ test(
       maxPayloadBytes: 65536,
       maxCellBytes: 4096,
       maxExportRows: 1000,
+      maxExportBytes: 100 * 1024 * 1024,
       maxConcurrentQueries: 2,
       maxQueriesPerMinute: 60,
     });
@@ -147,6 +148,7 @@ test(
       maxPayloadBytes: 65536,
       maxCellBytes: 4096,
       maxExportRows: 1000,
+      maxExportBytes: 100 * 1024 * 1024,
       maxConcurrentQueries: 2,
       maxQueriesPerMinute: 60,
     });

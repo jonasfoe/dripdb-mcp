@@ -140,6 +140,34 @@ export function resolveExportPath(
   return path.join(parentReal, path.basename(candidate));
 }
 
+export function estimateRowBytes(row: unknown[]): number {
+  let total = 0;
+  for (const val of row) {
+    if (val === null || val === undefined) {
+      total += 4;
+    } else if (typeof val === "string") {
+      total += Buffer.byteLength(val, "utf8");
+    } else if (Buffer.isBuffer(val) || ArrayBuffer.isView(val)) {
+      total += val.byteLength;
+    } else if (
+      typeof val === "number" ||
+      typeof val === "boolean" ||
+      typeof val === "bigint"
+    ) {
+      total += Math.max(8, String(val).length);
+    } else if (val instanceof Date) {
+      total += 24;
+    } else {
+      try {
+        total += Buffer.byteLength(JSON.stringify(val), "utf8");
+      } catch {
+        total += Buffer.byteLength(String(val), "utf8");
+      }
+    }
+  }
+  return total;
+}
+
 export function truncateCell(value: unknown, maxCellBytes: number): unknown {
   if (value === null || value === undefined) return null;
   if (typeof value === "bigint") {

@@ -64,8 +64,20 @@ test("required runtime assets, manifest fields, and .vscodeignore rules are vali
     "Legacy dist/mcp-server.cjs bundle should not exist"
   );
   assert.equal(
-    pkg.contributes?.configuration?.properties?.["dripdbMcp.requireQueryReason"]?.default,
-    true
+    pkg.contributes?.configuration?.properties?.["dripdbMcp.requireQueryReason"],
+    undefined
+  );
+  assert.equal(
+    pkg.contributes?.configuration?.properties?.["dripdbMcp.maxExportRows"]?.minimum,
+    0
+  );
+  assert.equal(
+    pkg.contributes?.configuration?.properties?.["dripdbMcp.maxExportMb"]?.default,
+    100
+  );
+  assert.equal(
+    pkg.contributes?.configuration?.properties?.["dripdbMcp.maxExportMb"]?.minimum,
+    0
   );
   assert.equal(
     pkg.contributes?.configuration?.properties?.["dripdbMcp.dbSkillTable"]?.default,

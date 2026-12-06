@@ -55,6 +55,8 @@ export interface ConnectionLimitsOverride {
   queryTimeoutMs?: number;
   maxConcurrentQueries?: number;
   maxQueriesPerMinute?: number;
+  maxExportRows?: number;
+  maxExportMb?: number;
 }
 
 export interface ConnectionMcpPolicy {
@@ -103,12 +105,12 @@ export interface DripDbApiV1 {
 }
 
 export interface McpRuntimeSettings {
-  requireQueryReason: boolean;
   queryTimeoutMs: number;
   maxPreviewRows: number;
   maxPayloadBytes: number;
   maxCellBytes: number;
   maxExportRows: number;
+  maxExportMb: number;
   maxConcurrentQueries: number;
   maxQueriesPerMinute: number;
   exportDirectory: string;
@@ -133,6 +135,7 @@ export interface McpServerConfig {
   maxPayloadBytes: number;
   maxCellBytes: number;
   maxExportRows: number;
+  maxExportBytes: number;
   maxConcurrentQueries: number;
   maxQueriesPerMinute: number;
   dbSkillTable: string | null;
@@ -172,6 +175,7 @@ export interface ExportResult {
   columns: Array<{ name: string; type: string }>;
   rowCount: number;
   truncated: boolean;
+  truncatedReason?: "row_limit" | "byte_limit" | null;
   sampleRows: unknown[][];
   executionMs: number;
 }

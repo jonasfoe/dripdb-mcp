@@ -719,7 +719,9 @@ function renderHtml(nonce: string): string {
           const hasCustomLimits =
             lim.maxQueriesPerMinute !== undefined ||
             lim.maxConcurrentQueries !== undefined ||
-            lim.queryTimeoutMs !== undefined;
+            lim.queryTimeoutMs !== undefined ||
+            lim.maxExportRows !== undefined ||
+            lim.maxExportMb !== undefined;
           if (hasCustomLimits) {
             const parts = [];
             if (lim.maxQueriesPerMinute !== undefined) {
@@ -734,6 +736,20 @@ function renderHtml(nonce: string): string {
             }
             if (lim.queryTimeoutMs !== undefined) {
               parts.push(lim.queryTimeoutMs + " ms timeout");
+            }
+            if (lim.maxExportRows !== undefined) {
+              parts.push(
+                lim.maxExportRows === 0
+                  ? "unlimited export rows"
+                  : lim.maxExportRows.toLocaleString() + " export rows"
+              );
+            }
+            if (lim.maxExportMb !== undefined) {
+              parts.push(
+                lim.maxExportMb === 0
+                  ? "unlimited export MB"
+                  : lim.maxExportMb + " MB export"
+              );
             }
             digestParts.push("Limits: " + parts.join(", "));
           } else {
@@ -752,25 +768,27 @@ function renderHtml(nonce: string): string {
 
           const body = el("div", "details-body");
 
-          // 1. Per-connection server-load limit overrides
+          // 1. Per-connection server-load and export limit overrides
           const limitsSec = el("div", "details-section");
           limitsSec.appendChild(
             el(
               "div",
               "muted",
-              "Server-load limits for this connection (leave blank for global default; 0 = unlimited for rate limit):"
+              "Server-load & export limits for this connection (leave blank for global default; 0 = unlimited for rate limit / export caps):"
             )
           );
           const limitsGrid = el("div", "limits-grid");
 
-          const makeNumInput = (labelText, value, placeholder, min, max) => {
+          const makeNumInput = (labelText, value, placeholder, min, max, tooltip) => {
             const wrap = el("label", "limit-field");
+            if (tooltip) wrap.title = tooltip;
             wrap.appendChild(el("span", null, labelText));
             const input = document.createElement("input");
             input.type = "number";
             input.min = String(min);
             if (max !== undefined) input.max = String(max);
             input.placeholder = String(placeholder);
+            if (tooltip) input.title = tooltip;
             if (value !== undefined && value !== null) {
               input.value = String(value);
             }
@@ -784,21 +802,45 @@ function renderHtml(nonce: string): string {
             state.settings.maxQueriesPerMinute === 0
               ? "0 (unlimited)"
               : state.settings.maxQueriesPerMinute,
-            0
+            0,
+            undefined,
+            "Queries per minute allowed for rate-limited tools on this connection (0 = unlimited)."
           );
           const concField = makeNumInput(
             "Max concurrent",
             lim.maxConcurrentQueries,
             state.settings.maxConcurrentQueries,
             1,
-            8
+            8,
+            "Maximum simultaneous database queries running on this connection (1-8)."
           );
           const timeoutField = makeNumInput(
             "Timeout (ms)",
             lim.queryTimeoutMs,
             state.settings.queryTimeoutMs,
             1000,
-            300000
+            300000,
+            "Database query execution timeout in milliseconds (1000-300000)."
+          );
+          const exportRowsField = makeNumInput(
+            "Max export rows",
+            lim.maxExportRows,
+            state.settings.maxExportRows === 0
+              ? "0 (unlimited)"
+              : state.settings.maxExportRows,
+            0,
+            undefined,
+            "Maximum rows written by export_query (0 = unlimited). Leave blank for global default."
+          );
+          const exportMbField = makeNumInput(
+            "Max export (MB)",
+            lim.maxExportMb,
+            state.settings.maxExportMb === 0
+              ? "0 (unlimited)"
+              : state.settings.maxExportMb,
+            0,
+            undefined,
+            "Approximate raw data volume budget in megabytes (MB) for export_query across CSV, TSV, and Parquet (0 = unlimited). Leave blank for global default."
           );
 
           const commitLimits = () => {
@@ -814,14 +856,24 @@ function renderHtml(nonce: string): string {
                 maxQueriesPerMinute: parseOpt(rateField.input),
                 maxConcurrentQueries: parseOpt(concField.input),
                 queryTimeoutMs: parseOpt(timeoutField.input),
+                maxExportRows: parseOpt(exportRowsField.input),
+                maxExportMb: parseOpt(exportMbField.input),
               },
             });
           };
           rateField.input.addEventListener("change", commitLimits);
           concField.input.addEventListener("change", commitLimits);
           timeoutField.input.addEventListener("change", commitLimits);
+          exportRowsField.input.addEventListener("change", commitLimits);
+          exportMbField.input.addEventListener("change", commitLimits);
 
-          limitsGrid.append(rateField.wrap, concField.wrap, timeoutField.wrap);
+          limitsGrid.append(
+            rateField.wrap,
+            concField.wrap,
+            timeoutField.wrap,
+            exportRowsField.wrap,
+            exportMbField.wrap
+          );
           const resetLimitsBtn = el("button", "secondary", "Reset to Defaults");
           resetLimitsBtn.disabled = !hasCustomLimits;
           resetLimitsBtn.addEventListener("click", () =>
@@ -920,11 +972,20 @@ function renderHtml(nonce: string): string {
           s.maxQueriesPerMinute <= 0
             ? "Rate limit: Unlimited (default)"
             : "Rate limit: " + s.maxQueriesPerMinute + " req/min (default)";
+        const exportRowsSummary =
+          s.maxExportRows <= 0
+            ? "Export max rows: Unlimited (default)"
+            : "Export max rows: " + s.maxExportRows.toLocaleString() + " (default)";
+        const exportMbSummary =
+          s.maxExportMb <= 0
+            ? "Export max size: Unlimited (default)"
+            : "Export max size: " + s.maxExportMb + " MB (default)";
         const summaryItems = [
           "Transport: Extension-Host HTTP (credentials isolated)",
           "Timeout: " + s.queryTimeoutMs + " ms (default)",
           "Preview rows: " + s.maxPreviewRows,
-          "Export max rows: " + s.maxExportRows.toLocaleString(),
+          exportRowsSummary,
+          exportMbSummary,
           rateSummary,
           "Max concurrent: " + s.maxConcurrentQueries + " (default)",
           "Export dir: " + s.exportDirectory,
@@ -1020,10 +1081,7 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
       : [];
 
     const connections: ConnectionViewModel[] = rawConnections.map((conn) => {
-      const policy = this.deps.selectionStore.getPolicy(
-        conn.id,
-        settings.requireQueryReason
-      );
+      const policy = this.deps.selectionStore.getPolicy(conn.id);
       return {
         id: conn.id,
         name: conn.name,
@@ -1065,7 +1123,6 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
     if (!raw || typeof raw !== "object") return;
     const msg = raw as Record<string, unknown>;
     const type = typeof msg.type === "string" ? msg.type : "";
-    const defaultReason = this.deps.getSettings().requireQueryReason;
 
     switch (type) {
       case "ready":
@@ -1077,8 +1134,7 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
         if (typeof msg.connectionId !== "string") return;
         await this.deps.selectionStore.setEnabled(
           msg.connectionId,
-          msg.enabled === true,
-          defaultReason
+          msg.enabled === true
         );
         await this.deps.onStateChanged(msg.connectionId);
         break;
@@ -1093,8 +1149,7 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
         }
         await this.deps.selectionStore.setScope(
           msg.connectionId,
-          msg.scope as PolicyScope,
-          defaultReason
+          msg.scope as PolicyScope
         );
         await this.deps.onStateChanged(msg.connectionId);
         break;
@@ -1110,8 +1165,7 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
         }
         await this.deps.selectionStore.applyPreset(
           msg.connectionId,
-          msg.presetId as ToolPresetId,
-          defaultReason
+          msg.presetId as ToolPresetId
         );
         await this.deps.onStateChanged(msg.connectionId);
         break;
@@ -1129,8 +1183,7 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
         await this.deps.selectionStore.setToolPolicy(
           msg.connectionId,
           msg.tool as McpToolName,
-          msg.gate as never,
-          defaultReason
+          msg.gate as never
         );
         await this.deps.onStateChanged(msg.connectionId);
         break;
@@ -1147,8 +1200,7 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
         await this.deps.selectionStore.setToolRequireReason(
           msg.connectionId,
           msg.tool as McpToolName,
-          msg.requireReason === true,
-          defaultReason
+          msg.requireReason === true
         );
         await this.deps.onStateChanged(msg.connectionId);
         break;
@@ -1165,8 +1217,7 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
         await this.deps.selectionStore.setToolRateLimited(
           msg.connectionId,
           msg.tool as McpToolName,
-          msg.rateLimited === true,
-          defaultReason
+          msg.rateLimited === true
         );
         await this.deps.onStateChanged(msg.connectionId);
         break;
@@ -1179,8 +1230,7 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
         await this.deps.selectionStore.setDbSkill(
           msg.connectionId,
           msg.loadDbSkill === true,
-          table,
-          defaultReason
+          table
         );
         await this.deps.onStateChanged(msg.connectionId);
         break;
@@ -1194,8 +1244,7 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
             : "";
         await this.deps.selectionStore.setCustomInstructions(
           msg.connectionId,
-          customInstructions,
-          defaultReason
+          customInstructions
         );
         await this.deps.onStateChanged(msg.connectionId);
         break;
@@ -1207,11 +1256,7 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
           msg.limits && typeof msg.limits === "object"
             ? (msg.limits as ConnectionLimitsOverride)
             : undefined;
-        await this.deps.selectionStore.setLimits(
-          msg.connectionId,
-          raw,
-          defaultReason
-        );
+        await this.deps.selectionStore.setLimits(msg.connectionId, raw);
         await this.deps.onStateChanged(msg.connectionId);
         break;
       }

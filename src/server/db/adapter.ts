@@ -39,6 +39,18 @@ export interface DbAdapter {
   close(): Promise<void>;
 }
 
+export function resolveEffectiveExportRowCap(
+  requestedMaxRows: number,
+  configuredMaxRows: number
+): number {
+  if (configuredMaxRows > 0) {
+    return requestedMaxRows > 0
+      ? Math.min(requestedMaxRows, configuredMaxRows)
+      : configuredMaxRows;
+  }
+  return requestedMaxRows > 0 ? requestedMaxRows : Infinity;
+}
+
 export function formatDelimitedRow(
   values: unknown[],
   delimiter: "," | "\t"

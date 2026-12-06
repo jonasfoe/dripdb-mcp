@@ -15,8 +15,12 @@ import type {
 import { logServer } from "../config";
 import { createRowExporter } from "../exporters";
 import type { ExportColumnMeta, RowExporter } from "../exporters/types";
-import { assertSingleSqlStatement, truncateCell } from "../guardrails";
-import type { DbAdapter } from "./adapter";
+import {
+  assertSingleSqlStatement,
+  estimateRowBytes,
+  truncateCell,
+} from "../guardrails";
+import { resolveEffectiveExportRowCap, type DbAdapter } from "./adapter";
 import { buildPostgresTlsConfig } from "./tls";
 
 // Preserve INT8 / BIGINT (OID 20) as exact string rather than lossy JS number.
@@ -487,7 +491,12 @@ export class PostgresAdapter implements DbAdapter {
 
     try {
       await this.prepareReadOnlyTx(client);
-      const effectiveMax = Math.min(maxRows, this.config.maxExportRows);
+      const effectiveMaxRows = resolveEffectiveExportRowCap(
+        maxRows,
+        this.config.maxExportRows
+      );
+      const effectiveMaxBytes =
+        this.config.maxExportBytes > 0 ? this.config.maxExportBytes : Infinity;
 
       return await this.withAbortHandler(client, signal, () => {
         return new Promise<ExportResult>((resolve, reject) => {
@@ -496,7 +505,9 @@ export class PostgresAdapter implements DbAdapter {
           let columns: Array<{ name: string; type: string }> = [];
           let exportColumns: ExportColumnMeta[] = [];
           let rowCount = 0;
+          let estimatedBytes = 0;
           let truncated = false;
+          let truncatedReason: "row_limit" | "byte_limit" | null = null;
           const sampleRows: unknown[][] = [];
           let finished = false;
           let writing = false;
@@ -523,6 +534,7 @@ export class PostgresAdapter implements DbAdapter {
                 columns,
                 rowCount,
                 truncated,
+                truncatedReason,
                 sampleRows,
                 executionMs: Math.round(performance.now() - start),
               });
@@ -557,8 +569,19 @@ export class PostgresAdapter implements DbAdapter {
             void (async () => {
               try {
                 ensureExporter();
-                if (rowCount >= effectiveMax) {
+                if (rowCount >= effectiveMaxRows) {
                   truncated = true;
+                  truncatedReason = "row_limit";
+                  stream.destroy();
+                  await finalize();
+                  return;
+                }
+
+                const arr = Array.isArray(row) ? row : [row];
+                const rowBytes = estimateRowBytes(arr);
+                if (estimatedBytes + rowBytes > effectiveMaxBytes) {
+                  truncated = true;
+                  truncatedReason = "byte_limit";
                   stream.destroy();
                   await finalize();
                   return;
@@ -568,7 +591,7 @@ export class PostgresAdapter implements DbAdapter {
                   exporter = createRowExporter(format, outputPath, exportColumns);
                 }
 
-                const arr = Array.isArray(row) ? row : [row];
+                estimatedBytes += rowBytes;
                 rowCount += 1;
                 if (sampleRows.length < 5) {
                   sampleRows.push(

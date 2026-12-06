@@ -419,6 +419,22 @@ export function createDripDbMcpServer(
 
   const exportPolicy = config.toolPolicies.export_query;
   if (exportPolicy.gate !== "off") {
+    const exportMaxRowsSchema =
+      config.maxExportRows > 0
+        ? z
+            .number()
+            .int()
+            .min(1)
+            .max(config.maxExportRows)
+            .optional()
+            .describe(`Optional maximum row cap (up to ${config.maxExportRows}).`)
+        : z
+            .number()
+            .int()
+            .min(1)
+            .optional()
+            .describe("Optional maximum row cap (unlimited by default).");
+
     server.registerTool(
       "export_query",
       {
@@ -435,13 +451,7 @@ export function createDripDbMcpServer(
             .enum(["csv", "tsv", "parquet"])
             .default("csv")
             .describe("Output format: 'csv' (default), 'tsv', or 'parquet'."),
-          max_rows: z
-            .number()
-            .int()
-            .min(1)
-            .max(config.maxExportRows)
-            .optional()
-            .describe(`Optional maximum row cap (up to ${config.maxExportRows}).`),
+          max_rows: exportMaxRowsSchema,
           reason: buildReasonSchema(exportPolicy.requireReason),
         },
         annotations: {
@@ -455,6 +465,15 @@ export function createDripDbMcpServer(
         try {
           const outputPath = resolveExportPath(config.exportDir, filename, format);
           const limit = max_rows ?? config.maxExportRows;
+          const detailLines = [
+            `Format: ${format}`,
+            `Destination: ${outputPath}`,
+            `Max rows: ${limit > 0 ? limit : "unlimited"}`,
+          ];
+          if (config.maxExportBytes > 0) {
+            const maxMb = Math.round((config.maxExportBytes / (1024 * 1024)) * 10) / 10;
+            detailLines.push(`Max size: ${maxMb} MB`);
+          }
           // export_query strictly permits only off | allow | confirm_before (never post-execution review).
           const outcome = await executeWithPolicy({
             client: server.server,
@@ -466,11 +485,7 @@ export function createDripDbMcpServer(
               connectionName: config.connectionName,
               dialect: config.dialect,
               reason,
-              detailLines: [
-                `Format: ${format}`,
-                `Destination: ${outputPath}`,
-                `Max rows: ${limit}`,
-              ],
+              detailLines,
               sql,
             }),
             execute: () =>

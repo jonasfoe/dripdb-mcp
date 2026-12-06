@@ -22,12 +22,12 @@ const SERVER_VERSION = "0.1.0";
 function getRuntimeSettings(): McpRuntimeSettings {
   const cfg = vscode.workspace.getConfiguration("dripdbMcp");
   return {
-    requireQueryReason: cfg.get<boolean>("requireQueryReason", true),
     queryTimeoutMs: cfg.get<number>("queryTimeoutMs", 15000),
     maxPreviewRows: cfg.get<number>("maxPreviewRows", 100),
     maxPayloadBytes: cfg.get<number>("maxPayloadBytes", 65536),
     maxCellBytes: cfg.get<number>("maxCellBytes", 4096),
     maxExportRows: cfg.get<number>("maxExportRows", 1000000),
+    maxExportMb: cfg.get<number>("maxExportMb", 100),
     maxConcurrentQueries: cfg.get<number>("maxConcurrentQueries", 2),
     maxQueriesPerMinute: cfg.get<number>("maxQueriesPerMinute", 60),
     exportDirectory: cfg.get<string>("exportDirectory", ".dripdb-exports"),
@@ -71,6 +71,7 @@ function computeSettingsVersionSuffix(
         settings.maxPayloadBytes,
         settings.maxCellBytes,
         settings.maxExportRows,
+        settings.maxExportMb,
         settings.maxConcurrentQueries,
         settings.maxQueriesPerMinute,
         resolvedExportDir,
@@ -253,10 +254,7 @@ export function activate(
       const resolvedExportDir = resolveWorkspaceExportDir(
         currentSettings.exportDirectory
       );
-      const policy = selectionStore.getPolicy(
-        conn.id,
-        currentSettings.requireQueryReason
-      );
+      const policy = selectionStore.getPolicy(conn.id);
       return buildConfigFromConnectionParams({
         params: handoff.params,
         settings: currentSettings,
@@ -336,10 +334,7 @@ export function activate(
         for (const conn of allConnections) {
           if (!enabledIds.has(conn.id)) continue;
           blockedByTrust.delete(conn.id);
-          const policy = selectionStore.getPolicy(
-            conn.id,
-            settings.requireQueryReason
-          );
+          const policy = selectionStore.getPolicy(conn.id);
           const label = buildServerLabel(conn);
           labelToConnection.set(label, conn);
 
@@ -513,10 +508,7 @@ export function activate(
       const nextIds = picks.map((p) => p.connId);
       const nextSet = new Set(nextIds);
       const removedIds = [...prevEnabled].filter((id) => !nextSet.has(id));
-      await selectionStore.setEnabledIds(
-        nextIds,
-        getRuntimeSettings().requireQueryReason
-      );
+      await selectionStore.setEnabledIds(nextIds);
       await Promise.all(
         removedIds.map((id) => httpHost.invalidateConnection(id))
       );

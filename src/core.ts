@@ -41,11 +41,13 @@ export {
   formatBeforeExecutionMessage,
   formatMarkdownTable,
   formatResultReviewMessage,
+  formatSqlForDisplay,
   requestUserConfirmation,
 } from "./server/elicitation";
 export {
   assertSingleSqlStatement,
   ConcurrencyLimiter,
+  estimateRowBytes,
   isDdlSqlStatement,
   resolveExportPath,
   TokenBucketRateLimiter,
