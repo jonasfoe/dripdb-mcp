@@ -99,7 +99,7 @@ Each tool works standalone and integrates seamlessly when installed together (`c
 - `dripdbMcp.maxExportRows` (default `1000000`) — Default max rows written by `export_query` (`0` = unlimited; overridable per connection).
 - `dripdbMcp.maxExportMb` (default `100`) — Default approximate raw data volume budget in megabytes (MB) for `export_query` across CSV, TSV, and Parquet (`0` = unlimited; overridable per connection).
 - `dripdbMcp.maxConcurrentQueries` (default `2`) — Default max concurrent queries per exposed connection (overridable per connection).
-- `dripdbMcp.maxQueriesPerMinute` (default `60`) — Default rate limit per exposed connection (`0` = unlimited; overridable per connection and toggleable per tool in **DripDB MCP: Configure MCP Servers**).
+- `dripdbMcp.maxQueriesPerMinute` (default `5`) — Default rate limit per exposed connection (`0` = unlimited; overridable per connection and toggleable per tool in **DripDB MCP: Configure MCP Servers**).
 - `dripdbMcp.exportDirectory` (default `".dripdb-exports"`) — Allowlisted directory for `export_query` output files.
 - `dripdbMcp.dbSkillTable` (default `"_dripdb_mcp_skill"`) — Default table/view queried on MCP startup when DB-sourced skill loading is enabled for a connection.
 

@@ -143,7 +143,7 @@
         },
         "dripdbMcp.maxQueriesPerMinute": {
           "type": "number",
-          "default": 60,
+          "default": 5,
           "minimum": 0,
           "description": "Default token-bucket rate limit (queries per minute) per exposed connection (0 = unlimited; overridable per connection)."
         },

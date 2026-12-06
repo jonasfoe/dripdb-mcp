@@ -155,7 +155,7 @@ export function buildConfigFromConnectionParams(opts: {
     ),
     maxQueriesPerMinute: clampInt(
       limits?.maxQueriesPerMinute ?? settings.maxQueriesPerMinute,
-      60,
+      5,
       0
     ),
     dbSkillTable,

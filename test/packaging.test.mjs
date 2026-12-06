@@ -80,6 +80,10 @@ test("required runtime assets, manifest fields, and .vscodeignore rules are vali
     0
   );
   assert.equal(
+    pkg.contributes?.configuration?.properties?.["dripdbMcp.maxQueriesPerMinute"]?.default,
+    5
+  );
+  assert.equal(
     pkg.contributes?.configuration?.properties?.["dripdbMcp.dbSkillTable"]?.default,
     "_dripdb_mcp_skill"
   );

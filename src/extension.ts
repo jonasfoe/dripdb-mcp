@@ -29,7 +29,7 @@ function getRuntimeSettings(): McpRuntimeSettings {
     maxExportRows: cfg.get<number>("maxExportRows", 1000000),
     maxExportMb: cfg.get<number>("maxExportMb", 100),
     maxConcurrentQueries: cfg.get<number>("maxConcurrentQueries", 2),
-    maxQueriesPerMinute: cfg.get<number>("maxQueriesPerMinute", 60),
+    maxQueriesPerMinute: cfg.get<number>("maxQueriesPerMinute", 5),
     exportDirectory: cfg.get<string>("exportDirectory", ".dripdb-exports"),
     dbSkillTable: cfg.get<string>("dbSkillTable", "_dripdb_mcp_skill"),
   };
