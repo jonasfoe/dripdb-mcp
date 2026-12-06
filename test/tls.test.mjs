@@ -15,10 +15,11 @@ const rootDir = path.resolve(__dirname, "..");
 
 const require = createRequire(import.meta.url);
 const {
+  buildConfigFromConnectionParams,
   buildMysqlTlsOptions,
   buildPostgresTlsConfig,
   computeCertFingerprint256,
-  loadConfigFromEnv,
+  DEFAULT_TOOL_POLICIES,
   MysqlAdapter,
   normalizeCertFingerprint256,
   PostgresAdapter,
@@ -379,20 +380,41 @@ test("MysqlAdapter and PostgresAdapter enforce pinned server certificates pre-au
   const fx = generateCertFixtures(dir);
   const exportDir = path.join(dir, "exports");
 
+  const tlsTestSettings = {
+    requireQueryReason: true,
+    queryTimeoutMs: 15000,
+    maxPreviewRows: 100,
+    maxPayloadBytes: 65536,
+    maxCellBytes: 4096,
+    maxExportRows: 1000000,
+    maxConcurrentQueries: 2,
+    maxQueriesPerMinute: 60,
+    exportDirectory: exportDir,
+    dbSkillTable: "_dripdb_mcp_skill",
+  };
+  const tlsTestPolicy = { enabled: true, tools: { ...DEFAULT_TOOL_POLICIES } };
+
   const pgSrv = await startMockPgStartTlsServer({
     key: fx.leafKey,
     cert: fx.leafChainCert,
   });
-  const goodPgCfg = loadConfigFromEnv({
-    DRIPDB_MCP_DIALECT: "postgres",
-    DRIPDB_MCP_HOST: "127.0.0.1",
-    DRIPDB_MCP_PORT: String(pgSrv.port),
-    DRIPDB_MCP_DATABASE: "chinook",
-    DRIPDB_MCP_USER: "ro",
-    DRIPDB_MCP_PASSWORD: "secret",
-    DRIPDB_MCP_SSL: "pin-cert",
-    DRIPDB_MCP_SSL_CERT_SHA256: fx.leafFingerprint256,
-    DRIPDB_MCP_EXPORT_DIR: exportDir,
+  const goodPgCfg = buildConfigFromConnectionParams({
+    params: {
+      id: "pg-tls-1",
+      name: "Mock PG",
+      dialect: "postgres",
+      host: "127.0.0.1",
+      port: pgSrv.port,
+      database: "chinook",
+      user: "ro",
+      password: "secret",
+      ssl: "pin-cert",
+      sslCertFingerprint256: fx.leafFingerprint256,
+      readOnly: true,
+    },
+    settings: tlsTestSettings,
+    policy: tlsTestPolicy,
+    resolvedExportDir: exportDir,
   });
   const badPgCfg = {
     ...goodPgCfg,
@@ -420,16 +442,23 @@ test("MysqlAdapter and PostgresAdapter enforce pinned server certificates pre-au
     key: fx.leafKey,
     cert: fx.leafChainCert,
   });
-  const goodMyCfg = loadConfigFromEnv({
-    DRIPDB_MCP_DIALECT: "mysql",
-    DRIPDB_MCP_HOST: "127.0.0.1",
-    DRIPDB_MCP_PORT: String(mySrv.port),
-    DRIPDB_MCP_DATABASE: "chinook",
-    DRIPDB_MCP_USER: "ro",
-    DRIPDB_MCP_PASSWORD: "secret",
-    DRIPDB_MCP_SSL: "pin-cert",
-    DRIPDB_MCP_SSL_CERT_SHA256: fx.leafFingerprint256,
-    DRIPDB_MCP_EXPORT_DIR: exportDir,
+  const goodMyCfg = buildConfigFromConnectionParams({
+    params: {
+      id: "my-tls-1",
+      name: "Mock MySQL",
+      dialect: "mysql",
+      host: "127.0.0.1",
+      port: mySrv.port,
+      database: "chinook",
+      user: "ro",
+      password: "secret",
+      ssl: "pin-cert",
+      sslCertFingerprint256: fx.leafFingerprint256,
+      readOnly: true,
+    },
+    settings: tlsTestSettings,
+    policy: tlsTestPolicy,
+    resolvedExportDir: exportDir,
   });
   const badMyCfg = {
     ...goodMyCfg,

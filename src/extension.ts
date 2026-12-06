@@ -1,22 +1,18 @@
+import * as crypto from "crypto";
 import * as path from "path";
 import * as vscode from "vscode";
 import { DripDbMcpConfigPanel } from "./configPanel";
 import { createCredentialRequest, receiveConnectionParams } from "./credentialInbox";
 import { computePolicyVersionSuffix } from "./policy";
 import { SelectionStore } from "./selectionStore";
-import {
-  buildBaseServerEnv,
-  buildServerLabel,
-  injectCredentialsIntoEnv,
-  redactEnvForDiagnostics,
-  resolveNodeLaunchCommand,
-} from "./serverDefinition";
+import { buildConfigFromConnectionParams, setServerLogger } from "./server/config";
+import { DripDbMcpHttpHost } from "./server/httpHost";
+import { buildServerLabel, detectLoopbackProxyHazard } from "./serverDefinition";
 import type {
   DbConnectionParams,
   DripDbApiV1,
   DripDbConnectionSummary,
   McpRuntimeSettings,
-  NodeRuntimeMode,
 } from "./types";
 
 const EXTENSION_ID = "dripgrep.dripdb-mcp";
@@ -26,8 +22,6 @@ const SERVER_VERSION = "0.1.0";
 function getRuntimeSettings(): McpRuntimeSettings {
   const cfg = vscode.workspace.getConfiguration("dripdbMcp");
   return {
-    nodeRuntime: cfg.get<NodeRuntimeMode>("nodeRuntime", "auto"),
-    customNodePath: cfg.get<string>("customNodePath", ""),
     requireQueryReason: cfg.get<boolean>("requireQueryReason", true),
     queryTimeoutMs: cfg.get<number>("queryTimeoutMs", 15000),
     maxPreviewRows: cfg.get<number>("maxPreviewRows", 100),
@@ -63,6 +57,30 @@ export interface DripDbMcpExports {
   receiveConnectionParams: typeof receiveConnectionParams;
 }
 
+function computeSettingsVersionSuffix(
+  settings: McpRuntimeSettings,
+  resolvedExportDir: string,
+  dbSkillTable: string
+): string {
+  return crypto
+    .createHash("sha256")
+    .update(
+      JSON.stringify([
+        settings.queryTimeoutMs,
+        settings.maxPreviewRows,
+        settings.maxPayloadBytes,
+        settings.maxCellBytes,
+        settings.maxExportRows,
+        settings.maxConcurrentQueries,
+        settings.maxQueriesPerMinute,
+        resolvedExportDir,
+        dbSkillTable,
+      ])
+    )
+    .digest("hex")
+    .slice(0, 8);
+}
+
 export function activate(
   context: vscode.ExtensionContext
 ): DripDbMcpExports {
@@ -72,10 +90,35 @@ export function activate(
   const labelToConnection = new Map<string, DripDbConnectionSummary>();
   const blockedByTrust = new Set<string>();
   let promptedTrust = false;
+  let lastProxyWarning = "";
 
   const log = (msg: string) => {
     output.appendLine(`[${new Date().toISOString()}] ${msg}`);
   };
+
+  setServerLogger((level, msg) => log(`[server:${level}] ${msg}`));
+
+  const httpHost = new DripDbMcpHttpHost({
+    log: (level, msg) => log(`[http:${level}] ${msg}`),
+  });
+
+  const isDripDbTrustConfigured = (): boolean => {
+    const trusted = vscode.workspace
+      .getConfiguration("dripgrepDb")
+      .get<unknown>("trustedCredentialExtensions");
+    if (!Array.isArray(trusted)) return true;
+    return trusted.some(
+      (entry) =>
+        typeof entry === "string" &&
+        entry.trim().toLowerCase() === EXTENSION_ID
+    );
+  };
+
+  const proxyWarning = detectLoopbackProxyHazard(process.env);
+  if (proxyWarning) {
+    lastProxyWarning = proxyWarning;
+    log(`[warn] ${proxyWarning}`);
+  }
 
   const statusBarItem = vscode.window.createStatusBarItem(
     vscode.StatusBarAlignment.Right,
@@ -111,7 +154,12 @@ export function activate(
 
   let configPanel: DripDbMcpConfigPanel;
 
-  const notifyAllChanged = () => {
+  const notifyChanged = async (connectionId?: string): Promise<void> => {
+    if (connectionId) {
+      await httpHost.invalidateConnection(connectionId);
+    } else {
+      await httpHost.invalidateAll();
+    }
     changeEmitter.fire();
     void updateStatusBar();
     void configPanel.refresh();
@@ -123,20 +171,22 @@ export function activate(
     getDripDbApi,
     getSettings: getRuntimeSettings,
     isBlockedByTrust: (id) => blockedByTrust.has(id),
-    onStateChanged: notifyAllChanged,
+    onStateChanged: notifyChanged,
   });
 
   void getDripDbApi().then((api) => {
     if (api?.onDidChangeConnections) {
       context.subscriptions.push(
         api.onDidChangeConnections(() => {
-          notifyAllChanged();
+          void notifyChanged();
         })
       );
     }
-    // Emit an initial change on startup so VS Code invalidates any stale cached
-    // McpStdioServerDefinition carried over from a previous extension install.
-    notifyAllChanged();
+    // Emit an initial change on startup so VS Code refreshes any stale cached
+    // MCP server definitions carried over from a previous extension install.
+    changeEmitter.fire();
+    void updateStatusBar();
+    void configPanel.refresh();
   });
 
   context.subscriptions.push(
@@ -147,13 +197,9 @@ export function activate(
       ) {
         blockedByTrust.clear();
         promptedTrust = false;
-        notifyAllChanged();
+        void notifyChanged();
       }
     })
-  );
-
-  const serverScriptPath = context.asAbsolutePath(
-    path.join("dist", "mcp-server.cjs")
   );
 
   async function fetchCredentials(
@@ -180,56 +226,111 @@ export function activate(
     return { ok: true, params };
   }
 
-  function stripBootstrapArg(args: readonly string[]): string[] {
-    const cleaned: string[] = [];
-    for (let i = 0; i < args.length; i += 1) {
-      const arg = args[i];
-      if (arg === "--bootstrap-url") {
-        i += 1;
-        continue;
+  const buildHttpRouteLoader = (
+    api: DripDbApiV1,
+    conn: DripDbConnectionSummary
+  ) => {
+    return async () => {
+      const handoff = await fetchCredentials(api, conn);
+      if (!handoff.ok) {
+        if (handoff.reason === "declined") {
+          blockedByTrust.add(conn.id);
+          void updateStatusBar();
+          void configPanel.refresh();
+          throw new Error(
+            `DripDB declined credential handoff for "${conn.name}". Run "DripDB MCP: Allow Credential Handoff in DripDB" or add "${EXTENSION_ID}" to "dripgrepDb.trustedCredentialExtensions".`
+          );
+        }
+        throw new Error(
+          `Timed out waiting for DripDB credentials for "${conn.name}".`
+        );
       }
-      if (arg.startsWith("--bootstrap-url=")) {
-        continue;
-      }
-      cleaned.push(arg);
-    }
-    return cleaned;
-  }
+      blockedByTrust.delete(conn.id);
+      const currentSettings = getRuntimeSettings();
+      const resolvedExportDir = resolveWorkspaceExportDir(
+        currentSettings.exportDirectory
+      );
+      const policy = selectionStore.getPolicy(
+        conn.id,
+        currentSettings.requireQueryReason
+      );
+      return buildConfigFromConnectionParams({
+        params: handoff.params,
+        settings: currentSettings,
+        policy,
+        resolvedExportDir,
+      });
+    };
+  };
 
-  const provider: vscode.McpServerDefinitionProvider<vscode.McpStdioServerDefinition> =
+  const provider: vscode.McpServerDefinitionProvider<vscode.McpHttpServerDefinition> =
     {
       onDidChangeMcpServerDefinitions: changeEmitter.event,
 
-      async provideMcpServerDefinitions(): Promise<vscode.McpStdioServerDefinition[]> {
+      async provideMcpServerDefinitions(): Promise<vscode.McpHttpServerDefinition[]> {
         labelToConnection.clear();
         const api = await getDripDbApi();
         if (!api) {
           log("DripDB extension (dripgrep.dripdb) is not installed or failed to activate.");
+          await httpHost.syncConnections(new Set());
           return [];
         }
 
         const allConnections = await api.listConnections();
         const knownIds = new Set(allConnections.map((c) => c.id));
         const enabledIds = new Set(await selectionStore.pruneUnknownIds(knownIds));
-        if (enabledIds.size === 0) return [];
+        if (enabledIds.size === 0) {
+          await httpHost.syncConnections(new Set());
+          return [];
+        }
 
         const settings = getRuntimeSettings();
-        const launch = resolveNodeLaunchCommand({
-          mode: settings.nodeRuntime,
-          customNodePath: settings.customNodePath,
-          processExecPath: process.execPath,
-          serverScriptPath,
-        });
+        const proxyWarn = detectLoopbackProxyHazard(process.env);
+        if (proxyWarn && proxyWarn !== lastProxyWarning) {
+          lastProxyWarning = proxyWarn;
+          log(`[warn] ${proxyWarn}`);
+        }
         const resolvedExportDir = resolveWorkspaceExportDir(
           settings.exportDirectory
         );
-        const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri;
 
-        const definitions: vscode.McpStdioServerDefinition[] = [];
-        let sawDecline = false;
+        if (!isDripDbTrustConfigured()) {
+          for (const id of enabledIds) {
+            blockedByTrust.add(id);
+          }
+          log(
+            `DripDB declined credential handoff: ensure "${EXTENSION_ID}" is listed in "dripgrepDb.trustedCredentialExtensions".`
+          );
+          await httpHost.syncConnections(new Set());
+          void updateStatusBar();
+          void configPanel.refresh();
+          if (!promptedTrust) {
+            promptedTrust = true;
+            void vscode.window
+              .showWarningMessage(
+                `DripDB declined credential handoff to "${EXTENSION_ID}". Add "${EXTENSION_ID}" to "dripgrepDb.trustedCredentialExtensions"?`,
+                "Allow DripDB MCP",
+                "Show Log"
+              )
+              .then((choice) => {
+                if (choice === "Allow DripDB MCP") {
+                  void vscode.commands.executeCommand("dripdbMcp.grantDripDbTrust");
+                } else if (choice === "Show Log") {
+                  output.show(true);
+                }
+              });
+          }
+          return [];
+        }
+
+        await httpHost.start();
+        await httpHost.syncConnections(enabledIds);
+
+        const definitions: vscode.McpHttpServerDefinition[] = [];
 
         for (const conn of allConnections) {
           if (!enabledIds.has(conn.id)) continue;
+          blockedByTrust.delete(conn.id);
           const policy = selectionStore.getPolicy(
             conn.id,
             settings.requireQueryReason
@@ -237,99 +338,42 @@ export function activate(
           const label = buildServerLabel(conn);
           labelToConnection.set(label, conn);
 
-          const baseEnv = buildBaseServerEnv({
-            conn,
+          const route = httpHost.registerConnection(
+            conn.id,
+            buildHttpRouteLoader(api, conn)
+          );
+          const resolvedSkillTable =
+            policy.loadDbSkill === true
+              ? policy.dbSkillTable?.trim() || settings.dbSkillTable.trim()
+              : "";
+          const settingsHash = computeSettingsVersionSuffix(
             settings,
-            policy,
             resolvedExportDir,
-            baseEnv: launch.env,
-          });
-
-          const handoff = await fetchCredentials(api, conn);
-          if (!handoff.ok) {
-            if (handoff.reason === "declined") {
-              blockedByTrust.add(conn.id);
-              sawDecline = true;
-              log(
-                `DripDB declined credential handoff for "${conn.name}". Ensure "${EXTENSION_ID}" is listed in "dripgrepDb.trustedCredentialExtensions".`
-              );
-            } else {
-              log(`Timed out waiting for DripDB credentials for "${conn.name}".`);
-            }
-            continue;
-          }
-
-          blockedByTrust.delete(conn.id);
-          const env = injectCredentialsIntoEnv(baseEnv, handoff.params);
+            resolvedSkillTable
+          );
+          const version = `${SERVER_VERSION}-${httpHost.instanceId}-${computePolicyVersionSuffix(policy)}-${settingsHash}`;
           log(
-            `Prepared MCP server "${label}" (${launch.command}, env=${JSON.stringify(
-              redactEnvForDiagnostics(env)
-            )}).`
+            `Prepared HTTP MCP server "${label}" (${route.url}, credentials isolated in Extension Host).`
           );
-
-          const version = `${SERVER_VERSION}-${computePolicyVersionSuffix(policy)}`;
-          const def = new vscode.McpStdioServerDefinition(
-            label,
-            launch.command,
-            [...launch.args],
-            env,
-            version
+          definitions.push(
+            new vscode.McpHttpServerDefinition(
+              label,
+              vscode.Uri.parse(route.url),
+              route.headers,
+              version
+            )
           );
-          if (workspaceRoot) {
-            def.cwd = workspaceRoot;
-          }
-          definitions.push(def);
         }
 
         void updateStatusBar();
         void configPanel.refresh();
 
-        if (sawDecline && !promptedTrust) {
-          promptedTrust = true;
-          void vscode.window
-            .showWarningMessage(
-              `DripDB declined credential handoff to "${EXTENSION_ID}". Add "${EXTENSION_ID}" to "dripgrepDb.trustedCredentialExtensions"?`,
-              "Allow DripDB MCP",
-              "Show Log"
-            )
-            .then((choice) => {
-              if (choice === "Allow DripDB MCP") {
-                void vscode.commands.executeCommand("dripdbMcp.grantDripDbTrust");
-              } else if (choice === "Show Log") {
-                output.show(true);
-              }
-            });
-        }
-
         return definitions;
       },
 
       async resolveMcpServerDefinition(
-        server: vscode.McpStdioServerDefinition
-      ): Promise<vscode.McpStdioServerDefinition> {
-        if (!server.env) {
-          server.env = {};
-        }
-        delete server.env.DRIPDB_MCP_BOOTSTRAP_URL;
-        delete server.env.DRIPDB_MCP_BOOTSTRAP_TOKEN;
-        server.args = stripBootstrapArg(server.args ?? []);
-
-        const diagEnvKeys = Object.keys(server.env)
-          .filter((k) => k.startsWith("DRIPDB_MCP_") || k === "ELECTRON_RUN_AS_NODE")
-          .sort();
-        log(
-          `[resolve] Resolving "${server.label}" (env keys: ${JSON.stringify(
-            diagEnvKeys
-          )}).`
-        );
-
-        if (
-          typeof server.env.DRIPDB_MCP_HOST === "string" &&
-          server.env.DRIPDB_MCP_HOST.trim().length > 0
-        ) {
-          return server;
-        }
-
+        server: vscode.McpHttpServerDefinition
+      ): Promise<vscode.McpHttpServerDefinition> {
         const api = await getDripDbApi();
         if (!api) {
           throw new Error(
@@ -353,47 +397,24 @@ export function activate(
           );
         }
 
-        const handoff = await fetchCredentials(api, conn);
-        if (!handoff.ok) {
-          if (handoff.reason === "declined") {
-            blockedByTrust.add(conn.id);
-            void updateStatusBar();
-            void configPanel.refresh();
-            throw new Error(
-              `DripDB declined credential handoff for "${conn.name}". Run "DripDB MCP: Allow Credential Handoff in DripDB" or add "${EXTENSION_ID}" to "dripgrepDb.trustedCredentialExtensions".`
-            );
-          }
+        if (!isDripDbTrustConfigured()) {
+          blockedByTrust.add(conn.id);
+          void updateStatusBar();
+          void configPanel.refresh();
           throw new Error(
-            `Timed out waiting for DripDB credentials for "${conn.name}".`
+            `DripDB declined credential handoff for "${conn.name}". Run "DripDB MCP: Allow Credential Handoff in DripDB" or add "${EXTENSION_ID}" to "dripgrepDb.trustedCredentialExtensions".`
           );
         }
 
+        await httpHost.start();
         blockedByTrust.delete(conn.id);
-        const settings = getRuntimeSettings();
-        const launch = resolveNodeLaunchCommand({
-          mode: settings.nodeRuntime,
-          customNodePath: settings.customNodePath,
-          processExecPath: process.execPath,
-          serverScriptPath,
-        });
-        const resolvedExportDir = resolveWorkspaceExportDir(
-          settings.exportDirectory
-        );
-        const policy = selectionStore.getPolicy(
+        const route = httpHost.registerConnection(
           conn.id,
-          settings.requireQueryReason
+          buildHttpRouteLoader(api, conn)
         );
-        const baseEnv = buildBaseServerEnv({
-          conn,
-          settings,
-          policy,
-          resolvedExportDir,
-          baseEnv: launch.env,
-        });
-        Object.assign(
-          server.env,
-          injectCredentialsIntoEnv(baseEnv, handoff.params)
-        );
+        server.uri = vscode.Uri.parse(route.url);
+        server.headers = route.headers;
+        log(`[resolve] Resolved HTTP MCP "${server.label}" -> ${route.url}`);
         return server;
       },
     };
@@ -424,7 +445,7 @@ export function activate(
       }
       blockedByTrust.clear();
       promptedTrust = false;
-      notifyAllChanged();
+      await notifyChanged();
       void vscode.window.showInformationMessage(
         `Added "${EXTENSION_ID}" to dripgrepDb.trustedCredentialExtensions.`
       );
@@ -479,12 +500,20 @@ export function activate(
       );
 
       if (!picks) return;
+      const prevEnabled = new Set(selectionStore.listEnabledIds());
       const nextIds = picks.map((p) => p.connId);
+      const nextSet = new Set(nextIds);
+      const removedIds = [...prevEnabled].filter((id) => !nextSet.has(id));
       await selectionStore.setEnabledIds(
         nextIds,
         getRuntimeSettings().requireQueryReason
       );
-      notifyAllChanged();
+      await Promise.all(
+        removedIds.map((id) => httpHost.invalidateConnection(id))
+      );
+      changeEmitter.fire();
+      void updateStatusBar();
+      void configPanel.refresh();
 
       void vscode.window.showInformationMessage(
         nextIds.length === 0
@@ -508,12 +537,10 @@ export function activate(
       const connections = api ? await api.listConnections() : [];
       const enabled = new Set(selectionStore.listEnabledIds());
       const exposed = connections.filter((c) => enabled.has(c.id));
-      const settings = getRuntimeSettings();
-
       const summary =
         exposed.length === 0
-          ? `DripDB MCP: 0 connections exposed (runtime: ${settings.nodeRuntime}).`
-          : `DripDB MCP: exposing ${exposed.map((c) => c.name).join(", ")} (runtime: ${settings.nodeRuntime}).`;
+          ? "DripDB MCP: 0 connections exposed (Extension-Host HTTP)."
+          : `DripDB MCP: exposing ${exposed.map((c) => c.name).join(", ")} (Extension-Host HTTP).`;
 
       const action = await vscode.window.showInformationMessage(
         summary,
@@ -543,7 +570,13 @@ export function activate(
     showLogsCmd,
     selectCmd,
     statusCmd,
-    addCmd
+    addCmd,
+    {
+      dispose: () => {
+        setServerLogger(null);
+        void httpHost.close();
+      },
+    }
   );
 
   return { receiveConnectionParams };

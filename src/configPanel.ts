@@ -26,7 +26,7 @@ export interface DripDbMcpConfigPanelDeps {
   getDripDbApi: () => Promise<DripDbApiV1 | undefined>;
   getSettings: () => McpRuntimeSettings;
   isBlockedByTrust: (connectionId: string) => boolean;
-  onStateChanged: () => void;
+  onStateChanged: (connectionId?: string) => void | Promise<void>;
 }
 
 interface ConnectionViewModel {
@@ -366,14 +366,6 @@ function renderHtml(nonce: string): string {
         vscode.postMessage({ type, ...(payload || {}) });
       }
 
-      function findMatchingPreset(conn, state) {
-        for (const preset of state.presets) {
-          // Compare using allowedGates default matching is checked via state snapshot helper on host,
-          // so look up via data attribute passed in conn or compare simple flags.
-        }
-        return "";
-      }
-
       function render() {
         if (!currentState) return;
         clearEl(app);
@@ -667,7 +659,7 @@ function renderHtml(nonce: string): string {
         const limits = el("div", "limits-list");
         const s = state.settings;
         const summaryItems = [
-          "Runtime: " + s.nodeRuntime,
+          "Transport: Extension-Host HTTP (credentials isolated)",
           "Timeout: " + s.queryTimeoutMs + " ms",
           "Preview rows: " + s.maxPreviewRows,
           "Export max rows: " + s.maxExportRows.toLocaleString(),
@@ -825,7 +817,7 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
           msg.enabled === true,
           defaultReason
         );
-        this.deps.onStateChanged();
+        await this.deps.onStateChanged(msg.connectionId);
         break;
       }
 
@@ -842,7 +834,7 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
           msg.presetId as ToolPresetId,
           defaultReason
         );
-        this.deps.onStateChanged();
+        await this.deps.onStateChanged(msg.connectionId);
         break;
       }
 
@@ -861,7 +853,7 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
           msg.gate as never,
           defaultReason
         );
-        this.deps.onStateChanged();
+        await this.deps.onStateChanged(msg.connectionId);
         break;
       }
 
@@ -879,7 +871,7 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
           msg.requireReason === true,
           defaultReason
         );
-        this.deps.onStateChanged();
+        await this.deps.onStateChanged(msg.connectionId);
         break;
       }
 
@@ -897,7 +889,7 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
           msg.rateLimited === true,
           defaultReason
         );
-        this.deps.onStateChanged();
+        await this.deps.onStateChanged(msg.connectionId);
         break;
       }
 
@@ -911,7 +903,7 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
           table,
           defaultReason
         );
-        this.deps.onStateChanged();
+        await this.deps.onStateChanged(msg.connectionId);
         break;
       }
 

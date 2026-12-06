@@ -11,23 +11,18 @@ export {
   DEFAULT_TOOL_POLICIES,
   formatPolicyDescription,
   formatPolicyLabel,
-  parseToolPolicies,
   sanitizeToolGate,
   sanitizeToolPolicies,
-  sanitizeToolPolicy,
-  serializeToolPolicies,
   summarizeToolPolicies,
   TOOL_PRESETS,
 } from "./policy";
 export { SelectionStore, type MementoLike } from "./selectionStore";
+export { buildServerLabel, detectLoopbackProxyHazard } from "./serverDefinition";
 export {
-  buildBaseServerEnv,
-  buildServerLabel,
-  injectCredentialsIntoEnv,
-  redactEnvForDiagnostics,
-  resolveNodeLaunchCommand,
-} from "./serverDefinition";
-export { loadConfigFromEnv, logStderr } from "./server/config";
+  buildConfigFromConnectionParams,
+  logServer,
+  setServerLogger,
+} from "./server/config";
 export {
   buildServerInstructions,
   formatDbSkillRows,
@@ -72,6 +67,8 @@ export {
   PostgresAdapter,
 } from "./server/db/postgresAdapter";
 export { createRowExporter } from "./server/exporters";
+export { DripDbMcpHttpHost } from "./server/httpHost";
+export { WorkerParquetExporter } from "./server/exporters/workerParquetExporter";
 export {
   parseDateToDays,
   parseDecimalToInt128Words,

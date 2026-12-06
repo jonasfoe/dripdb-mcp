@@ -13,12 +13,13 @@ const require = createRequire(import.meta.url);
 const {
   ALLOWED_POLICIES_BY_TOOL,
   assertSingleSqlStatement,
-  buildBaseServerEnv,
+  buildConfigFromConnectionParams,
   buildServerInstructions,
   buildServerLabel,
   computePolicyVersionSuffix,
   ConcurrencyLimiter,
   createCredentialRequest,
+  createDefaultToolPolicies,
   DEFAULT_TOOL_POLICIES,
   ELICITATION_TIMEOUT_MS,
   executeWithPolicy,
@@ -27,21 +28,18 @@ const {
   formatDelimitedRow,
   formatMarkdownTable,
   formatResultReviewMessage,
-  injectCredentialsIntoEnv,
   isDdlSqlStatement,
   isValidSkillTableName,
-  loadConfigFromEnv,
   loadDbSkillFromAdapter,
   normalizeMysqlScriptResults,
   normalizePgScriptResults,
-  parseToolPolicies,
   receiveConnectionParams,
-  redactEnvForDiagnostics,
   resolveExportPath,
-  resolveNodeLaunchCommand,
   sanitizeDbSkillTableName,
-  sanitizeToolPolicy,
+  sanitizeToolGate,
+  sanitizeToolPolicies,
   SelectionStore,
+  setServerLogger,
   summarizeToolPolicies,
   TokenBucketRateLimiter,
   TOOL_PRESETS,
@@ -183,30 +181,28 @@ test("policy clamping forbids review_results and confirm_and_review for export_q
     "confirm_before",
     "allow",
   ]);
-  assert.equal(sanitizeToolPolicy("export_query", "review_results"), "confirm_before");
+  assert.equal(sanitizeToolGate("export_query", "review_results"), "confirm_before");
   assert.equal(
-    sanitizeToolPolicy("export_query", "confirm_and_review"),
+    sanitizeToolGate("export_query", "confirm_and_review"),
     "confirm_before"
   );
-  assert.equal(sanitizeToolPolicy("execute_write", "review_results"), "confirm_before");
+  assert.equal(sanitizeToolGate("execute_write", "review_results"), "confirm_before");
   assert.equal(
-    sanitizeToolPolicy("execute_write", "confirm_and_review"),
+    sanitizeToolGate("execute_write", "confirm_and_review"),
     "confirm_before"
   );
-  assert.equal(sanitizeToolPolicy("execute_script", "review_results"), "confirm_before");
+  assert.equal(sanitizeToolGate("execute_script", "review_results"), "confirm_before");
   assert.equal(
-    sanitizeToolPolicy("execute_script", "confirm_and_review"),
+    sanitizeToolGate("execute_script", "confirm_and_review"),
     "confirm_before"
   );
-  const parsed = parseToolPolicies(
-    JSON.stringify({
-      list_tables: { gate: "allow", requireReason: false },
-      run_query: { gate: "review_results", requireReason: true },
-      export_query: { gate: "review_results", requireReason: false },
-      execute_write: { gate: "review_results", requireReason: true },
-      execute_script: { gate: "review_results", requireReason: true },
-    })
-  );
+  const parsed = sanitizeToolPolicies({
+    list_tables: { gate: "allow", requireReason: false },
+    run_query: { gate: "review_results", requireReason: true },
+    export_query: { gate: "review_results", requireReason: false },
+    execute_write: { gate: "review_results", requireReason: true },
+    execute_script: { gate: "review_results", requireReason: true },
+  });
   assert.equal(parsed.list_tables.requireReason, false);
   assert.equal(parsed.run_query.gate, "review_results");
   assert.equal(parsed.run_query.requireReason, true);
@@ -430,26 +426,7 @@ test("formatResultReviewMessage and formatMarkdownTable format SQL fences, GFM t
   );
 });
 
-test("server definition helpers build launch commands and keep passwords out of argv and logs", () => {
-  const autoSpec = resolveNodeLaunchCommand({
-    mode: "auto",
-    customNodePath: "",
-    processExecPath: "/usr/share/code/code",
-    serverScriptPath: "/ext/dist/mcp-server.cjs",
-  });
-  assert.equal(autoSpec.command, "/usr/share/code/code");
-  assert.deepEqual(autoSpec.args, ["/ext/dist/mcp-server.cjs"]);
-  assert.equal(autoSpec.env.ELECTRON_RUN_AS_NODE, "1");
-
-  const nodeSpec = resolveNodeLaunchCommand({
-    mode: "node",
-    customNodePath: "",
-    processExecPath: "/usr/share/code/code",
-    serverScriptPath: "/ext/dist/mcp-server.cjs",
-  });
-  assert.equal(nodeSpec.command, "node");
-  assert.deepEqual(nodeSpec.env, {});
-
+test("buildServerLabel and buildConfigFromConnectionParams validate connection config in memory", () => {
   const conn = {
     id: "pg-1",
     uri: "dripdb://postgres/pg-1",
@@ -460,136 +437,69 @@ test("server definition helpers build launch commands and keep passwords out of 
   };
   assert.equal(buildServerLabel(conn), "DripDB: Analytics PG (PostgreSQL)");
 
-  const baseEnv = buildBaseServerEnv({
-    conn,
-    settings: {
-      nodeRuntime: "auto",
-      customNodePath: "",
-      requireQueryReason: true,
-      queryTimeoutMs: 15000,
-      maxPreviewRows: 100,
-      maxPayloadBytes: 65536,
-      maxCellBytes: 4096,
-      maxExportRows: 1000000,
-      maxConcurrentQueries: 2,
-      maxQueriesPerMinute: 60,
-      exportDirectory: ".dripdb-exports",
-      dbSkillTable: "_dripdb_mcp_skill",
-    },
-    policy: {
-      enabled: true,
-      tools: { ...DEFAULT_TOOL_POLICIES },
-      loadDbSkill: false,
-      dbSkillTable: "",
-    },
-    resolvedExportDir: "/ws/.dripdb-exports",
-    baseEnv: autoSpec.env,
-  });
-  assert.equal(baseEnv.DRIPDB_MCP_DB_SKILL_TABLE, undefined);
+  const baseSettings = {
+    requireQueryReason: false,
+    queryTimeoutMs: 15000,
+    maxPreviewRows: 100,
+    maxPayloadBytes: 65536,
+    maxCellBytes: 4096,
+    maxExportRows: 1000000,
+    maxConcurrentQueries: 2,
+    maxQueriesPerMinute: 60,
+    exportDirectory: ".dripdb-exports",
+    dbSkillTable: "_dripdb_mcp_skill",
+  };
 
-  const skillEnabledEnv = buildBaseServerEnv({
-    conn,
-    settings: {
-      nodeRuntime: "auto",
-      customNodePath: "",
-      requireQueryReason: true,
-      queryTimeoutMs: 15000,
-      maxPreviewRows: 100,
-      maxPayloadBytes: 65536,
-      maxCellBytes: 4096,
-      maxExportRows: 1000000,
-      maxConcurrentQueries: 2,
-      maxQueriesPerMinute: 60,
-      exportDirectory: ".dripdb-exports",
-      dbSkillTable: "_dripdb_mcp_skill",
-    },
-    policy: {
-      enabled: true,
-      tools: { ...DEFAULT_TOOL_POLICIES },
-      loadDbSkill: true,
-      dbSkillTable: "",
-    },
-    resolvedExportDir: "/ws/.dripdb-exports",
-    baseEnv: autoSpec.env,
-  });
-  assert.equal(skillEnabledEnv.DRIPDB_MCP_DB_SKILL_TABLE, "_dripdb_mcp_skill");
+  assert.throws(
+    () =>
+      buildConfigFromConnectionParams({
+        params: {
+          id: "pg-1",
+          name: "Analytics PG",
+          dialect: "mysql",
+          host: "",
+          port: 3306,
+          database: "chinook",
+          user: "ro",
+          password: "secret-should-not-leak",
+          ssl: "require",
+          readOnly: true,
+        },
+        settings: baseSettings,
+        policy: { enabled: true, tools: { ...DEFAULT_TOOL_POLICIES } },
+        resolvedExportDir: "/tmp/exports",
+      }),
+    /Missing database host/
+  );
 
-  const parsedPolicies = parseToolPolicies(baseEnv.DRIPDB_MCP_TOOL_POLICIES);
-  assert.equal(parsedPolicies.run_query.gate, "confirm_before");
-  assert.equal(parsedPolicies.run_query.requireReason, true);
-  assert.equal(parsedPolicies.list_tables.requireReason, false);
-
-  const fullEnv = injectCredentialsIntoEnv(
-    {
-      ...baseEnv,
-      DRIPDB_MCP_SSL_CERT_SHA256: "stale-pin-that-must-be-cleared",
-    },
-    {
+  const cfg = buildConfigFromConnectionParams({
+    params: {
       id: "pg-1",
       name: "Analytics PG",
       dialect: "postgres",
-      host: "db.internal",
+      host: "127.0.0.1",
       port: 5432,
-      database: "analytics",
+      database: "chinook",
       user: "ro",
-      password: "super-secret-value",
+      password: "pw",
       ssl: "require",
       readOnly: true,
-    }
-  );
-
-  assert.equal(fullEnv.DRIPDB_MCP_PASSWORD, "super-secret-value");
-  assert.equal(fullEnv.DRIPDB_MCP_SSL, "require");
-  assert.equal("DRIPDB_MCP_SSL_CERT_SHA256" in fullEnv, false);
-  const redacted = redactEnvForDiagnostics(fullEnv);
-  assert.equal(redacted.DRIPDB_MCP_PASSWORD, "<redacted>");
-
-  const pinnedEnv = injectCredentialsIntoEnv(baseEnv, {
-    id: "pg-1",
-    name: "Analytics PG",
-    dialect: "postgres",
-    host: "db.internal",
-    port: 5432,
-    database: "analytics",
-    user: "ro",
-    password: "super-secret-value",
-    ssl: "pin-cert",
-    sslCertFingerprint256: "AA:BB",
-    readOnly: true,
-  });
-  assert.equal(pinnedEnv.DRIPDB_MCP_SSL, "pin-cert");
-  assert.equal(pinnedEnv.DRIPDB_MCP_SSL_CERT_SHA256, "AA:BB");
-});
-
-test("loadConfigFromEnv validates required env vars and parses guardrails and policies", () => {
-  assert.throws(() => loadConfigFromEnv({}), /DRIPDB_MCP_DIALECT/);
-  assert.throws(
-    () =>
-      loadConfigFromEnv({
-        DRIPDB_MCP_DIALECT: "mysql",
-        DRIPDB_MCP_PASSWORD: "secret-should-not-leak",
-      }),
-    (err) => {
-      assert.match(err.message, /DRIPDB_MCP_HOST/);
-      assert.match(err.message, /DRIPDB_MCP_PASSWORD/);
-      assert.equal(err.message.includes("secret-should-not-leak"), false);
-      return true;
-    }
-  );
-
-  const cfg = loadConfigFromEnv({
-    DRIPDB_MCP_DIALECT: "postgres",
-    DRIPDB_MCP_HOST: "127.0.0.1",
-    DRIPDB_MCP_DATABASE: "chinook",
-    DRIPDB_MCP_USER: "ro",
-    DRIPDB_MCP_PASSWORD: "pw",
-    DRIPDB_MCP_SSL: "require",
-    DRIPDB_MCP_EXPORT_DIR: "/tmp/exports",
-    DRIPDB_MCP_REQUIRE_REASON: "0",
-    DRIPDB_MCP_TOOL_POLICIES: JSON.stringify({
-      run_query: "review_results",
-      export_query: "review_results",
-    }),
+    },
+    settings: baseSettings,
+    policy: {
+      enabled: true,
+      tools: sanitizeToolPolicies(
+        {
+          run_query: "review_results",
+          export_query: "review_results",
+        },
+        createDefaultToolPolicies(false),
+        false
+      ),
+      loadDbSkill: false,
+      dbSkillTable: "",
+    },
+    resolvedExportDir: "/tmp/exports",
   });
   assert.equal(cfg.port, 5432);
   assert.equal(cfg.ssl, "require");
@@ -598,61 +508,112 @@ test("loadConfigFromEnv validates required env vars and parses guardrails and po
   assert.equal(cfg.toolPolicies.run_query.gate, "review_results");
   assert.equal(cfg.toolPolicies.run_query.requireReason, false);
   assert.equal(cfg.toolPolicies.export_query.gate, "confirm_before");
+  assert.equal(cfg.dbSkillTable, null);
 
-  // Defaults unset DRIPDB_MCP_SSL to fail-secure "require"
-  const defaultSslCfg = loadConfigFromEnv({
-    DRIPDB_MCP_DIALECT: "mysql",
-    DRIPDB_MCP_HOST: "127.0.0.1",
-    DRIPDB_MCP_DATABASE: "chinook",
-    DRIPDB_MCP_USER: "ro",
+  // Defaults empty ssl to fail-secure "require" and rejects invalid TLS settings
+  const defaultSslCfg = buildConfigFromConnectionParams({
+    params: {
+      id: "my-1",
+      name: "Chinook",
+      dialect: "mysql",
+      host: "127.0.0.1",
+      port: 3306,
+      database: "chinook",
+      user: "ro",
+      password: "pw",
+      ssl: "",
+      readOnly: true,
+    },
+    settings: baseSettings,
+    policy: { enabled: true, tools: { ...DEFAULT_TOOL_POLICIES } },
+    resolvedExportDir: "/tmp/exports",
   });
   assert.equal(defaultSslCfg.ssl, "require");
   assert.equal(defaultSslCfg.sslCertFingerprint256, null);
 
-  // Rejects invalid SSL mode and pin-cert without valid fingerprint
   assert.throws(
     () =>
-      loadConfigFromEnv({
-        DRIPDB_MCP_DIALECT: "mysql",
-        DRIPDB_MCP_HOST: "127.0.0.1",
-        DRIPDB_MCP_DATABASE: "chinook",
-        DRIPDB_MCP_USER: "ro",
-        DRIPDB_MCP_SSL: "bogus",
+      buildConfigFromConnectionParams({
+        params: {
+          id: "my-1",
+          name: "Chinook",
+          dialect: "mysql",
+          host: "127.0.0.1",
+          port: 3306,
+          database: "chinook",
+          user: "ro",
+          password: "pw",
+          ssl: "bogus",
+          readOnly: true,
+        },
+        settings: baseSettings,
+        policy: { enabled: true, tools: { ...DEFAULT_TOOL_POLICIES } },
+        resolvedExportDir: "/tmp/exports",
       }),
-    /Invalid DRIPDB_MCP_SSL/
+    /Invalid TLS mode/
   );
   assert.throws(
     () =>
-      loadConfigFromEnv({
-        DRIPDB_MCP_DIALECT: "mysql",
-        DRIPDB_MCP_HOST: "127.0.0.1",
-        DRIPDB_MCP_DATABASE: "chinook",
-        DRIPDB_MCP_USER: "ro",
-        DRIPDB_MCP_SSL: "pin-cert",
+      buildConfigFromConnectionParams({
+        params: {
+          id: "my-1",
+          name: "Chinook",
+          dialect: "mysql",
+          host: "127.0.0.1",
+          port: 3306,
+          database: "chinook",
+          user: "ro",
+          password: "pw",
+          ssl: "pin-cert",
+          readOnly: true,
+        },
+        settings: baseSettings,
+        policy: { enabled: true, tools: { ...DEFAULT_TOOL_POLICIES } },
+        resolvedExportDir: "/tmp/exports",
       }),
-    /DRIPDB_MCP_SSL_CERT_SHA256/
+    /sslCertFingerprint256/
   );
   assert.throws(
     () =>
-      loadConfigFromEnv({
-        DRIPDB_MCP_DIALECT: "mysql",
-        DRIPDB_MCP_HOST: "127.0.0.1",
-        DRIPDB_MCP_DATABASE: "chinook",
-        DRIPDB_MCP_USER: "ro",
-        DRIPDB_MCP_SSL: "pin-cert",
-        DRIPDB_MCP_SSL_CERT_SHA256: "not-a-sha256",
+      buildConfigFromConnectionParams({
+        params: {
+          id: "my-1",
+          name: "Chinook",
+          dialect: "mysql",
+          host: "127.0.0.1",
+          port: 3306,
+          database: "chinook",
+          user: "ro",
+          password: "pw",
+          ssl: "pin-cert",
+          sslCertFingerprint256: "not-a-sha256",
+          readOnly: true,
+        },
+        settings: baseSettings,
+        policy: { enabled: true, tools: { ...DEFAULT_TOOL_POLICIES } },
+        resolvedExportDir: "/tmp/exports",
       }),
-    /Invalid DRIPDB_MCP_SSL_CERT_SHA256/
+    /Invalid sslCertFingerprint256/
   );
 
   const validPinRaw = "0a1b".repeat(16);
-  const pinnedCfg = loadConfigFromEnv({
-    DRIPDB_MCP_DIALECT: "postgres",
-    DRIPDB_MCP_HOST: "127.0.0.1",
-    DRIPDB_MCP_DATABASE: "chinook",
-    DRIPDB_MCP_USER: "ro",
-    DRIPDB_MCP_SSL: "pin-cert",
-    DRIPDB_MCP_SSL_CERT_SHA256: `SHA256:${validPinRaw}`,
+  const pinnedCfg = buildConfigFromConnectionParams({
+    params: {
+      id: "pg-1",
+      name: "Analytics PG",
+      dialect: "postgres",
+      host: "127.0.0.1",
+      port: 5432,
+      database: "chinook",
+      user: "ro",
+      password: "pw",
+      ssl: "pin-cert",
+      sslCertFingerprint256: `SHA256:${validPinRaw}`,
+      readOnly: true,
+    },
+    settings: baseSettings,
+    policy: { enabled: true, tools: { ...DEFAULT_TOOL_POLICIES } },
+    resolvedExportDir: "/tmp/exports",
   });
   assert.equal(pinnedCfg.ssl, "pin-cert");
   assert.match(pinnedCfg.sslCertFingerprint256, /^0A:1B:/);
@@ -781,13 +742,38 @@ test("DB skill validation, formatting, adapter loading, and instructions builder
   );
   assert.equal(failed, null);
 
-  const cfg = loadConfigFromEnv({
-    DRIPDB_MCP_DIALECT: "mysql",
-    DRIPDB_MCP_HOST: "127.0.0.1",
-    DRIPDB_MCP_DATABASE: "chinook",
-    DRIPDB_MCP_USER: "ro",
-    DRIPDB_MCP_CONNECTION_NAME: "Chinook MySQL",
-    DRIPDB_MCP_DB_SKILL_TABLE: "_dripdb_mcp_skill",
+  const cfg = buildConfigFromConnectionParams({
+    params: {
+      id: "conn-my-1",
+      name: "Chinook MySQL",
+      dialect: "mysql",
+      host: "127.0.0.1",
+      port: 3306,
+      database: "chinook",
+      user: "ro",
+      password: "pw",
+      ssl: "require",
+      readOnly: true,
+    },
+    settings: {
+      requireQueryReason: true,
+      queryTimeoutMs: 15000,
+      maxPreviewRows: 100,
+      maxPayloadBytes: 65536,
+      maxCellBytes: 4096,
+      maxExportRows: 1000000,
+      maxConcurrentQueries: 2,
+      maxQueriesPerMinute: 60,
+      exportDirectory: ".dripdb-exports",
+      dbSkillTable: "_dripdb_mcp_skill",
+    },
+    policy: {
+      enabled: true,
+      tools: { ...DEFAULT_TOOL_POLICIES },
+      loadDbSkill: true,
+      dbSkillTable: "_dripdb_mcp_skill",
+    },
+    resolvedExportDir: ".dripdb-exports",
   });
   assert.equal(cfg.dbSkillTable, "_dripdb_mcp_skill");
 
@@ -892,4 +878,89 @@ test("normalizeMysqlScriptResults and normalizePgScriptResults normalize multi-s
   assert.equal(multiPg[1].command, "SELECT");
   assert.deepEqual(multiPg[1].rows, [[1], [2]]);
   assert.equal(multiPg[1].rowsTruncated, true);
+});
+
+test("setServerLogger captures server/config warnings and resets cleanly", (t) => {
+  const recorded = [];
+  setServerLogger((level, message) => {
+    recorded.push({ level, message });
+  });
+  t.after(() => {
+    setServerLogger(null);
+  });
+
+  const cfg = buildConfigFromConnectionParams({
+    params: {
+      id: "logger-test-1",
+      name: "Logger Test",
+      dialect: "postgres",
+      host: "127.0.0.1",
+      port: 5432,
+      database: "analytics",
+      user: "ro",
+      password: "pw",
+      ssl: "require",
+      readOnly: true,
+    },
+    settings: {
+      requireQueryReason: true,
+      queryTimeoutMs: 15000,
+      maxPreviewRows: 100,
+      maxPayloadBytes: 65536,
+      maxCellBytes: 4096,
+      maxExportRows: 1000000,
+      maxConcurrentQueries: 2,
+      maxQueriesPerMinute: 60,
+      exportDirectory: ".dripdb-exports",
+      dbSkillTable: "_dripdb_mcp_skill",
+    },
+    policy: {
+      enabled: true,
+      tools: createDefaultToolPolicies(true),
+      loadDbSkill: true,
+      dbSkillTable: "invalid;table!",
+    },
+    resolvedExportDir: "/tmp/exports",
+  });
+
+  assert.equal(cfg.dbSkillTable, null);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0].level, "warn");
+  assert.match(recorded[0].message, /invalid DB skill table identifier/i);
+
+  setServerLogger(null);
+  buildConfigFromConnectionParams({
+    params: {
+      id: "logger-test-2",
+      name: "Logger Test 2",
+      dialect: "postgres",
+      host: "127.0.0.1",
+      port: 5432,
+      database: "analytics",
+      user: "ro",
+      password: "pw",
+      ssl: "require",
+      readOnly: true,
+    },
+    settings: {
+      requireQueryReason: true,
+      queryTimeoutMs: 15000,
+      maxPreviewRows: 100,
+      maxPayloadBytes: 65536,
+      maxCellBytes: 4096,
+      maxExportRows: 1000000,
+      maxConcurrentQueries: 2,
+      maxQueriesPerMinute: 60,
+      exportDirectory: ".dripdb-exports",
+      dbSkillTable: "_dripdb_mcp_skill",
+    },
+    policy: {
+      enabled: true,
+      tools: createDefaultToolPolicies(true),
+      loadDbSkill: true,
+      dbSkillTable: "still;invalid",
+    },
+    resolvedExportDir: "/tmp/exports",
+  });
+  assert.equal(recorded.length, 1);
 });

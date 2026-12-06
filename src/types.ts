@@ -4,8 +4,6 @@ export type SslMode = "require" | "pin-cert" | "disable" | "skip-verify";
 
 export type ExportFormat = "csv" | "tsv" | "parquet";
 
-export type NodeRuntimeMode = "auto" | "node" | "custom";
-
 export type McpToolName =
   | "list_tables"
   | "describe_table"
@@ -95,8 +93,6 @@ export interface DripDbApiV1 {
 }
 
 export interface McpRuntimeSettings {
-  nodeRuntime: NodeRuntimeMode;
-  customNodePath: string;
   requireQueryReason: boolean;
   queryTimeoutMs: number;
   maxPreviewRows: number;
@@ -109,7 +105,7 @@ export interface McpRuntimeSettings {
   dbSkillTable: string;
 }
 
-export interface McpServerEnvConfig {
+export interface McpServerConfig {
   connectionId: string;
   connectionName: string;
   dialect: DbDialect;

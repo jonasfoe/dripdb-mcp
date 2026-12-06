@@ -4,7 +4,7 @@ import type {
   ColumnDescription,
   ExportFormat,
   ExportResult,
-  McpServerEnvConfig,
+  McpServerConfig,
   QueryPreviewResult,
   ScriptResult,
   ScriptStatementSummary,
@@ -12,7 +12,7 @@ import type {
   TableSummary,
   WriteResult,
 } from "../../types";
-import { logStderr } from "../config";
+import { logServer } from "../config";
 import { createRowExporter } from "../exporters";
 import type { ExportColumnMeta, RowExporter } from "../exporters/types";
 import { assertSingleSqlStatement, truncateCell } from "../guardrails";
@@ -140,7 +140,7 @@ export class PostgresAdapter implements DbAdapter {
   private readonly pool: Pool;
   private cachedInfo: ServerBackendInfo | null = null;
 
-  constructor(private readonly config: McpServerEnvConfig) {
+  constructor(private readonly config: McpServerConfig) {
     // Size pool to maxConcurrentQueries + 1 so pg_cancel_backend never deadlocks.
     this.pool = new Pool({
       host: config.host,
@@ -203,7 +203,7 @@ export class PostgresAdapter implements DbAdapter {
     try {
       await this.pool.query("SELECT pg_cancel_backend($1)", [pid]);
     } catch (err) {
-      logStderr(
+      logServer(
         "warn",
         `pg_cancel_backend(${pid}) failed: ${err instanceof Error ? err.message : String(err)}`
       );

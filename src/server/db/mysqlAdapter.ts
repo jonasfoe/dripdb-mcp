@@ -3,7 +3,7 @@ import type {
   ColumnDescription,
   ExportFormat,
   ExportResult,
-  McpServerEnvConfig,
+  McpServerConfig,
   QueryPreviewResult,
   ScriptResult,
   ScriptStatementSummary,
@@ -11,7 +11,7 @@ import type {
   TableSummary,
   WriteResult,
 } from "../../types";
-import { logStderr } from "../config";
+import { logServer } from "../config";
 import { createRowExporter } from "../exporters";
 import type { ExportColumnMeta, RowExporter } from "../exporters/types";
 import {
@@ -275,7 +275,7 @@ export class MysqlAdapter implements DbAdapter {
   private isMariaDb: boolean | null = null;
   private serverVersion: string | null = null;
 
-  constructor(private readonly config: McpServerEnvConfig) {
+  constructor(private readonly config: McpServerConfig) {
     // Size pool to maxConcurrentQueries + 1 so timeout/abort KILL QUERY never deadlocks.
     this.pool = mysql.createPool({
       host: config.host,
@@ -374,7 +374,7 @@ export class MysqlAdapter implements DbAdapter {
         await conn.query(`SET SESSION max_execution_time = ${this.config.queryTimeoutMs}`);
       }
     } catch (err) {
-      logStderr(
+      logServer(
         "warn",
         `Could not apply server-side timeout variable; relying on client-side KILL QUERY: ${
           err instanceof Error ? err.message : String(err)
@@ -389,7 +389,7 @@ export class MysqlAdapter implements DbAdapter {
     try {
       await this.pool.query(`KILL QUERY ${Number(threadId)}`);
     } catch (err) {
-      logStderr(
+      logServer(
         "warn",
         `KILL QUERY ${threadId} failed: ${err instanceof Error ? err.message : String(err)}`
       );
@@ -753,7 +753,7 @@ export class MysqlAdapter implements DbAdapter {
           await conn.query(`SET SESSION max_execution_time = ${this.config.queryTimeoutMs}`);
         }
       } catch (err) {
-        logStderr(
+        logServer(
           "warn",
           `Could not apply server-side timeout variable for write; relying on client-side KILL QUERY: ${
             err instanceof Error ? err.message : String(err)
@@ -858,7 +858,7 @@ export class MysqlAdapter implements DbAdapter {
           );
         }
       } catch (err) {
-        logStderr(
+        logServer(
           "warn",
           `Could not apply server-side timeout variable for script; relying on client-side KILL QUERY: ${
             err instanceof Error ? err.message : String(err)

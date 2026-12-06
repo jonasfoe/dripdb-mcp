@@ -13,20 +13,7 @@ const extensionBuild = {
   platform: "node",
   format: "cjs",
   target: "node20",
-  external: ["vscode"],
-  sourcemap: !production,
-  minify: production,
-};
-
-/** @type {import('esbuild').BuildOptions} */
-const mcpServerBuild = {
-  entryPoints: ["src/server/main.ts"],
-  bundle: true,
-  outfile: "dist/mcp-server.cjs",
-  platform: "node",
-  format: "cjs",
-  target: "node20",
-  external: ["pg-native"],
+  external: ["vscode", "pg-native"],
   sourcemap: !production,
   minify: production,
 };
@@ -71,16 +58,14 @@ function copyWasmAsset() {
 
 async function main() {
   if (watch) {
-    const [extCtx, serverCtx, parquetCtx, coreCtx] = await Promise.all([
+    const [extCtx, parquetCtx, coreCtx] = await Promise.all([
       esbuild.context(extensionBuild),
-      esbuild.context(mcpServerBuild),
       esbuild.context(parquetExporterBuild),
       esbuild.context(coreBuild),
     ]);
     copyWasmAsset();
     await Promise.all([
       extCtx.watch(),
-      serverCtx.watch(),
       parquetCtx.watch(),
       coreCtx.watch(),
     ]);
@@ -88,7 +73,6 @@ async function main() {
   } else {
     await Promise.all([
       esbuild.build(extensionBuild),
-      esbuild.build(mcpServerBuild),
       esbuild.build(parquetExporterBuild),
       esbuild.build(coreBuild),
     ]);

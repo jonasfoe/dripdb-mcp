@@ -21,16 +21,6 @@ export const ALL_TOOL_NAMES: readonly McpToolName[] = [
   "execute_script",
 ] as const;
 
-export const TOOL_LABELS: Record<McpToolName, string> = {
-  list_tables: "list_tables",
-  describe_table: "describe_table",
-  explain_query: "explain_query",
-  run_query: "run_query",
-  export_query: "export_query",
-  execute_write: "execute_write",
-  execute_script: "execute_script",
-};
-
 const STANDARD_POLICIES: readonly ToolGatePolicy[] = [
   "off",
   "allow",
@@ -251,8 +241,6 @@ export function sanitizeToolGate<T extends McpToolName>(
   return fallback;
 }
 
-export const sanitizeToolPolicy = sanitizeToolGate;
-
 function sanitizeToolEntry<T extends McpToolName>(
   tool: T,
   raw: unknown,
@@ -337,33 +325,6 @@ export function sanitizeToolPolicies(
       legacyRequireReason
     ),
   };
-}
-
-export function serializeToolPolicies(policies: ConnectionToolPolicies): string {
-  return JSON.stringify(sanitizeToolPolicies(policies));
-}
-
-export function parseToolPolicies(
-  rawJson: string | undefined,
-  legacyRequireReason?: boolean
-): ConnectionToolPolicies {
-  const fallback =
-    typeof legacyRequireReason === "boolean"
-      ? createDefaultToolPolicies(legacyRequireReason)
-      : DEFAULT_TOOL_POLICIES;
-  if (!rawJson || !rawJson.trim()) {
-    return createDefaultToolPolicies(
-      typeof legacyRequireReason === "boolean" ? legacyRequireReason : true
-    );
-  }
-  try {
-    const parsed: unknown = JSON.parse(rawJson);
-    return sanitizeToolPolicies(parsed, fallback, legacyRequireReason);
-  } catch {
-    return createDefaultToolPolicies(
-      typeof legacyRequireReason === "boolean" ? legacyRequireReason : true
-    );
-  }
 }
 
 export function formatPolicyLabel(policy: ToolGatePolicy): string {

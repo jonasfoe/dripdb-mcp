@@ -1,5 +1,6 @@
 import * as fs from "fs";
 import { Writable } from "stream";
+import { isMainThread, parentPort, workerData } from "worker_threads";
 import * as arrow from "apache-arrow";
 import * as parquetWasm from "parquet-wasm/node";
 import {
@@ -89,6 +90,7 @@ function coerceArrowValue(col: ExportColumnMeta, raw: unknown): unknown {
       }
       if (raw instanceof Date) return raw.toISOString();
       if (Buffer.isBuffer(raw)) return raw.toString("utf8");
+      if (raw instanceof Uint8Array) return Buffer.from(raw).toString("utf8");
       try {
         return JSON.stringify(raw);
       } catch {
@@ -276,4 +278,56 @@ export function readParquetFile(filePath: string): arrow.Table {
   const bytes = fs.readFileSync(filePath);
   const wasmTable = parquetWasm.readParquet(bytes);
   return arrow.tableFromIPC(wasmTable.intoIPCStream());
+}
+
+interface ParquetWorkerInitData {
+  mode?: string;
+  outputPath: string;
+  columns: ExportColumnMeta[];
+  opts?: ExporterOptions;
+}
+
+type ParquetWorkerMessage =
+  | { type: "rows"; id: number; rows: unknown[][] }
+  | { type: "finish"; id: number }
+  | { type: "abort"; id: number };
+
+if (!isMainThread && parentPort) {
+  const init = workerData as ParquetWorkerInitData | undefined;
+  if (init?.mode === "dripdb-parquet-worker") {
+    const port = parentPort;
+    const exporter = createParquetExporter(
+      init.outputPath,
+      init.columns,
+      init.opts
+    );
+    let queue = Promise.resolve();
+
+    port.on("message", (msg: ParquetWorkerMessage) => {
+      queue = queue.then(async () => {
+        try {
+          if (msg.type === "rows") {
+            for (const row of msg.rows) {
+              await exporter.writeRow(row);
+            }
+            port.postMessage({ type: "ack", id: msg.id });
+          } else if (msg.type === "finish") {
+            await exporter.finish();
+            port.postMessage({ type: "ack", id: msg.id });
+            port.close();
+          } else if (msg.type === "abort") {
+            await exporter.abort();
+            port.postMessage({ type: "ack", id: msg.id });
+            port.close();
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          port.postMessage({ type: "error", id: msg.id, message });
+          if (msg.type === "finish" || msg.type === "abort") {
+            port.close();
+          }
+        }
+      });
+    });
+  }
 }

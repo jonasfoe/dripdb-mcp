@@ -101,21 +101,6 @@
     "configuration": {
       "title": "DripDB MCP",
       "properties": {
-        "dripdbMcp.nodeRuntime": {
-          "type": "string",
-          "enum": [
-            "auto",
-            "node",
-            "custom"
-          ],
-          "default": "auto",
-          "description": "Runtime used to launch the bundled MCP stdio server ('auto' uses VS Code's built-in Node via ELECTRON_RUN_AS_NODE=1, 'node' invokes node from PATH, 'custom' uses dripdbMcp.customNodePath)."
-        },
-        "dripdbMcp.customNodePath": {
-          "type": "string",
-          "default": "",
-          "description": "Absolute path to a Node.js executable when dripdbMcp.nodeRuntime is set to 'custom'."
-        },
         "dripdbMcp.requireQueryReason": {
           "type": "boolean",
           "default": true,
@@ -158,13 +143,13 @@
           "default": 2,
           "minimum": 1,
           "maximum": 8,
-          "description": "Maximum concurrent database queries per MCP server process."
+          "description": "Maximum concurrent database queries per exposed connection."
         },
         "dripdbMcp.maxQueriesPerMinute": {
           "type": "number",
           "default": 60,
           "minimum": 1,
-          "description": "Token-bucket rate limit (queries per minute) per MCP server process."
+          "description": "Token-bucket rate limit (queries per minute) per exposed connection."
         },
         "dripdbMcp.exportDirectory": {
           "type": "string",

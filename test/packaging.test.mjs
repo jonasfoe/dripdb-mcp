@@ -13,7 +13,6 @@ test("required runtime assets, manifest fields, and .vscodeignore rules are vali
     "images/icon.svg",
     "skills/dripdb-sql/SKILL.md",
     "dist/extension.js",
-    "dist/mcp-server.cjs",
     "dist/parquet-exporter.cjs",
     "dist/parquet_wasm_bg.wasm",
   ];
@@ -49,6 +48,23 @@ test("required runtime assets, manifest fields, and .vscodeignore rules are vali
         (s) => s.path === "./skills/dripdb-sql/SKILL.md"
       ),
     true
+  );
+  assert.equal(
+    pkg.contributes?.configuration?.properties?.["dripdbMcp.transport"],
+    undefined
+  );
+  assert.equal(
+    pkg.contributes?.configuration?.properties?.["dripdbMcp.nodeRuntime"],
+    undefined
+  );
+  assert.equal(
+    pkg.contributes?.configuration?.properties?.["dripdbMcp.customNodePath"],
+    undefined
+  );
+  assert.equal(
+    fs.existsSync(path.join(rootDir, "dist/mcp-server.cjs")),
+    false,
+    "Legacy dist/mcp-server.cjs bundle should not exist"
   );
   assert.equal(
     pkg.contributes?.configuration?.properties?.["dripdbMcp.requireQueryReason"]?.default,
@@ -88,7 +104,6 @@ test("required runtime assets, manifest fields, and .vscodeignore rules are vali
 
   assert.equal(rules.has("dist/core.cjs"), true);
   assert.equal(rules.has("skills/**"), false);
-  assert.equal(rules.has("dist/mcp-server.cjs"), false);
   assert.equal(rules.has("dist/parquet-exporter.cjs"), false);
   assert.equal(rules.has("dist/parquet_wasm_bg.wasm"), false);
   assert.equal(rules.has("dist/extension.js"), false);

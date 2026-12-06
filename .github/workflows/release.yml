@@ -76,7 +76,6 @@ jobs:
           names = set(z.namelist())
           required = [
               "extension/dist/extension.js",
-              "extension/dist/mcp-server.cjs",
               "extension/dist/parquet-exporter.cjs",
               "extension/dist/parquet_wasm_bg.wasm",
               "extension/images/icon.png",

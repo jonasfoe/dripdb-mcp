@@ -216,3 +216,20 @@ test("ParquetExporter writes valid empty Parquet file preserving schema for 0-ro
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test("WorkerParquetExporter abort terminates cleanly and removes partial output", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dripdb-mcp-pq-abort-"));
+  const outPath = path.join(tmpDir, "aborted.parquet");
+
+  const exporter = createRowExporter(
+    "parquet",
+    outPath,
+    [{ name: "id", sourceType: "INT", logicalType: "int32" }],
+    { batchSize: 100 }
+  );
+  await exporter.writeRow([1]);
+  await exporter.abort();
+
+  assert.equal(fs.existsSync(outPath), false);
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { McpServerEnvConfig, ServerBackendInfo } from "../types";
+import type { McpServerConfig, ServerBackendInfo } from "../types";
 import type { DbAdapter } from "./db/adapter";
 import { buildServerInstructions, type LoadedDbSkill } from "./dbSkill";
 import {
@@ -57,14 +57,22 @@ function buildReasonSchema(required: boolean) {
     : base.optional();
 }
 
+export interface McpServerLimiters {
+  rateLimiter: TokenBucketRateLimiter;
+  concurrency: ConcurrencyLimiter;
+}
+
 export function createDripDbMcpServer(
-  config: McpServerEnvConfig,
+  config: McpServerConfig,
   adapter: DbAdapter,
   dbSkill?: LoadedDbSkill | null,
-  backendInfo?: ServerBackendInfo | null
+  backendInfo?: ServerBackendInfo | null,
+  limiters?: McpServerLimiters
 ): McpServer {
-  const rateLimiter = new TokenBucketRateLimiter(config.maxQueriesPerMinute);
-  const concurrency = new ConcurrencyLimiter(config.maxConcurrentQueries);
+  const rateLimiter =
+    limiters?.rateLimiter ?? new TokenBucketRateLimiter(config.maxQueriesPerMinute);
+  const concurrency =
+    limiters?.concurrency ?? new ConcurrencyLimiter(config.maxConcurrentQueries);
 
   const runGuarded = async <T>(
     signal: AbortSignal | undefined,

@@ -1,6 +1,6 @@
 import { ALL_TOOL_NAMES } from "../policy";
-import type { DbDialect, McpServerEnvConfig, ServerBackendInfo } from "../types";
-import { logStderr } from "./config";
+import type { DbDialect, McpServerConfig, ServerBackendInfo } from "../types";
+import { logServer } from "./config";
 import type { DbAdapter } from "./db/adapter";
 import { truncateUtf8String } from "./guardrails";
 
@@ -199,7 +199,7 @@ export async function loadDbSkillFromAdapter(
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    logStderr(
+    logServer(
       "warn",
       `Skipping optional DB skill load from "${cleanTable}": ${msg}`
     );
@@ -208,7 +208,7 @@ export async function loadDbSkillFromAdapter(
 }
 
 export function buildServerInstructions(
-  config: McpServerEnvConfig,
+  config: McpServerConfig,
   dbSkill?: LoadedDbSkill | null,
   backendInfo?: ServerBackendInfo | null
 ): string {

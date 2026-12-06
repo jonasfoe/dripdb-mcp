@@ -1,0 +1,494 @@
+import assert from "node:assert/strict";
+import http from "node:http";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, "..");
+
+const require = createRequire(import.meta.url);
+const {
+  buildConfigFromConnectionParams,
+  DEFAULT_TOOL_POLICIES,
+  detectLoopbackProxyHazard,
+  DripDbMcpHttpHost,
+} = require(path.join(rootDir, "dist", "core.cjs"));
+
+function rawHttpRequest({ port, path: reqPath, method = "POST", headers = {}, body = "{}" }) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path: reqPath,
+        method,
+        headers: {
+          "Content-Type": "application/json",
+          ...headers,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          resolve({
+            statusCode: res.statusCode,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      }
+    );
+    req.on("error", reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+test("detectLoopbackProxyHazard and buildConfigFromConnectionParams validate safely", () => {
+  assert.equal(detectLoopbackProxyHazard({}), null);
+  assert.equal(
+    detectLoopbackProxyHazard({
+      HTTP_PROXY: "http://proxy.corp:8080",
+      NO_PROXY: "127.0.0.1,localhost",
+    }),
+    null
+  );
+  assert.equal(
+    detectLoopbackProxyHazard({
+      all_proxy: "socks5://10.0.0.1:1080",
+      no_proxy: "*",
+    }),
+    null
+  );
+  const hazard = detectLoopbackProxyHazard({
+    HTTP_PROXY: "http://proxy.corp:8080",
+    NO_PROXY: "corp.internal",
+  });
+  assert.match(hazard, /NO_PROXY/i);
+
+  const validPinRaw = "ab12".repeat(16);
+  const cfg = buildConfigFromConnectionParams({
+    params: {
+      id: "conn-http-1",
+      name: "Analytics PG",
+      dialect: "postgres",
+      host: "127.0.0.1",
+      port: 5432,
+      database: "analytics",
+      user: "ro",
+      password: "secret-in-memory-only",
+      ssl: "pin-cert",
+      sslCertFingerprint256: `SHA256:${validPinRaw}`,
+      readOnly: true,
+    },
+    settings: {
+      requireQueryReason: true,
+      queryTimeoutMs: 12000,
+      maxPreviewRows: 50,
+      maxPayloadBytes: 32768,
+      maxCellBytes: 2048,
+      maxExportRows: 50000,
+      maxConcurrentQueries: 2,
+      maxQueriesPerMinute: 30,
+      exportDirectory: ".dripdb-exports",
+      dbSkillTable: "_dripdb_mcp_skill",
+    },
+    policy: {
+      enabled: true,
+      tools: {
+        ...DEFAULT_TOOL_POLICIES,
+        run_query: { gate: "review_results", requireReason: true, rateLimited: true },
+      },
+      loadDbSkill: true,
+      dbSkillTable: "custom_skill",
+    },
+    resolvedExportDir: path.join(os.tmpdir(), "dripdb-http-exports"),
+  });
+
+  assert.equal(cfg.password, "secret-in-memory-only");
+  assert.equal(cfg.ssl, "pin-cert");
+  assert.match(cfg.sslCertFingerprint256, /^AB:12:/);
+  assert.equal(cfg.dbSkillTable, "custom_skill");
+  assert.equal(cfg.toolPolicies.run_query.gate, "review_results");
+  assert.equal(process.env.DRIPDB_MCP_PASSWORD, undefined);
+
+  assert.throws(
+    () =>
+      buildConfigFromConnectionParams({
+        params: {
+          id: "conn-http-1",
+          name: "Bad Pin",
+          dialect: "mysql",
+          host: "127.0.0.1",
+          port: 3306,
+          database: "db",
+          user: "ro",
+          password: "pw",
+          ssl: "pin-cert",
+          readOnly: true,
+        },
+        settings: {
+          requireQueryReason: true,
+          queryTimeoutMs: 15000,
+          maxPreviewRows: 100,
+          maxPayloadBytes: 65536,
+          maxCellBytes: 4096,
+          maxExportRows: 1000000,
+          maxConcurrentQueries: 2,
+          maxQueriesPerMinute: 60,
+          exportDirectory: ".dripdb-exports",
+          dbSkillTable: "_dripdb_mcp_skill",
+        },
+        policy: { enabled: true, tools: { ...DEFAULT_TOOL_POLICIES } },
+        resolvedExportDir: os.tmpdir(),
+      }),
+    /sslCertFingerprint256/
+  );
+});
+
+test("DripDbMcpHttpHost enforces loopback security, supports SSE elicitation, and tears down adapters cleanly", async (t) => {
+  let adapterCloses = 0;
+  let queryCalls = 0;
+
+  const host = new DripDbMcpHttpHost({
+    createAdapter: () => ({
+      async getServerInfo() {
+        return { engine: "PostgreSQL", version: "16.4" };
+      },
+      async listTables() {
+        return [
+          {
+            schema: "public",
+            name: "orders",
+            qualifiedName: "public.orders",
+            tableType: "BASE TABLE",
+            estimatedRows: 12,
+          },
+        ];
+      },
+      async describeTable() {
+        return [];
+      },
+      async explainQuery() {
+        return { rows: ["Seq Scan on orders"] };
+      },
+      async runQuery() {
+        queryCalls += 1;
+        return {
+          columns: [{ name: "total", type: "INT8" }],
+          rows: [["42"]],
+          rowsReturned: 1,
+          truncated: false,
+          truncatedReason: null,
+          executionMs: 3,
+        };
+      },
+      async exportQuery() {
+        throw new Error("unused");
+      },
+      async executeWrite() {
+        throw new Error("unused");
+      },
+      async close() {
+        adapterCloses += 1;
+      },
+    }),
+  });
+  t.after(async () => {
+    await host.close();
+  });
+
+  const { port } = await host.start();
+  const connId = "pg-conn-1";
+  const cfg = buildConfigFromConnectionParams({
+    params: {
+      id: connId,
+      name: "Orders PG",
+      dialect: "postgres",
+      host: "127.0.0.1",
+      port: 5432,
+      database: "orders",
+      user: "ro",
+      password: "super-secret-pg-password",
+      ssl: "require",
+      readOnly: true,
+    },
+    settings: {
+      requireQueryReason: true,
+      queryTimeoutMs: 5000,
+      maxPreviewRows: 50,
+      maxPayloadBytes: 65536,
+      maxCellBytes: 4096,
+      maxExportRows: 1000,
+      maxConcurrentQueries: 2,
+      maxQueriesPerMinute: 60,
+      exportDirectory: ".dripdb-exports",
+      dbSkillTable: "_dripdb_mcp_skill",
+    },
+    policy: {
+      enabled: true,
+      tools: {
+        ...DEFAULT_TOOL_POLICIES,
+        list_tables: { gate: "allow", requireReason: false, rateLimited: false },
+        run_query: {
+          gate: "confirm_and_review",
+          requireReason: true,
+          rateLimited: true,
+        },
+      },
+    },
+    resolvedExportDir: os.tmpdir(),
+  });
+
+  const route = host.registerConnection(connId, async () => cfg);
+
+  // 1. Origin header blocked (CSRF / DNS rebinding defense)
+  const originRes = await rawHttpRequest({
+    port,
+    path: `/mcp/${connId}`,
+    headers: {
+      Origin: "https://evil.example",
+      Authorization: `Bearer ${route.token}`,
+    },
+  });
+  assert.equal(originRes.statusCode, 403);
+
+  // 2. Spoofed Host header blocked
+  const hostRes = await rawHttpRequest({
+    port,
+    path: `/mcp/${connId}`,
+    headers: {
+      Host: "evil.example:9999",
+      Authorization: `Bearer ${route.token}`,
+    },
+  });
+  assert.equal(hostRes.statusCode, 403);
+
+  // 3. Missing/wrong bearer token and unknown connection route blocked with 401
+  const noAuthRes = await rawHttpRequest({ port, path: `/mcp/${connId}` });
+  assert.equal(noAuthRes.statusCode, 401);
+  const wrongAuthRes = await rawHttpRequest({
+    port,
+    path: `/mcp/${connId}`,
+    headers: { Authorization: "Bearer wrong-token" },
+  });
+  assert.equal(wrongAuthRes.statusCode, 401);
+  const unknownRouteRes = await rawHttpRequest({
+    port,
+    path: `/mcp/unknown-conn`,
+    headers: { Authorization: `Bearer ${route.token}` },
+  });
+  assert.equal(unknownRouteRes.statusCode, 401);
+
+  // 4. Full MCP HTTP session with server-initiated confirm + review elicitations
+  const elicitedPrompts = [];
+  let elicitResponse = { action: "accept", content: { approve: true } };
+
+  const transport1 = new StreamableHTTPClientTransport(new URL(route.url), {
+    requestInit: { headers: route.headers },
+  });
+  const client1 = new Client(
+    { name: "http-test-client", version: "1.0.0" },
+    { capabilities: { elicitation: {} } }
+  );
+  client1.setRequestHandler(ElicitRequestSchema, async (req) => {
+    elicitedPrompts.push(req.params.message);
+    return elicitResponse;
+  });
+
+  await client1.connect(transport1);
+
+  const tablesRes = await client1.callTool({
+    name: "list_tables",
+    arguments: {},
+  });
+  assert.match(tablesRes.content[0].text, /public\.orders/);
+
+  elicitResponse = { action: "accept", content: { approve: true } };
+  const approvedQuery = await client1.callTool({
+    name: "run_query",
+    arguments: {
+      sql: "SELECT COUNT(*) AS total FROM public.orders",
+      reason: "Count orders for unit test",
+    },
+  });
+  assert.equal(approvedQuery.isError, undefined);
+  assert.match(approvedQuery.content[0].text, /42/);
+  assert.equal(elicitedPrompts.length, 2);
+  assert.match(elicitedPrompts[0], /Approve \*\*`run_query`\*\* on \*\*"Orders PG"\*\*/);
+  assert.match(elicitedPrompts[1], /Share \*\*`run_query`\*\* results from \*\*"Orders PG"\*\*/);
+  assert.equal(queryCalls, 1);
+
+  // Declining pre-execution confirmation must block DB query cleanly
+  elicitedPrompts.length = 0;
+  elicitResponse = { action: "decline" };
+  const declinedQuery = await client1.callTool({
+    name: "run_query",
+    arguments: {
+      sql: "SELECT COUNT(*) AS total FROM public.orders",
+      reason: "Should be blocked before DB execution",
+    },
+  });
+  assert.equal(declinedQuery.isError, true);
+  assert.match(declinedQuery.content[0].text, /declined/i);
+  assert.equal(queryCalls, 1);
+
+  // Explicit DELETE terminates session and closes adapter
+  await transport1.terminateSession();
+  await client1.close();
+  assert.equal(adapterCloses, 1);
+
+  // 5. Client without elicitation capability fails closed even with valid Bearer token
+  const transportNoElicit = new StreamableHTTPClientTransport(
+    new URL(route.url),
+    { requestInit: { headers: route.headers } }
+  );
+  const clientNoElicit = new Client(
+    { name: "raw-no-elicit", version: "1.0.0" },
+    { capabilities: {} }
+  );
+  await clientNoElicit.connect(transportNoElicit);
+
+  const blockedNoElicit = await clientNoElicit.callTool({
+    name: "run_query",
+    arguments: {
+      sql: "SELECT 1",
+      reason: "Must fail closed without elicitation",
+    },
+  });
+  assert.equal(blockedNoElicit.isError, true);
+  assert.match(blockedNoElicit.content[0].text, /elicitation/i);
+  assert.equal(queryCalls, 1);
+
+  // Invalidating route closes active session & adapter
+  await host.invalidateConnection(connId);
+  assert.equal(adapterCloses, 2);
+  await clientNoElicit.close().catch(() => {});
+});
+
+test("DripDbMcpHttpHost shares rateLimiter and concurrencyLimiter across sessions on the same connection", async (t) => {
+  let inFlight = 0;
+  let peakInFlight = 0;
+
+  const host = new DripDbMcpHttpHost({
+    createAdapter: () => ({
+      async getServerInfo() {
+        return { engine: "PostgreSQL", version: "16.4" };
+      },
+      async listTables() {
+        return [];
+      },
+      async describeTable() {
+        return [];
+      },
+      async explainQuery() {
+        return { rows: [] };
+      },
+      async runQuery() {
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        inFlight -= 1;
+        return {
+          columns: [{ name: "v", type: "INT4" }],
+          rows: [[1]],
+          rowsReturned: 1,
+          truncated: false,
+          truncatedReason: null,
+          executionMs: 60,
+        };
+      },
+      async exportQuery() {
+        throw new Error("unused");
+      },
+      async executeWrite() {
+        throw new Error("unused");
+      },
+      async close() {},
+    }),
+  });
+  const clients = [];
+  t.after(async () => {
+    await Promise.allSettled(clients.map((c) => c.close()));
+    await host.close();
+  });
+
+  await host.start();
+  const connId = "shared-limit-conn";
+  const cfg = buildConfigFromConnectionParams({
+    params: {
+      id: connId,
+      name: "Shared Limits PG",
+      dialect: "postgres",
+      host: "127.0.0.1",
+      port: 5432,
+      database: "app",
+      user: "ro",
+      password: "pw",
+      ssl: "require",
+      readOnly: true,
+    },
+    settings: {
+      requireQueryReason: false,
+      queryTimeoutMs: 5000,
+      maxPreviewRows: 50,
+      maxPayloadBytes: 65536,
+      maxCellBytes: 4096,
+      maxExportRows: 1000,
+      maxConcurrentQueries: 1,
+      maxQueriesPerMinute: 2,
+      exportDirectory: ".dripdb-exports",
+      dbSkillTable: "_dripdb_mcp_skill",
+    },
+    policy: {
+      enabled: true,
+      tools: {
+        ...DEFAULT_TOOL_POLICIES,
+        run_query: { gate: "allow", requireReason: false, rateLimited: true },
+      },
+    },
+    resolvedExportDir: os.tmpdir(),
+  });
+
+  const route = host.registerConnection(connId, async () => cfg);
+
+  const client1 = new Client({ name: "c1", version: "1.0.0" }, { capabilities: {} });
+  const client2 = new Client({ name: "c2", version: "1.0.0" }, { capabilities: {} });
+  clients.push(client1, client2);
+
+  await client1.connect(
+    new StreamableHTTPClientTransport(new URL(route.url), {
+      requestInit: { headers: route.headers },
+    })
+  );
+  await client2.connect(
+    new StreamableHTTPClientTransport(new URL(route.url), {
+      requestInit: { headers: route.headers },
+    })
+  );
+
+  // Fire concurrently across two sessions -> maxConcurrentQueries=1 must serialize them,
+  // and maxQueriesPerMinute=2 lets both consume 1 token each (total 2).
+  const [res1, res2] = await Promise.all([
+    client1.callTool({ name: "run_query", arguments: { sql: "SELECT 1" } }),
+    client2.callTool({ name: "run_query", arguments: { sql: "SELECT 1" } }),
+  ]);
+  assert.equal(res1.isError, undefined);
+  assert.equal(res2.isError, undefined);
+  assert.equal(peakInFlight, 1);
+
+  // 3rd call on session 2 hits the shared per-connection rate limit
+  const res3 = await client2.callTool({
+    name: "run_query",
+    arguments: { sql: "SELECT 1" },
+  });
+  assert.equal(res3.isError, true);
+  assert.match(res3.content[0].text, /Rate limit exceeded/i);
+});
