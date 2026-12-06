@@ -18,6 +18,9 @@ import type {
 const EXTENSION_ID = "dripgrep.dripdb-mcp";
 const DRIPDB_EXTENSION_ID = "dripgrep.dripdb";
 const SERVER_VERSION = "0.1.0";
+const PREFERRED_PORT_KEY = "dripdbMcp.preferredHttpPort.v1";
+const ROUTE_TOKEN_SECRET_PREFIX = "dripdbMcp.httpToken.v1.";
+const VALID_ROUTE_TOKEN_RE = /^[0-9a-f]{64}$/;
 
 function getRuntimeSettings(): McpRuntimeSettings {
   const cfg = vscode.workspace.getConfiguration("dripdbMcp");
@@ -105,6 +108,58 @@ export function activate(
   const httpHost = new DripDbMcpHttpHost({
     log: (level, msg) => log(`[http:${level}] ${msg}`),
   });
+  const routeTokens = new Map<string, string>();
+  let startHostPromise: Promise<{ host: "127.0.0.1"; port: number }> | null =
+    null;
+
+  const getOrCreateRouteToken = async (
+    connectionId: string
+  ): Promise<string> => {
+    const cached = routeTokens.get(connectionId);
+    if (cached) return cached;
+    const secretKey = `${ROUTE_TOKEN_SECRET_PREFIX}${connectionId}`;
+    const stored = (await context.secrets.get(secretKey))?.trim();
+    if (stored && VALID_ROUTE_TOKEN_RE.test(stored)) {
+      routeTokens.set(connectionId, stored);
+      return stored;
+    }
+    const fresh = crypto.randomBytes(32).toString("hex");
+    await context.secrets.store(secretKey, fresh);
+    routeTokens.set(connectionId, fresh);
+    return fresh;
+  };
+
+  const revokeRouteToken = async (connectionId: string): Promise<void> => {
+    routeTokens.delete(connectionId);
+    await context.secrets.delete(`${ROUTE_TOKEN_SECRET_PREFIX}${connectionId}`);
+  };
+
+  const ensureHttpHostStarted = async (): Promise<{
+    host: "127.0.0.1";
+    port: number;
+  }> => {
+    if (httpHost.port !== null) {
+      return { host: "127.0.0.1", port: httpHost.port };
+    }
+    if (!startHostPromise) {
+      startHostPromise = (async () => {
+        const preferredPort =
+          context.workspaceState.get<number>(PREFERRED_PORT_KEY);
+        const res = await httpHost.start(preferredPort);
+        if (
+          res.port !== preferredPort &&
+          res.fallbackReason !== "EADDRINUSE"
+        ) {
+          await context.workspaceState.update(PREFERRED_PORT_KEY, res.port);
+        }
+        return { host: res.host, port: res.port };
+      })().catch((err) => {
+        startHostPromise = null;
+        throw err;
+      });
+    }
+    return startHostPromise;
+  };
 
   const isDripDbTrustConfigured = (): boolean => {
     const trusted = vscode.workspace
@@ -161,6 +216,9 @@ export function activate(
   const notifyChanged = async (connectionId?: string): Promise<void> => {
     if (connectionId) {
       await httpHost.invalidateConnection(connectionId);
+      if (!selectionStore.isEnabled(connectionId)) {
+        await revokeRouteToken(connectionId);
+      }
     } else {
       await httpHost.invalidateAll();
     }
@@ -178,7 +236,32 @@ export function activate(
     onStateChanged: notifyChanged,
   });
 
-  void getDripDbApi().then((api) => {
+  const syncEnabledHttpRoutes = async (): Promise<void> => {
+    const api = await getDripDbApi();
+    if (!api) return;
+    const allConnections = await api.listConnections();
+    const knownIds = new Set(allConnections.map((c) => c.id));
+    const enabledIds = new Set(
+      selectionStore.listEnabledIds().filter((id) => knownIds.has(id))
+    );
+    if (enabledIds.size === 0 || !isDripDbTrustConfigured()) {
+      await httpHost.syncConnections(new Set());
+      return;
+    }
+    await ensureHttpHostStarted();
+    await httpHost.syncConnections(enabledIds);
+    for (const conn of allConnections) {
+      if (!enabledIds.has(conn.id)) continue;
+      const token = await getOrCreateRouteToken(conn.id);
+      httpHost.registerConnection(
+        conn.id,
+        buildHttpRouteLoader(api, conn),
+        token
+      );
+    }
+  };
+
+  void getDripDbApi().then(async (api) => {
     if (api?.onDidChangeConnections) {
       context.subscriptions.push(
         api.onDidChangeConnections(() => {
@@ -186,6 +269,10 @@ export function activate(
         })
       );
     }
+    await syncEnabledHttpRoutes().catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      log(`[warn] Eager HTTP route warmup skipped: ${msg}`);
+    });
     // Emit an initial change on startup so VS Code refreshes any stale cached
     // MCP server definitions carried over from a previous extension install.
     changeEmitter.fire();
@@ -326,7 +413,7 @@ export function activate(
           return [];
         }
 
-        await httpHost.start();
+        await ensureHttpHostStarted();
         await httpHost.syncConnections(enabledIds);
 
         const definitions: vscode.McpHttpServerDefinition[] = [];
@@ -338,9 +425,11 @@ export function activate(
           const label = buildServerLabel(conn);
           labelToConnection.set(label, conn);
 
+          const token = await getOrCreateRouteToken(conn.id);
           const route = httpHost.registerConnection(
             conn.id,
-            buildHttpRouteLoader(api, conn)
+            buildHttpRouteLoader(api, conn),
+            token
           );
           const resolvedSkillTable =
             policy.loadDbSkill === true
@@ -351,7 +440,7 @@ export function activate(
             resolvedExportDir,
             resolvedSkillTable
           );
-          const version = `${SERVER_VERSION}-${httpHost.instanceId}-${computePolicyVersionSuffix(policy)}-${settingsHash}`;
+          const version = `${SERVER_VERSION}-${computePolicyVersionSuffix(policy)}-${settingsHash}`;
           log(
             `Prepared HTTP MCP server "${label}" (${route.url}, credentials isolated in Extension Host).`
           );
@@ -406,11 +495,13 @@ export function activate(
           );
         }
 
-        await httpHost.start();
+        await ensureHttpHostStarted();
         blockedByTrust.delete(conn.id);
+        const token = await getOrCreateRouteToken(conn.id);
         const route = httpHost.registerConnection(
           conn.id,
-          buildHttpRouteLoader(api, conn)
+          buildHttpRouteLoader(api, conn),
+          token
         );
         server.uri = vscode.Uri.parse(route.url);
         server.headers = route.headers;
@@ -510,7 +601,10 @@ export function activate(
       const removedIds = [...prevEnabled].filter((id) => !nextSet.has(id));
       await selectionStore.setEnabledIds(nextIds);
       await Promise.all(
-        removedIds.map((id) => httpHost.invalidateConnection(id))
+        removedIds.map(async (id) => {
+          await httpHost.invalidateConnection(id);
+          await revokeRouteToken(id);
+        })
       );
       changeEmitter.fire();
       void updateStatusBar();

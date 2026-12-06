@@ -492,3 +492,142 @@ test("DripDbMcpHttpHost shares rateLimiter and concurrencyLimiter across session
   assert.equal(res3.isError, true);
   assert.match(res3.content[0].text, /Rate limit exceeded/i);
 });
+
+test("DripDbMcpHttpHost rebinds preferredPort, preserves persisted Bearer token, and falls back on EADDRINUSE", async (t) => {
+  const makeStubAdapter = () => ({
+    async getServerInfo() {
+      return { engine: "MySQL", version: "8.0.40" };
+    },
+    async listTables() {
+      return [
+        {
+          schema: null,
+          name: "Track",
+          qualifiedName: "Track",
+          tableType: "BASE TABLE",
+          estimatedRows: 3503,
+        },
+      ];
+    },
+    async describeTable() {
+      return [];
+    },
+    async explainQuery() {
+      return { rows: [] };
+    },
+    async runQuery() {
+      throw new Error("unused");
+    },
+    async exportQuery() {
+      throw new Error("unused");
+    },
+    async executeWrite() {
+      throw new Error("unused");
+    },
+    async executeScript() {
+      throw new Error("unused");
+    },
+    async close() {},
+  });
+
+  const connId = "reload-conn-1";
+  const persistedToken = "ab".repeat(32);
+  const cfg = buildConfigFromConnectionParams({
+    params: {
+      id: connId,
+      name: "Chinook Reload",
+      dialect: "mysql",
+      host: "127.0.0.1",
+      port: 3306,
+      database: "chinook",
+      user: "ro",
+      password: "pw",
+      ssl: "require",
+      readOnly: true,
+    },
+    settings: {
+      queryTimeoutMs: 5000,
+      maxPreviewRows: 50,
+      maxPayloadBytes: 65536,
+      maxCellBytes: 4096,
+      maxExportRows: 1000,
+      maxExportMb: 100,
+      maxConcurrentQueries: 2,
+      maxQueriesPerMinute: 5,
+      exportDirectory: ".dripdb-exports",
+      dbSkillTable: "_dripdb_mcp_skill",
+    },
+    policy: {
+      enabled: true,
+      tools: {
+        ...DEFAULT_TOOL_POLICIES,
+        list_tables: { gate: "allow", requireReason: false, rateLimited: false },
+      },
+    },
+    resolvedExportDir: os.tmpdir(),
+  });
+
+  const hosts = [];
+  const clients = [];
+  t.after(async () => {
+    await Promise.allSettled(clients.map((c) => c.close()));
+    await Promise.allSettled(hosts.map((h) => h.close()));
+  });
+
+  const host1 = new DripDbMcpHttpHost({ createAdapter: makeStubAdapter });
+  hosts.push(host1);
+  const start1 = await host1.start();
+  const route1 = host1.registerConnection(connId, async () => cfg, persistedToken);
+
+  const transport1 = new StreamableHTTPClientTransport(new URL(route1.url), {
+    requestInit: { headers: route1.headers },
+  });
+  const client1 = new Client({ name: "c1", version: "1.0.0" }, { capabilities: {} });
+  clients.push(client1);
+  await client1.connect(transport1);
+  const oldSessionId = transport1.sessionId;
+  assert.ok(oldSessionId);
+
+  await client1.close().catch(() => {});
+  await host1.close();
+
+  // Rebind same preferredPort and persisted Bearer token after Extension Host reload
+  const host2 = new DripDbMcpHttpHost({ createAdapter: makeStubAdapter });
+  hosts.push(host2);
+  const start2 = await host2.start(start1.port);
+  assert.equal(start2.port, start1.port);
+  assert.equal(start2.fallbackReason, undefined);
+  const route2 = host2.registerConnection(connId, async () => cfg, persistedToken);
+  assert.equal(route2.url, route1.url);
+  assert.equal(route2.token, persistedToken);
+
+  // Stale pre-restart session ID cleanly returns HTTP 404 (per Streamable HTTP spec)
+  const staleRes = await rawHttpRequest({
+    port: start2.port,
+    path: `/mcp/${connId}`,
+    headers: {
+      Authorization: `Bearer ${persistedToken}`,
+      "mcp-session-id": oldSessionId,
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+  assert.equal(staleRes.statusCode, 404);
+
+  // Client holding cached URL + persisted headers reconnects seamlessly
+  const client2 = new Client({ name: "c2", version: "1.0.0" }, { capabilities: {} });
+  clients.push(client2);
+  await client2.connect(
+    new StreamableHTTPClientTransport(new URL(route1.url), {
+      requestInit: { headers: route1.headers },
+    })
+  );
+  const tables = await client2.callTool({ name: "list_tables", arguments: {} });
+  assert.match(tables.content[0].text, /Track/);
+
+  // Another window requesting the busy preferredPort falls back cleanly to an ephemeral port
+  const host3 = new DripDbMcpHttpHost({ createAdapter: makeStubAdapter });
+  hosts.push(host3);
+  const start3 = await host3.start(start2.port);
+  assert.notEqual(start3.port, start2.port);
+  assert.equal(start3.fallbackReason, "EADDRINUSE");
+});

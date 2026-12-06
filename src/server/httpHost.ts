@@ -89,14 +89,39 @@ function writeJsonRpcError(
   );
 }
 
+export interface HttpHostStartResult {
+  host: "127.0.0.1";
+  port: number;
+  fallbackReason?: "EADDRINUSE" | "EACCES";
+}
+
+function tryListen(srv: http.Server, port: number): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const onError = (err: Error) => {
+      srv.removeListener("listening", onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      srv.removeListener("error", onError);
+      const addr = srv.address();
+      if (!addr || typeof addr === "string") {
+        reject(new Error("Failed to bind Extension-Host HTTP MCP port."));
+        return;
+      }
+      resolve(addr.port);
+    };
+    srv.once("error", onError);
+    srv.once("listening", onListening);
+    srv.listen(port, "127.0.0.1");
+  });
+}
+
 /**
  * Loopback-only (`127.0.0.1`) Streamable HTTP MCP server host running inside
  * the VS Code Extension Host so database credentials remain strictly in
  * Extension Host memory without ever entering child process environments.
  */
 export class DripDbMcpHttpHost {
-  public readonly instanceId: string = crypto.randomBytes(4).toString("hex");
-
   private readonly createAdapter: AdapterFactory;
   private readonly log: HttpHostLogger;
   private readonly idleSessionTtlMs: number;
@@ -106,7 +131,7 @@ export class DripDbMcpHttpHost {
   private readonly routes = new Map<string, HttpRouteEntry>();
   private server: http.Server | null = null;
   private boundPort: number | null = null;
-  private startPromise: Promise<{ host: "127.0.0.1"; port: number }> | null = null;
+  private startPromise: Promise<HttpHostStartResult> | null = null;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
 
@@ -122,7 +147,7 @@ export class DripDbMcpHttpHost {
     return this.boundPort;
   }
 
-  public async start(): Promise<{ host: "127.0.0.1"; port: number }> {
+  public async start(preferredPort?: number): Promise<HttpHostStartResult> {
     if (this.disposed) {
       throw new Error("DripDbMcpHttpHost has been closed.");
     }
@@ -133,67 +158,97 @@ export class DripDbMcpHttpHost {
       return this.startPromise;
     }
 
-    this.startPromise = new Promise<{ host: "127.0.0.1"; port: number }>(
-      (resolve, reject) => {
-        const srv = http.createServer((req, res) => {
-          void this.handleHttpRequest(req, res).catch((err) => {
-            const msg = err instanceof Error ? err.message : String(err);
-            this.log("error", `Unhandled HTTP MCP request error: ${msg}`);
-            writeJsonRpcError(res, 500, -32603, "Internal MCP server error.");
-          });
+    const validPreferred =
+      typeof preferredPort === "number" &&
+      Number.isInteger(preferredPort) &&
+      preferredPort >= 1024 &&
+      preferredPort <= 65535
+        ? preferredPort
+        : undefined;
+
+    this.startPromise = (async (): Promise<HttpHostStartResult> => {
+      const srv = http.createServer((req, res) => {
+        void this.handleHttpRequest(req, res).catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.log("error", `Unhandled HTTP MCP request error: ${msg}`);
+          writeJsonRpcError(res, 500, -32603, "Internal MCP server error.");
         });
+      });
 
-        // Allow long-open manual review / elicitation SSE streams without hitting
-        // Node's 5-minute default requestTimeout.
-        srv.requestTimeout = 0;
-        srv.headersTimeout = 60_000;
-        srv.keepAliveTimeout = 60_000;
+      // Allow long-open manual review / elicitation SSE streams without hitting
+      // Node's 5-minute default requestTimeout.
+      srv.requestTimeout = 0;
+      srv.headersTimeout = 60_000;
+      srv.keepAliveTimeout = 60_000;
 
-        const onError = (err: Error) => {
-          this.startPromise = null;
-          reject(err);
-        };
-        srv.once("error", onError);
-
-        srv.listen(0, "127.0.0.1", () => {
-          srv.removeListener("error", onError);
-          const addr = srv.address();
-          if (!addr || typeof addr === "string") {
-            this.startPromise = null;
-            srv.close();
-            reject(new Error("Failed to bind Extension-Host HTTP MCP port."));
-            return;
+      let boundPort: number;
+      let fallbackReason: "EADDRINUSE" | "EACCES" | undefined;
+      try {
+        if (validPreferred !== undefined) {
+          try {
+            boundPort = await tryListen(srv, validPreferred);
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if (code === "EADDRINUSE" || code === "EACCES") {
+              this.log(
+                "warn",
+                `Preferred loopback port ${validPreferred} unavailable (${code}); falling back to an ephemeral port.`
+              );
+              fallbackReason = code;
+              boundPort = await tryListen(srv, 0);
+            } else {
+              throw err;
+            }
           }
-
-          this.server = srv;
-          this.boundPort = addr.port;
-          this.startIdleSweeper();
-          this.log(
-            "info",
-            `Listening on http://127.0.0.1:${addr.port}/mcp/<connectionId>`
-          );
-          resolve({ host: "127.0.0.1", port: addr.port });
-        });
+        } else {
+          boundPort = await tryListen(srv, 0);
+        }
+      } catch (err) {
+        this.startPromise = null;
+        srv.close();
+        throw err;
       }
-    );
+
+      if (this.disposed) {
+        this.startPromise = null;
+        srv.close();
+        throw new Error("DripDbMcpHttpHost has been closed.");
+      }
+
+      this.server = srv;
+      this.boundPort = boundPort;
+      this.startIdleSweeper();
+      this.log(
+        "info",
+        `Listening on http://127.0.0.1:${boundPort}/mcp/<connectionId>`
+      );
+      return {
+        host: "127.0.0.1",
+        port: boundPort,
+        ...(fallbackReason ? { fallbackReason } : {}),
+      };
+    })();
 
     return this.startPromise;
   }
 
   public registerConnection(
     connectionId: string,
-    loader: HttpRouteLoader
+    loader: HttpRouteLoader,
+    token?: string
   ): RegisteredHttpRoute {
     if (this.boundPort === null) {
       throw new Error(
         "DripDbMcpHttpHost.start() must complete before registering routes."
       );
     }
+    const cleanToken =
+      typeof token === "string" && token.trim() ? token.trim() : undefined;
     let route = this.routes.get(connectionId);
     if (!route || route.closed) {
       route = {
         connectionId,
-        token: crypto.randomBytes(32).toString("hex"),
+        token: cleanToken ?? crypto.randomBytes(32).toString("hex"),
         loader,
         sessions: new Map(),
         rateLimiter: null,
@@ -205,6 +260,9 @@ export class DripDbMcpHttpHost {
       this.routes.set(connectionId, route);
     } else {
       route.loader = loader;
+      if (cleanToken) {
+        route.token = cleanToken;
+      }
     }
 
     const url = `http://127.0.0.1:${this.boundPort}/mcp/${encodeURIComponent(
