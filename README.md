@@ -37,7 +37,7 @@
 1. **Install the extensions** — Install **[DripDB](https://marketplace.visualstudio.com/items?itemName=dripgrep.dripdb)** (`dripgrep.dripdb`) and **DripDB MCP** (`dripgrep.dripdb-mcp`).
 2. **Add a connection once in DripDB** — Open **Explorer → DripDB Connections → `+`** (or run **DripDB: Add Database Connection**) to save a MySQL, MariaDB, or PostgreSQL connection in VS Code `SecretStorage`.
 3. **Configure exposure & gates** — Click **`DripDB MCP`** in the bottom-right status bar (or run **DripDB MCP: Configure MCP Servers**) to open the configuration panel:
-   - Toggle connections on/off, pick a preset, or set each tool's **Gate Policy**, **Require Reason**, and **Rate Limited** flags per connection.
+   - Toggle connections on/off, choose **Scope: Workspace** (default, per folder) or **Scope: User (All)** (persists exposure and tool policies across fresh workspaces), pick a preset, or set each tool's **Gate Policy**, **Require Reason**, and **Rate Limited** flags per connection.
    - Optionally enable **Load DB-stored skill/context table on MCP init** (default `_dripdb_mcp_skill`) and click **Copy Example SQL** to seed database conventions.
    - Use **Test Connection** to verify connectivity without spending LLM turns, and **Allow DripDB MCP in DripDB** if credential handoff is declined.
 4. **Use in Copilot Chat** — Open Copilot Chat → **Tools** (`Configure Tools`) and enable the `DripDB: <name>` server(s). Use **Output Log** (`DripDB MCP: Show Output Log`) or **Reset MCP Cache** if a server fails to start.

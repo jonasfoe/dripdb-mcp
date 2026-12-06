@@ -16,6 +16,7 @@ import type {
   DripDbConnectionSummary,
   McpRuntimeSettings,
   McpToolName,
+  PolicyScope,
   ToolGatePolicy,
   ToolPresetId,
 } from "./types";
@@ -35,6 +36,7 @@ interface ConnectionViewModel {
   dialect: DbDialect;
   detail: string;
   uri: string;
+  scope: PolicyScope;
   policy: ConnectionMcpPolicy;
   blocked: boolean;
 }
@@ -487,6 +489,36 @@ function renderHtml(nonce: string): string {
           cardHeader.appendChild(left);
 
           const actions = el("div", "conn-actions");
+          const scopeSelect = document.createElement("select");
+          scopeSelect.title = "Where exposure and tool policies for this connection are saved";
+          const scopeOptions = [
+            {
+              value: "workspace",
+              label: "Scope: Workspace",
+              title: "Apply exposure and tool policies to this workspace only",
+            },
+            {
+              value: "user",
+              label: "Scope: User (All)",
+              title: "Save exposure and tool policies in VS Code User state so fresh workspaces inherit them",
+            },
+          ];
+          for (const optDef of scopeOptions) {
+            const opt = document.createElement("option");
+            opt.value = optDef.value;
+            opt.textContent = optDef.label;
+            opt.title = optDef.title;
+            if ((conn.scope || "workspace") === optDef.value) opt.selected = true;
+            scopeSelect.appendChild(opt);
+          }
+          scopeSelect.addEventListener("change", () =>
+            post("setScope", {
+              connectionId: conn.id,
+              scope: scopeSelect.value,
+            })
+          );
+          actions.appendChild(scopeSelect);
+
           const presetSelect = document.createElement("select");
           presetSelect.title = "Apply a tool policy preset to this connection";
           const placeholderOpt = document.createElement("option");
@@ -768,6 +800,7 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
         dialect: conn.format,
         detail: conn.detail,
         uri: conn.uri,
+        scope: this.deps.selectionStore.getScope(conn.id),
         policy,
         blocked: policy.enabled && this.deps.isBlockedByTrust(conn.id),
       };
@@ -815,6 +848,22 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
         await this.deps.selectionStore.setEnabled(
           msg.connectionId,
           msg.enabled === true,
+          defaultReason
+        );
+        await this.deps.onStateChanged(msg.connectionId);
+        break;
+      }
+
+      case "setScope": {
+        if (
+          typeof msg.connectionId !== "string" ||
+          (msg.scope !== "workspace" && msg.scope !== "user")
+        ) {
+          return;
+        }
+        await this.deps.selectionStore.setScope(
+          msg.connectionId,
+          msg.scope as PolicyScope,
           defaultReason
         );
         await this.deps.onStateChanged(msg.connectionId);

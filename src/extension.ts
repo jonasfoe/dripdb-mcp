@@ -85,7 +85,10 @@ export function activate(
   context: vscode.ExtensionContext
 ): DripDbMcpExports {
   const output = vscode.window.createOutputChannel("DripDB MCP");
-  const selectionStore = new SelectionStore(context.workspaceState);
+  const selectionStore = new SelectionStore(
+    context.workspaceState,
+    context.globalState
+  );
   const changeEmitter = new vscode.EventEmitter<void>();
   const labelToConnection = new Map<string, DripDbConnectionSummary>();
   const blockedByTrust = new Set<string>();
@@ -278,7 +281,9 @@ export function activate(
 
         const allConnections = await api.listConnections();
         const knownIds = new Set(allConnections.map((c) => c.id));
-        const enabledIds = new Set(await selectionStore.pruneUnknownIds(knownIds));
+        const enabledIds = new Set(
+          selectionStore.listEnabledIds().filter((id) => knownIds.has(id))
+        );
         if (enabledIds.size === 0) {
           await httpHost.syncConnections(new Set());
           return [];
@@ -484,12 +489,16 @@ export function activate(
 
       const enabled = new Set(selectionStore.listEnabledIds());
       const picks = await vscode.window.showQuickPick(
-        connections.map((conn) => ({
-          label: conn.name,
-          description: `${conn.format === "postgres" ? "PostgreSQL" : "MySQL"} · ${conn.detail}`,
-          picked: enabled.has(conn.id),
-          connId: conn.id,
-        })),
+        connections.map((conn) => {
+          const scopeLabel =
+            selectionStore.getScope(conn.id) === "user" ? "User" : "Workspace";
+          return {
+            label: conn.name,
+            description: `${conn.format === "postgres" ? "PostgreSQL" : "MySQL"} · ${conn.detail} · ${scopeLabel}`,
+            picked: enabled.has(conn.id),
+            connId: conn.id,
+          };
+        }),
         {
           title: "DripDB MCP: Select Connections to Expose",
           placeHolder:

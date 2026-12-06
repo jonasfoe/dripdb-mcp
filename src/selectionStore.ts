@@ -9,6 +9,7 @@ import type {
   ConnectionMcpPolicy,
   ConnectionToolPolicies,
   McpToolName,
+  PolicyScope,
   ToolPresetId,
 } from "./types";
 
@@ -21,14 +22,21 @@ export interface MementoLike {
 }
 
 /**
- * Tracks per-connection MCP opt-in status and per-tool `{ gate, requireReason }`
- * policies. Connections are never exposed automatically.
+ * Tracks per-connection MCP opt-in status and per-tool policies across
+ * workspace storage (`workspaceState`) and optional user storage (`globalState`).
+ * Connections are never exposed automatically.
  */
 export class SelectionStore {
-  constructor(private readonly storage: MementoLike) {}
+  constructor(
+    private readonly workspaceStorage: MementoLike,
+    private readonly userStorage?: MementoLike
+  ) {}
 
-  private readAllRaw(): Record<string, ConnectionMcpPolicy> {
-    const raw = this.storage.get<unknown>(POLICIES_KEY, undefined);
+  private readAllRaw(
+    storage: MementoLike,
+    allowLegacyMigration: boolean
+  ): Record<string, ConnectionMcpPolicy> {
+    const raw = storage.get<unknown>(POLICIES_KEY, undefined);
     const result: Record<string, ConnectionMcpPolicy> = {};
 
     if (raw && typeof raw === "object" && !Array.isArray(raw)) {
@@ -53,12 +61,13 @@ export class SelectionStore {
       return result;
     }
 
-    // Migrate legacy `enabledConnectionIds` list if present.
-    const legacy = this.storage.get<unknown>(LEGACY_ENABLED_IDS_KEY, []);
-    if (Array.isArray(legacy)) {
-      for (const item of legacy) {
-        if (typeof item === "string" && item.trim().length > 0) {
-          result[item.trim()] = createDefaultConnectionPolicy(true, true);
+    if (allowLegacyMigration) {
+      const legacy = storage.get<unknown>(LEGACY_ENABLED_IDS_KEY, []);
+      if (Array.isArray(legacy)) {
+        for (const item of legacy) {
+          if (typeof item === "string" && item.trim().length > 0) {
+            result[item.trim()] = createDefaultConnectionPolicy(true, true);
+          }
         }
       }
     }
@@ -66,20 +75,67 @@ export class SelectionStore {
   }
 
   private async writeAll(
-    policies: Record<string, ConnectionMcpPolicy>
+    storage: MementoLike,
+    policies: Record<string, ConnectionMcpPolicy>,
+    writeLegacyMirror: boolean
   ): Promise<void> {
-    await this.storage.update(POLICIES_KEY, policies);
-    const enabledIds = Object.entries(policies)
-      .filter(([, p]) => p.enabled)
-      .map(([id]) => id);
-    await this.storage.update(LEGACY_ENABLED_IDS_KEY, enabledIds);
+    await storage.update(POLICIES_KEY, policies);
+    if (writeLegacyMirror) {
+      const enabledIds = Object.entries(policies)
+        .filter(([, p]) => p.enabled)
+        .map(([id]) => id);
+      await storage.update(LEGACY_ENABLED_IDS_KEY, enabledIds);
+    }
+  }
+
+  private readMergedAll(): Record<string, ConnectionMcpPolicy> {
+    const userAll = this.userStorage
+      ? this.readAllRaw(this.userStorage, false)
+      : {};
+    const wsAll = this.readAllRaw(this.workspaceStorage, true);
+    return { ...userAll, ...wsAll };
+  }
+
+  public getScope(connectionId: string): PolicyScope {
+    const cleanId = connectionId.trim();
+    if (!cleanId) return "workspace";
+    const wsAll = this.readAllRaw(this.workspaceStorage, true);
+    if (Object.prototype.hasOwnProperty.call(wsAll, cleanId)) {
+      return "workspace";
+    }
+    if (this.userStorage) {
+      const userAll = this.readAllRaw(this.userStorage, false);
+      if (Object.prototype.hasOwnProperty.call(userAll, cleanId)) {
+        return "user";
+      }
+    }
+    return "workspace";
+  }
+
+  private async updateConnection(
+    connectionId: string,
+    defaultRequireReason: boolean,
+    fallbackEnabled: boolean,
+    updater: (current: ConnectionMcpPolicy) => ConnectionMcpPolicy
+  ): Promise<ConnectionMcpPolicy> {
+    const cleanId = connectionId.trim();
+    const useUser = this.getScope(cleanId) === "user" && Boolean(this.userStorage);
+    const storage = useUser ? this.userStorage! : this.workspaceStorage;
+    const all = this.readAllRaw(storage, !useUser);
+    const current =
+      all[cleanId] ??
+      createDefaultConnectionPolicy(defaultRequireReason, fallbackEnabled);
+    const updated = updater(current);
+    all[cleanId] = updated;
+    await this.writeAll(storage, all, !useUser);
+    return updated;
   }
 
   public getPolicy(
     connectionId: string,
     defaultRequireReason = true
   ): ConnectionMcpPolicy {
-    const all = this.readAllRaw();
+    const all = this.readMergedAll();
     const existing = all[connectionId];
     if (existing) {
       return {
@@ -96,15 +152,48 @@ export class SelectionStore {
   }
 
   public listEnabledIds(): string[] {
-    const all = this.readAllRaw();
+    const all = this.readMergedAll();
     return Object.entries(all)
       .filter(([, policy]) => policy.enabled)
       .map(([id]) => id);
   }
 
   public isEnabled(connectionId: string): boolean {
-    const all = this.readAllRaw();
+    const all = this.readMergedAll();
     return all[connectionId]?.enabled === true;
+  }
+
+  public async setScope(
+    connectionId: string,
+    scope: PolicyScope,
+    defaultRequireReason = true
+  ): Promise<{ scope: PolicyScope; policy: ConnectionMcpPolicy }> {
+    const cleanId = connectionId.trim();
+    const current = this.getPolicy(cleanId, defaultRequireReason);
+    if (!this.userStorage) {
+      return { scope: "workspace", policy: current };
+    }
+
+    const wsAll = this.readAllRaw(this.workspaceStorage, true);
+    const userAll = this.readAllRaw(this.userStorage, false);
+
+    if (scope === "user") {
+      userAll[cleanId] = current;
+      await this.writeAll(this.userStorage, userAll, false);
+      if (Object.prototype.hasOwnProperty.call(wsAll, cleanId)) {
+        delete wsAll[cleanId];
+        await this.writeAll(this.workspaceStorage, wsAll, true);
+      }
+      return { scope: "user", policy: current };
+    }
+
+    wsAll[cleanId] = current;
+    await this.writeAll(this.workspaceStorage, wsAll, true);
+    if (Object.prototype.hasOwnProperty.call(userAll, cleanId)) {
+      delete userAll[cleanId];
+      await this.writeAll(this.userStorage, userAll, false);
+    }
+    return { scope: "workspace", policy: current };
   }
 
   public async setEnabled(
@@ -112,18 +201,16 @@ export class SelectionStore {
     enabled: boolean,
     defaultRequireReason = true
   ): Promise<ConnectionMcpPolicy> {
-    const cleanId = connectionId.trim();
-    const all = this.readAllRaw();
-    const current =
-      all[cleanId] ?? createDefaultConnectionPolicy(defaultRequireReason, false);
-    const updated: ConnectionMcpPolicy = {
-      ...current,
-      enabled,
-      tools: sanitizeToolPolicies(current.tools),
-    };
-    all[cleanId] = updated;
-    await this.writeAll(all);
-    return updated;
+    return this.updateConnection(
+      connectionId,
+      defaultRequireReason,
+      false,
+      (current) => ({
+        ...current,
+        enabled,
+        tools: sanitizeToolPolicies(current.tools),
+      })
+    );
   }
 
   public async setEnabledIds(
@@ -136,21 +223,47 @@ export class SelectionStore {
         .map((id) => id.trim())
         .filter((id) => id.length > 0)
     );
-    const all = this.readAllRaw();
+    const wsAll = this.readAllRaw(this.workspaceStorage, true);
+    const userAll = this.userStorage
+      ? this.readAllRaw(this.userStorage, false)
+      : null;
 
-    for (const [id, policy] of Object.entries(all)) {
-      all[id] = {
+    for (const [id, policy] of Object.entries(wsAll)) {
+      wsAll[id] = {
         ...policy,
         enabled: enabledSet.has(id),
       };
     }
-    for (const id of enabledSet) {
-      if (!all[id]) {
-        all[id] = createDefaultConnectionPolicy(defaultRequireReason, true);
+
+    if (userAll) {
+      let userChanged = false;
+      for (const [id, policy] of Object.entries(userAll)) {
+        if (!Object.prototype.hasOwnProperty.call(wsAll, id)) {
+          const nextEnabled = enabledSet.has(id);
+          if (policy.enabled !== nextEnabled) {
+            userAll[id] = {
+              ...policy,
+              enabled: nextEnabled,
+            };
+            userChanged = true;
+          }
+        }
+      }
+      if (userChanged) {
+        await this.writeAll(this.userStorage!, userAll, false);
       }
     }
 
-    await this.writeAll(all);
+    for (const id of enabledSet) {
+      const inWs = Object.prototype.hasOwnProperty.call(wsAll, id);
+      const inUser =
+        userAll !== null && Object.prototype.hasOwnProperty.call(userAll, id);
+      if (!inWs && !inUser) {
+        wsAll[id] = createDefaultConnectionPolicy(defaultRequireReason, true);
+      }
+    }
+
+    await this.writeAll(this.workspaceStorage, wsAll, true);
     return [...enabledSet];
   }
 
@@ -160,24 +273,28 @@ export class SelectionStore {
     gate: ConnectionToolPolicies[T]["gate"],
     defaultRequireReason = true
   ): Promise<ConnectionMcpPolicy> {
-    const cleanId = connectionId.trim();
-    const all = this.readAllRaw();
-    const current =
-      all[cleanId] ?? createDefaultConnectionPolicy(defaultRequireReason, false);
-    const clampedGate = sanitizeToolGate(tool, gate, current.tools[tool].gate);
-    const updated: ConnectionMcpPolicy = {
-      ...current,
-      tools: {
-        ...current.tools,
-        [tool]: {
-          ...current.tools[tool],
-          gate: clampedGate,
-        },
-      },
-    };
-    all[cleanId] = updated;
-    await this.writeAll(all);
-    return updated;
+    return this.updateConnection(
+      connectionId,
+      defaultRequireReason,
+      false,
+      (current) => {
+        const clampedGate = sanitizeToolGate(
+          tool,
+          gate,
+          current.tools[tool].gate
+        );
+        return {
+          ...current,
+          tools: {
+            ...current.tools,
+            [tool]: {
+              ...current.tools[tool],
+              gate: clampedGate,
+            },
+          },
+        };
+      }
+    );
   }
 
   public async setToolRequireReason<T extends McpToolName>(
@@ -186,23 +303,21 @@ export class SelectionStore {
     requireReason: boolean,
     defaultRequireReason = true
   ): Promise<ConnectionMcpPolicy> {
-    const cleanId = connectionId.trim();
-    const all = this.readAllRaw();
-    const current =
-      all[cleanId] ?? createDefaultConnectionPolicy(defaultRequireReason, false);
-    const updated: ConnectionMcpPolicy = {
-      ...current,
-      tools: {
-        ...current.tools,
-        [tool]: {
-          ...current.tools[tool],
-          requireReason,
+    return this.updateConnection(
+      connectionId,
+      defaultRequireReason,
+      false,
+      (current) => ({
+        ...current,
+        tools: {
+          ...current.tools,
+          [tool]: {
+            ...current.tools[tool],
+            requireReason,
+          },
         },
-      },
-    };
-    all[cleanId] = updated;
-    await this.writeAll(all);
-    return updated;
+      })
+    );
   }
 
   public async setToolRateLimited<T extends McpToolName>(
@@ -211,23 +326,21 @@ export class SelectionStore {
     rateLimited: boolean,
     defaultRequireReason = true
   ): Promise<ConnectionMcpPolicy> {
-    const cleanId = connectionId.trim();
-    const all = this.readAllRaw();
-    const current =
-      all[cleanId] ?? createDefaultConnectionPolicy(defaultRequireReason, false);
-    const updated: ConnectionMcpPolicy = {
-      ...current,
-      tools: {
-        ...current.tools,
-        [tool]: {
-          ...current.tools[tool],
-          rateLimited,
+    return this.updateConnection(
+      connectionId,
+      defaultRequireReason,
+      false,
+      (current) => ({
+        ...current,
+        tools: {
+          ...current.tools,
+          [tool]: {
+            ...current.tools[tool],
+            rateLimited,
+          },
         },
-      },
-    };
-    all[cleanId] = updated;
-    await this.writeAll(all);
-    return updated;
+      })
+    );
   }
 
   public async applyPreset(
@@ -235,41 +348,42 @@ export class SelectionStore {
     presetId: ToolPresetId,
     defaultRequireReason = true
   ): Promise<ConnectionMcpPolicy> {
-    const cleanId = connectionId.trim();
     const preset = TOOL_PRESETS[presetId];
-    const all = this.readAllRaw();
-    const current =
-      all[cleanId] ?? createDefaultConnectionPolicy(defaultRequireReason, true);
-    const updated: ConnectionMcpPolicy = {
-      ...current,
-      tools: {
-        list_tables: { ...current.tools.list_tables, gate: preset.gates.list_tables },
-        describe_table: {
-          ...current.tools.describe_table,
-          gate: preset.gates.describe_table,
+    return this.updateConnection(
+      connectionId,
+      defaultRequireReason,
+      true,
+      (current) => ({
+        ...current,
+        tools: {
+          list_tables: {
+            ...current.tools.list_tables,
+            gate: preset.gates.list_tables,
+          },
+          describe_table: {
+            ...current.tools.describe_table,
+            gate: preset.gates.describe_table,
+          },
+          explain_query: {
+            ...current.tools.explain_query,
+            gate: preset.gates.explain_query,
+          },
+          run_query: { ...current.tools.run_query, gate: preset.gates.run_query },
+          export_query: {
+            ...current.tools.export_query,
+            gate: preset.gates.export_query,
+          },
+          execute_write: {
+            ...current.tools.execute_write,
+            gate: preset.gates.execute_write,
+          },
+          execute_script: {
+            ...current.tools.execute_script,
+            gate: preset.gates.execute_script,
+          },
         },
-        explain_query: {
-          ...current.tools.explain_query,
-          gate: preset.gates.explain_query,
-        },
-        run_query: { ...current.tools.run_query, gate: preset.gates.run_query },
-        export_query: {
-          ...current.tools.export_query,
-          gate: preset.gates.export_query,
-        },
-        execute_write: {
-          ...current.tools.execute_write,
-          gate: preset.gates.execute_write,
-        },
-        execute_script: {
-          ...current.tools.execute_script,
-          gate: preset.gates.execute_script,
-        },
-      },
-    };
-    all[cleanId] = updated;
-    await this.writeAll(all);
-    return updated;
+      })
+    );
   }
 
   public async setDbSkill(
@@ -278,22 +392,20 @@ export class SelectionStore {
     dbSkillTable: string,
     defaultRequireReason = true
   ): Promise<ConnectionMcpPolicy> {
-    const cleanId = connectionId.trim();
-    const all = this.readAllRaw();
-    const current =
-      all[cleanId] ?? createDefaultConnectionPolicy(defaultRequireReason, false);
-    const updated: ConnectionMcpPolicy = {
-      ...current,
-      loadDbSkill: loadDbSkill === true,
-      dbSkillTable: dbSkillTable.trim(),
-    };
-    all[cleanId] = updated;
-    await this.writeAll(all);
-    return updated;
+    return this.updateConnection(
+      connectionId,
+      defaultRequireReason,
+      false,
+      (current) => ({
+        ...current,
+        loadDbSkill: loadDbSkill === true,
+        dbSkillTable: dbSkillTable.trim(),
+      })
+    );
   }
 
   public async pruneUnknownIds(knownIds: ReadonlySet<string>): Promise<string[]> {
-    const all = this.readAllRaw();
+    const all = this.readAllRaw(this.workspaceStorage, true);
     let changed = false;
     for (const id of Object.keys(all)) {
       if (!knownIds.has(id)) {
@@ -302,10 +414,8 @@ export class SelectionStore {
       }
     }
     if (changed) {
-      await this.writeAll(all);
+      await this.writeAll(this.workspaceStorage, all, true);
     }
-    return Object.entries(all)
-      .filter(([, policy]) => policy.enabled)
-      .map(([id]) => id);
+    return this.listEnabledIds().filter((id) => knownIds.has(id));
   }
 }

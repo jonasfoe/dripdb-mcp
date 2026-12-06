@@ -160,6 +160,72 @@ test("SelectionStore manages per-connection policies, presets, legacy migration,
   assert.deepEqual(store.listEnabledIds(), ["c2"]);
 });
 
+test("SelectionStore supports per-connection workspace vs user policy scope", async () => {
+  const createMemento = () => {
+    const map = new Map();
+    return {
+      map,
+      get(key, fallback) {
+        return map.has(key) ? map.get(key) : fallback;
+      },
+      async update(key, value) {
+        map.set(key, value);
+      },
+    };
+  };
+
+  const ws1 = createMemento();
+  const ws2 = createMemento();
+  const user = createMemento();
+
+  const store1 = new SelectionStore(ws1, user);
+  assert.equal(store1.getScope("db-1"), "workspace");
+
+  await store1.setEnabled("db-1", true, true);
+  await store1.setToolPolicy("db-1", "run_query", "review_results");
+  await store1.setDbSkill("db-1", true, "app._skill");
+
+  // Fresh workspace does not inherit workspace-scoped connections
+  const freshBefore = new SelectionStore(ws2, user);
+  assert.equal(freshBefore.isEnabled("db-1"), false);
+
+  // Move db-1 to User scope -> moves out of ws1 into user and propagates to fresh workspace
+  const moved = await store1.setScope("db-1", "user", true);
+  assert.equal(moved.scope, "user");
+  assert.equal(store1.getScope("db-1"), "user");
+  assert.equal(ws1.map.get("dripdbMcp.connectionPolicies.v1")["db-1"], undefined);
+
+  const freshAfter = new SelectionStore(ws2, user);
+  assert.equal(freshAfter.getScope("db-1"), "user");
+  assert.equal(freshAfter.isEnabled("db-1"), true);
+  assert.equal(freshAfter.getPolicy("db-1").tools.run_query.gate, "review_results");
+  assert.equal(freshAfter.getPolicy("db-1").dbSkillTable, "app._skill");
+
+  // Mutations on a user-scoped connection stay in userStorage without creating a workspace shadow
+  await store1.setToolRequireReason("db-1", "run_query", false);
+  assert.equal(ws1.map.get("dripdbMcp.connectionPolicies.v1")["db-1"], undefined);
+  assert.equal(freshAfter.getPolicy("db-1").tools.run_query.requireReason, false);
+
+  // setEnabledIds preserves user scope when toggling user-scoped connections
+  await store1.setEnabledIds(["db-1"]);
+  assert.equal(store1.getScope("db-1"), "user");
+  assert.equal(store1.isEnabled("db-1"), true);
+
+  await store1.setEnabledIds([]);
+  assert.equal(store1.getScope("db-1"), "user");
+  assert.equal(store1.isEnabled("db-1"), false);
+
+  await store1.setEnabled("db-1", true);
+  assert.equal(freshAfter.isEnabled("db-1"), true);
+
+  // Moving back to workspace scope removes it from userStorage
+  await store1.setScope("db-1", "workspace", true);
+  assert.equal(store1.getScope("db-1"), "workspace");
+  assert.equal(user.map.get("dripdbMcp.connectionPolicies.v1")["db-1"], undefined);
+  assert.equal(freshAfter.isEnabled("db-1"), false);
+  assert.equal(store1.isEnabled("db-1"), true);
+});
+
 test("policy clamping forbids review_results and confirm_and_review for export_query, execute_write, and execute_script", () => {
   assert.equal(DEFAULT_TOOL_POLICIES.execute_write.gate, "off");
   assert.equal(DEFAULT_TOOL_POLICIES.execute_script.gate, "off");

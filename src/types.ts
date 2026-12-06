@@ -4,6 +4,8 @@ export type SslMode = "require" | "pin-cert" | "disable" | "skip-verify";
 
 export type ExportFormat = "csv" | "tsv" | "parquet";
 
+export type PolicyScope = "workspace" | "user";
+
 export type McpToolName =
   | "list_tables"
   | "describe_table"
