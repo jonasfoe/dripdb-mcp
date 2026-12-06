@@ -2,10 +2,10 @@
   <img src="images/icon.png" alt="DripDB MCP logo" width="80" />
   <h1>DripDB MCP — MySQL, MariaDB &amp; PostgreSQL MCP Server (<code>dripgrep.dripdb-mcp</code>)</h1>
   <p>
-    Expose saved <a href="https://github.com/jonasfoe/dripgrep-vscode-db">DripDB</a> MySQL, MariaDB, and PostgreSQL connections to VS Code Copilot &amp; MCP agents — read-only by default, per-tool approval gates, and typed Parquet exports.
+    Expose saved <a href="https://github.com/jonasfoe/dripgrep-vscode-db">DripDB</a> MySQL, MariaDB, and PostgreSQL connections to VS Code Copilot &amp; MCP agents — engineered with principled defense-in-depth for controlled team and enterprise roll-outs.
   </p>
   <p>
-    <strong>Secure &amp; zero-dependency by design:</strong> pure JS + lazy WASM with no Python, Docker, or external DB binaries, no telemetry, passwords stay in VS Code <code>SecretStorage</code> (never in <code>mcp.json</code>), and every connection &amp; tool has granular per-tool approval gates.
+    <strong>Secure &amp; zero-dependency by design:</strong> passwords stay in VS Code <code>SecretStorage</code> (never in <code>mcp.json</code> or child <code>env</code>), database-side read-only and non-multistatement locks back local guardrails, every connection and tool has hard approval/review gates, and pure JS + lazy worker-thread Parquet WASM runs without Python, Docker, or native DB drivers.
   </p>
   <p>
     <a href="#tools--guardrails"><img src="https://img.shields.io/badge/MySQL_%2F_MariaDB-4479A1?style=flat-square" alt="MySQL and MariaDB" /></a>
@@ -18,11 +18,10 @@
   </p>
 </div>
 
-<!-- Placeholder hero screenshot; replace images/screenshot_dripdb_mcp.png in-place with a final cropped showcase capture if desired -->
 <p align="center">
   <img src="images/screenshot_dripdb_mcp.png" alt="DripDB MCP Server Configuration panel in VS Code" width="860" />
   <br />
-  <sub><em><strong>DripDB MCP — Server Configuration</strong> panel showing per-connection opt-in, presets, human-only connection test, per-tool elicitation gates, <code>Require Reason</code> &amp; <code>Rate Limited</code> toggles, and DB-stored init skills.</em></sub>
+  <sub><em><strong>DripDB MCP — Server Configuration</strong> panel showing per-connection opt-in, Workspace/User policy scope, presets, human-only connection test, granular per-tool gates (<code>Review results</code>, <code>Require Reason</code>, <code>Rate Limited</code>), and expandable <strong>Limits &amp; Context</strong> (per-connection load/export caps, DB-stored init skills, and user notes).</em></sub>
 </p>
 
 ## Why DripDB MCP?
@@ -66,12 +65,28 @@ DripDB (SecretStorage)
                                                            └─ execute_write / execute_script (opt-in, defaultApprove: false)
 ```
 
-### Guardrails & Recommended Copilot Sandbox
+## Structural Guarantees & Defense-in-Depth
 
-- **DB-layer read-only enforcement:** Prefer a dedicated `SELECT`-only database account for read-only workflows. Read queries enforce `multipleStatements: false`, `SET SESSION transaction_read_only = 1` + `START TRANSACTION READ ONLY` (MySQL/MariaDB), and `BEGIN TRANSACTION READ ONLY` (PostgreSQL).
-- **Timeouts & cancellation:** Enforces `max_execution_time` (MySQL), `max_statement_time` (MariaDB), and `statement_timeout` (PostgreSQL), backed by client-side `KILL QUERY` / `pg_cancel_backend` on a spare pool connection.
-- **Per-connection rate, concurrency & export limits:** `maxConcurrentQueries`, `maxQueriesPerMinute` (`0` = unlimited), `queryTimeoutMs`, `maxExportRows` (`0` = unlimited), and `maxExportMb` (`0` = unlimited) can all be overridden per exposed connection (inside **Limits & Context**), with per-tool rate-limit checkboxes so schema/explain calls don't burn query budget by default.
-- **Copilot sandbox + hooks:** Keep Copilot's MCP sandbox enabled in User `settings.json` — it isolates third-party stdio MCPs while DripDB MCP serves over Extension-Host loopback HTTP so DB passwords stay out of the sandbox. Optionally pair with a Copilot `preToolUse` hook (`.github/hooks/*.json` or `~/.copilot/hooks/*.json`) for client-side SQL filtering:
+DripDB MCP is designed for **controlled, auditable AI adoption** across shared and enterprise environments. Rather than relying solely on prompt instructions or client-side regex checks, it layers database-protocol enforcement, host/credential isolation, and server-side MCP governance:
+
+### 1. Database & Driver Wire-Protocol Guarantees *(Enforced by DB Engine & Driver)*
+
+- **No stacked-query injection (`multipleStatements: false` + single-statement lexer):** MySQL/MariaDB pooled connections keep `multipleStatements: false` enabled at the wire/driver level, reinforced on both MySQL/MariaDB and PostgreSQL by comment- and quote-aware single-statement verification (including dollar-quoted PostgreSQL blocks) across all read tools and `execute_write`. The only multi-statement tool (`execute_script`) is `Off` by default, omitted from all presets, gated behind `defaultApprove: false`, and runs on an isolated connection outside the read-only pool (or discarded PostgreSQL session).
+- **Server-enforced `READ ONLY` sessions & transactions:** `list_tables`, `describe_table`, `explain_query`, `run_query`, and `export_query` execute exclusively inside database-enforced read-only sessions (`SET SESSION transaction_read_only = 1` + `START TRANSACTION READ ONLY` on MySQL/MariaDB; `BEGIN TRANSACTION READ ONLY` on PostgreSQL) — best paired with a least-privilege `SELECT`-only database account for hard identity-level separation.
+- **Engine timeouts & out-of-band cancellation:** Enforces server-side statement timeouts (`max_execution_time` on MySQL, `max_statement_time` on MariaDB, `statement_timeout` on PostgreSQL) paired with out-of-band `KILL QUERY` / `pg_cancel_backend` cancellation on a spare pool connection (while keeping manual human `elicitInput` review prompts exempt from DB execution timeouts).
+
+### 2. Host, Credential & Sandbox Isolation *(Enforced by Extension Host & OS Boundaries)*
+
+- **Credentials never leave Extension Host RAM:** Reuses **[DripDB](https://github.com/jonasfoe/dripgrep-vscode-db)**'s `SecretStorage` store via push-only trusted handoff (`dripgrepDb.trustedCredentialExtensions`) into an Extension-Host loopback server (`McpHttpServerDefinition` on `127.0.0.1` with persistent per-workspace port, `SecretStorage`-persisted 256-bit Bearer tokens verified via constant-time `timingSafeEqual`, strict `Host` validation, and `Origin` rejection). Passwords never enter `mcp.json`, child `env`, or `argv`.
+- **Fail-secure TLS & certificate pinning:** Enforces CA + hostname identity verification (`require`, TLS 1.2+) by default and supports pre-auth SHA-256 certificate pinning (`pin-cert`) forwarded from DripDB before credentials are transmitted.
+- **Sandbox-preserving drop-box for `export_query`:** Exports are strictly confined to flat basenames inside the dedicated drop directory (`dripdbMcp.exportDirectory`, default `.dripdb-exports`; workspace root `"."`, ancestors, filesystem roots, subdirectories, and symlinks are disallowed). Even under full `Allow` autopilot, `export_query` cannot plant files into arbitrary project trees (`migrations/`, `.vscode/`, `.github/`); when `chat.agent.sandbox.mcpServers: true` is enabled, the agent's own OS write sandbox governs any moves out of the drop-box into the workspace.
+- **Isolated Parquet worker & encrypted review staging:** Parquet encoding (`apache-arrow` + `parquet-wasm`) runs in an isolated Node `worker_threads` worker (`env: {}`, zero DB credentials). Review-gated exports (`review_results` / `confirm_and_review`) buffer in RAM up to `dripdbMcp.exportStageRamMb` (streamed directly through a `FileHandle` on approval without a 2× RAM spike) and spill larger exports to same-filesystem `4 MiB` AES-256-GCM encrypted staging files with detached RAM auth tags, symlink/size tamper detection, and automatic cleanup on decline.
+
+### 3. MCP Protocol & Controlled Roll-Out Controls
+
+- **Fail-closed server-side gates (`elicitInput`) & opt-in exposure:** Zero connections or write tools are exposed without explicit opt-in. `confirm_before`, `review_results`, and `confirm_and_review` fail closed if the MCP client lacks elicitation support, and write/script tools default to `defaultApprove: false` with accurate MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`).
+- **Rate, concurrency & volume budgets:** Default-low rate limits (`maxQueriesPerMinute` default `5`, per-tool rate-limit toggle so schema/explain discovery doesn't consume query budget), `maxConcurrentQueries`, `maxPreviewRows`, `maxPayloadBytes`, `maxExportRows`, and `maxExportMb` are enforced server-side and overridable per connection.
+- **Central DB-hosted governance & local hooks:** Server owners can publish schema hints, tenant rules, and data-use policies directly from the database (`_dripdb_mcp_skill`), supplemented per connection by Workspace/User notes, dynamic gate-aware `instructions`, and optional Copilot `preToolUse` hooks (`.github/hooks/*.json` or `~/.copilot/hooks/*.json`):
   ```json
   {
     "chat.agent.sandbox.mcpServers": true
