@@ -233,3 +233,48 @@ test("WorkerParquetExporter abort terminates cleanly and removes partial output"
   assert.equal(fs.existsSync(outPath), false);
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test("WorkerParquetExporter staged mode stages until commit and removes staging artifacts on abort", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dripdb-mcp-pq-staged-"));
+  const approvedPath = path.join(tmpDir, "approved.parquet");
+  const declinedPath = path.join(tmpDir, "declined.parquet");
+
+  const stagedApproved = createRowExporter(
+    "parquet",
+    approvedPath,
+    [
+      { name: "id", sourceType: "INT", logicalType: "int32" },
+      { name: "code", sourceType: "VARCHAR", logicalType: "utf8" },
+    ],
+    { staged: true, overwrite: false }
+  );
+  await stagedApproved.writeRow([1, "007"]);
+  await stagedApproved.writeRow([2, "008"]);
+  await stagedApproved.finish();
+
+  assert.equal(fs.existsSync(approvedPath), false);
+  assert.equal(stagedApproved.getFileSizeBytes() > 0, true);
+
+  await stagedApproved.commit();
+  assert.equal(fs.existsSync(approvedPath), true);
+  const table = readParquetFile(approvedPath);
+  assert.equal(table.numRows, 2);
+  assert.equal(table.getChild("code").get(1), "008");
+
+  const stagedDeclined = createRowExporter(
+    "parquet",
+    declinedPath,
+    [{ name: "id", sourceType: "INT", logicalType: "int32" }],
+    { staged: true, overwrite: false }
+  );
+  await stagedDeclined.writeRow([42]);
+  await stagedDeclined.finish();
+  assert.equal(fs.existsSync(declinedPath), false);
+  await stagedDeclined.abort();
+
+  assert.equal(fs.existsSync(declinedPath), false);
+  const leftovers = fs.readdirSync(tmpDir).filter((f) => f.includes(".enc"));
+  assert.deepEqual(leftovers, []);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

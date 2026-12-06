@@ -8,6 +8,18 @@ import type {
   TableSummary,
   WriteResult,
 } from "../../types";
+import type { RowExporter } from "../exporters/types";
+
+export interface StagedExportHandle {
+  commit(): Promise<number | undefined>;
+  abort(): Promise<void>;
+}
+
+export interface ExportQueryOptions {
+  staged?: boolean;
+  overwrite?: boolean;
+  onStaged?: (handle: StagedExportHandle) => void;
+}
 
 export interface DbAdapter {
   getServerInfo?(signal?: AbortSignal): Promise<ServerBackendInfo | null>;
@@ -28,7 +40,8 @@ export interface DbAdapter {
     format: ExportFormat,
     outputPath: string,
     maxRows: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: ExportQueryOptions
   ): Promise<ExportResult>;
   executeWrite(
     sql: string,
@@ -37,6 +50,18 @@ export interface DbAdapter {
   ): Promise<WriteResult>;
   executeScript(sql: string, signal?: AbortSignal): Promise<ScriptResult>;
   close(): Promise<void>;
+}
+
+export function createStagedExportHandle(
+  exporter: RowExporter
+): StagedExportHandle {
+  return {
+    commit: async () => {
+      await exporter.commit?.();
+      return exporter.getFileSizeBytes?.();
+    },
+    abort: () => exporter.abort(),
+  };
 }
 
 export function resolveEffectiveExportRowCap(

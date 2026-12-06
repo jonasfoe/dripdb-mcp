@@ -22,9 +22,15 @@ export interface ExportColumnMeta {
 export interface RowExporter {
   writeRow(row: unknown[]): Promise<void>;
   finish(): Promise<void>;
+  commit?(): Promise<void>;
   abort(): Promise<void>;
+  getFileSizeBytes?(): number | undefined;
 }
 
 export interface ExporterOptions {
   batchSize?: number;
+  staged?: boolean;
+  overwrite?: boolean;
+  ramThresholdBytes?: number;
+  chunkBytes?: number;
 }

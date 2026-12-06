@@ -45,6 +45,7 @@ export {
   requestUserConfirmation,
 } from "./server/elicitation";
 export {
+  assertExportTargetAvailable,
   assertSingleSqlStatement,
   ConcurrencyLimiter,
   estimateRowBytes,
@@ -72,6 +73,12 @@ export {
   PostgresAdapter,
 } from "./server/db/postgresAdapter";
 export { createRowExporter } from "./server/exporters";
+export {
+  DEFAULT_STAGE_CHUNK_BYTES,
+  DEFAULT_STAGE_RAM_THRESHOLD_BYTES,
+  StagedFileSink,
+  sweepStaleStagingFiles,
+} from "./server/exporters/stagedFileSink";
 export { DripDbMcpHttpHost } from "./server/httpHost";
 export { WorkerParquetExporter } from "./server/exporters/workerParquetExporter";
 export {

@@ -8,6 +8,7 @@ import {
   parseDecimalToInt128Words,
   parseTimestampToMicros,
 } from "./decimal";
+import { StagedFileSink } from "./stagedFileSink";
 import type { ExportColumnMeta, ExporterOptions, RowExporter } from "./types";
 
 const DEFAULT_BATCH_SIZE = 50_000;
@@ -153,15 +154,21 @@ export class ParquetExporter implements RowExporter {
     null;
   private pipePromise: Promise<void> | null = null;
   private pipeError: unknown = null;
-  private fileStream: fs.WriteStream | null = null;
+  private fileStream: Writable | null = null;
+  private sink: StagedFileSink | null = null;
   private wroteAnyBatch = false;
   private finished = false;
+  private committed = false;
+  private aborted = false;
+  private bytesWritten = 0;
+  private readonly opts: ExporterOptions;
 
   constructor(
     private readonly outputPath: string,
     private readonly columns: ExportColumnMeta[],
     opts: ExporterOptions = {}
   ) {
+    this.opts = opts;
     this.batchSize = Math.max(1, opts.batchSize ?? DEFAULT_BATCH_SIZE);
     const fields = columns.map(
       (col) => new arrow.Field(col.name, toArrowDataType(col), col.nullable !== false)
@@ -182,7 +189,19 @@ export class ParquetExporter implements RowExporter {
       .setCompression(parquetWasm.Compression.ZSTD)
       .build();
 
-    const fileStream = fs.createWriteStream(this.outputPath);
+    let fileStream: Writable;
+    if (this.opts.staged) {
+      this.sink = new StagedFileSink(this.outputPath, {
+        overwrite: this.opts.overwrite,
+        ramThresholdBytes: this.opts.ramThresholdBytes,
+        chunkBytes: this.opts.chunkBytes,
+      });
+      fileStream = this.sink.writable;
+    } else {
+      fileStream = fs.createWriteStream(this.outputPath, {
+        flags: this.opts.overwrite ? "w" : "wx",
+      });
+    }
     this.fileStream = fileStream;
     const webDest = Writable.toWeb(fileStream) as WritableStream<Uint8Array>;
 
@@ -243,16 +262,60 @@ export class ParquetExporter implements RowExporter {
         .setCompression(parquetWasm.Compression.ZSTD)
         .build();
       const parquetBytes = parquetWasm.writeParquet(wasmTable, props);
-      await fs.promises.writeFile(this.outputPath, parquetBytes);
+      this.bytesWritten = parquetBytes.byteLength;
+      if (this.opts.staged) {
+        const sink = new StagedFileSink(this.outputPath, {
+          overwrite: this.opts.overwrite,
+          ramThresholdBytes: this.opts.ramThresholdBytes,
+          chunkBytes: this.opts.chunkBytes,
+        });
+        this.sink = sink;
+        await new Promise<void>((resolve, reject) => {
+          sink.writable.once("error", (err) =>
+            reject(err instanceof Error ? err : new Error(String(err)))
+          );
+          sink.writable.end(Buffer.from(parquetBytes), () => resolve());
+        });
+        const { totalBytes } = await sink.finishStaging();
+        this.bytesWritten = totalBytes;
+      } else {
+        await fs.promises.writeFile(this.outputPath, parquetBytes, {
+          flag: this.opts.overwrite ? "w" : "wx",
+        });
+      }
       return;
     }
 
     this.batchController?.close();
     await this.pipePromise;
+    if (this.sink) {
+      const { totalBytes } = await this.sink.finishStaging();
+      this.bytesWritten = totalBytes;
+    } else {
+      const st = await fs.promises.stat(this.outputPath).catch(() => null);
+      if (st) {
+        this.bytesWritten = st.size;
+      }
+    }
+  }
+
+  public async commit(): Promise<void> {
+    if (this.committed || this.aborted) return;
+    if (!this.sink) {
+      this.committed = true;
+      return;
+    }
+    this.bytesWritten = await this.sink.commit();
+    this.committed = true;
+  }
+
+  public getFileSizeBytes(): number | undefined {
+    return this.sink ? this.sink.stagedBytes : this.bytesWritten;
   }
 
   public async abort(): Promise<void> {
-    if (this.finished) return;
+    if (this.aborted || this.committed) return;
+    this.aborted = true;
     this.finished = true;
     this.buffer = [];
     try {
@@ -262,6 +325,10 @@ export class ParquetExporter implements RowExporter {
     }
     this.fileStream?.destroy();
     await this.pipePromise?.catch(() => {});
+    if (this.sink) {
+      await this.sink.abort();
+      return;
+    }
     await fs.promises.rm(this.outputPath, { force: true }).catch(() => {});
   }
 }
@@ -290,12 +357,14 @@ interface ParquetWorkerInitData {
 type ParquetWorkerMessage =
   | { type: "rows"; id: number; rows: unknown[][] }
   | { type: "finish"; id: number }
+  | { type: "commit"; id: number }
   | { type: "abort"; id: number };
 
 if (!isMainThread && parentPort) {
   const init = workerData as ParquetWorkerInitData | undefined;
   if (init?.mode === "dripdb-parquet-worker") {
     const port = parentPort;
+    const staged = init.opts?.staged === true;
     const exporter = createParquetExporter(
       init.outputPath,
       init.columns,
@@ -313,7 +382,21 @@ if (!isMainThread && parentPort) {
             port.postMessage({ type: "ack", id: msg.id });
           } else if (msg.type === "finish") {
             await exporter.finish();
-            port.postMessage({ type: "ack", id: msg.id });
+            port.postMessage({
+              type: "ack",
+              id: msg.id,
+              fileSizeBytes: exporter.getFileSizeBytes?.(),
+            });
+            if (!staged) {
+              port.close();
+            }
+          } else if (msg.type === "commit") {
+            await exporter.commit?.();
+            port.postMessage({
+              type: "ack",
+              id: msg.id,
+              fileSizeBytes: exporter.getFileSizeBytes?.(),
+            });
             port.close();
           } else if (msg.type === "abort") {
             await exporter.abort();
@@ -323,7 +406,12 @@ if (!isMainThread && parentPort) {
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           port.postMessage({ type: "error", id: msg.id, message });
-          if (msg.type === "finish" || msg.type === "abort") {
+          if (
+            msg.type === "finish" ||
+            msg.type === "commit" ||
+            msg.type === "abort"
+          ) {
+            await exporter.abort().catch(() => {});
             port.close();
           }
         }

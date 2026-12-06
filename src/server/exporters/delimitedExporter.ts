@@ -1,29 +1,54 @@
 import * as fs from "fs";
+import type { Writable } from "stream";
 import { formatDelimitedRow } from "../db/adapter";
-import type { ExportColumnMeta, RowExporter } from "./types";
+import { StagedFileSink } from "./stagedFileSink";
+import type {
+  ExportColumnMeta,
+  ExporterOptions,
+  RowExporter,
+} from "./types";
 
 export class DelimitedExporter implements RowExporter {
-  private readonly stream: fs.WriteStream;
-  private finished = false;
+  private readonly stream: Writable;
+  private readonly sink: StagedFileSink | null;
+  private streamEnded = false;
+  private committed = false;
+  private aborted = false;
+  private bytesWritten = 0;
   private streamError: Error | null = null;
 
   constructor(
     private readonly outputPath: string,
     columns: ExportColumnMeta[],
-    private readonly delimiter: "," | "\t"
+    private readonly delimiter: "," | "\t",
+    opts?: ExporterOptions
   ) {
-    this.stream = fs.createWriteStream(outputPath, { encoding: "utf8" });
+    if (opts?.staged) {
+      this.sink = new StagedFileSink(outputPath, {
+        overwrite: opts.overwrite,
+        ramThresholdBytes: opts.ramThresholdBytes,
+        chunkBytes: opts.chunkBytes,
+      });
+      this.stream = this.sink.writable;
+    } else {
+      this.sink = null;
+      this.stream = fs.createWriteStream(outputPath, {
+        encoding: "utf8",
+        flags: opts?.overwrite ? "w" : "wx",
+      });
+    }
+
     this.stream.on("error", (err) => {
       this.streamError = err instanceof Error ? err : new Error(String(err));
     });
 
     if (columns.length > 0) {
-      this.stream.write(
-        formatDelimitedRow(
-          columns.map((c) => c.name),
-          this.delimiter
-        )
+      const header = formatDelimitedRow(
+        columns.map((c) => c.name),
+        this.delimiter
       );
+      this.bytesWritten += Buffer.byteLength(header, "utf8");
+      this.stream.write(header, "utf8");
     }
   }
 
@@ -32,7 +57,8 @@ export class DelimitedExporter implements RowExporter {
       throw this.streamError;
     }
     const line = formatDelimitedRow(row, this.delimiter);
-    if (!this.stream.write(line)) {
+    this.bytesWritten += Buffer.byteLength(line, "utf8");
+    if (!this.stream.write(line, "utf8")) {
       await new Promise<void>((resolve, reject) => {
         const onDrain = () => {
           cleanup();
@@ -53,8 +79,8 @@ export class DelimitedExporter implements RowExporter {
   }
 
   public async finish(): Promise<void> {
-    if (this.finished) return;
-    this.finished = true;
+    if (this.streamEnded) return;
+    this.streamEnded = true;
     if (this.streamError) {
       throw this.streamError;
     }
@@ -64,12 +90,37 @@ export class DelimitedExporter implements RowExporter {
       );
       this.stream.end(() => resolve());
     });
+    if (this.sink) {
+      const { totalBytes } = await this.sink.finishStaging();
+      this.bytesWritten = totalBytes;
+    }
+  }
+
+  public async commit(): Promise<void> {
+    if (this.committed || this.aborted) return;
+    if (!this.sink) {
+      this.committed = true;
+      return;
+    }
+    this.bytesWritten = await this.sink.commit();
+    this.committed = true;
+  }
+
+  public getFileSizeBytes(): number | undefined {
+    return this.bytesWritten;
   }
 
   public async abort(): Promise<void> {
-    if (this.finished) return;
-    this.finished = true;
-    this.stream.destroy();
+    if (this.aborted || this.committed) return;
+    this.aborted = true;
+    if (!this.streamEnded) {
+      this.streamEnded = true;
+      this.stream.destroy();
+    }
+    if (this.sink) {
+      await this.sink.abort();
+      return;
+    }
     await fs.promises.rm(this.outputPath, { force: true }).catch(() => {});
   }
 }

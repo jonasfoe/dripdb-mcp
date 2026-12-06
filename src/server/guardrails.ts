@@ -140,6 +140,40 @@ export function resolveExportPath(
   return path.join(parentReal, path.basename(candidate));
 }
 
+/**
+ * Verify upfront (before running SQL) that `filePath` (and any sidecar target)
+ * is safe to create/write: refuse symlinks and directories always, and refuse
+ * existing files unless `overwrite` is true.
+ */
+export function assertExportTargetAvailable(
+  filePath: string,
+  overwrite: boolean
+): void {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return;
+    }
+    throw err;
+  }
+  const label = path.basename(filePath);
+  if (stat.isSymbolicLink()) {
+    throw new Error(
+      `Refusing to overwrite a symlink inside the export directory: "${label}".`
+    );
+  }
+  if (stat.isDirectory()) {
+    throw new Error(`Export destination "${label}" is a directory.`);
+  }
+  if (!overwrite) {
+    throw new Error(
+      `Export destination "${label}" already exists (pass overwrite: true to replace it).`
+    );
+  }
+}
+
 export function estimateRowBytes(row: unknown[]): number {
   let total = 0;
   for (const val of row) {

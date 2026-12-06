@@ -1,7 +1,9 @@
+import * as fs from "fs";
+import * as path from "path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { McpServerConfig, ServerBackendInfo } from "../types";
-import type { DbAdapter } from "./db/adapter";
+import type { DbAdapter, StagedExportHandle } from "./db/adapter";
 import {
   buildConnectionSkillResourceMarkdown,
   buildServerInstructions,
@@ -12,11 +14,35 @@ import {
   formatBeforeExecutionMessage,
   formatResultReviewMessage,
 } from "./elicitation";
+import { sweepStaleStagingFiles } from "./exporters/stagedFileSink";
 import {
+  assertExportTargetAvailable,
   ConcurrencyLimiter,
   resolveExportPath,
   TokenBucketRateLimiter,
 } from "./guardrails";
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+async function writeSqlSidecar(
+  sqlFilePath: string,
+  sql: string,
+  overwrite: boolean
+): Promise<void> {
+  assertExportTargetAvailable(sqlFilePath, overwrite);
+  const content = `${sql.trimEnd()}\n`;
+  await fs.promises.writeFile(sqlFilePath, content, {
+    encoding: "utf8",
+    flag: overwrite ? "w" : "wx",
+  });
+}
 
 function formatErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -440,7 +466,7 @@ export function createDripDbMcpServer(
       {
         title: "Export Query Results to Workspace File",
         description:
-          `Stream a read-only SQL query directly into "${config.exportDir}" and return only the output path, schema, row count, and a 5-row sample. Use only when a task genuinely calls for a local file export (not to bypass run_query row caps). Supports 'csv' (default), 'tsv', and 'parquet' (a good option when already working in a compatible local pipeline such as DuckDB, Polars, Arrow-capable Python/R, or DripView).`,
+          `Stream a read-only SQL query directly into "${config.exportDir}" and return only the output path, schema, row count, and a 5-row sample. Use only when a task genuinely calls for a local file export (not to bypass run_query row caps). Supports 'csv' (default), 'tsv', and 'parquet' (a good option when already working in a compatible local pipeline such as DuckDB, Polars, Arrow-capable Python/R, or DripView). Refuses to overwrite existing files by default unless overwrite=true; set write_sql=true to also save the executed SQL to <outputPath>.sql.`,
         inputSchema: {
           sql: z.string().min(1).describe("Read-only SQL query to export."),
           filename: z
@@ -451,6 +477,14 @@ export function createDripDbMcpServer(
             .enum(["csv", "tsv", "parquet"])
             .default("csv")
             .describe("Output format: 'csv' (default), 'tsv', or 'parquet'."),
+          overwrite: z
+            .boolean()
+            .default(false)
+            .describe("Overwrite existing destination file (and .sql sidecar if write_sql=true). Defaults to false."),
+          write_sql: z
+            .boolean()
+            .default(false)
+            .describe("Write the executed SQL statement to <outputPath>.sql alongside the export."),
           max_rows: exportMaxRowsSchema,
           reason: buildReasonSchema(exportPolicy.requireReason),
         },
@@ -461,9 +495,19 @@ export function createDripDbMcpServer(
           openWorldHint: false,
         },
       },
-      async ({ sql, filename, format, max_rows, reason }, extra) => {
+      async (
+        { sql, filename, format, overwrite, write_sql, max_rows, reason },
+        extra
+      ) => {
         try {
           const outputPath = resolveExportPath(config.exportDir, filename, format);
+          const sqlFilePath = write_sql ? `${outputPath}.sql` : undefined;
+          assertExportTargetAvailable(outputPath, overwrite);
+          if (sqlFilePath) {
+            assertExportTargetAvailable(sqlFilePath, overwrite);
+          }
+          await sweepStaleStagingFiles(path.dirname(outputPath));
+
           const limit = max_rows ?? config.maxExportRows;
           const detailLines = [
             `Format: ${format}`,
@@ -474,7 +518,18 @@ export function createDripDbMcpServer(
             const maxMb = Math.round((config.maxExportBytes / (1024 * 1024)) * 10) / 10;
             detailLines.push(`Max size: ${maxMb} MB`);
           }
-          // export_query strictly permits only off | allow | confirm_before (never post-execution review).
+          if (overwrite) {
+            detailLines.push("Overwrite: true");
+          }
+          if (sqlFilePath) {
+            detailLines.push(`SQL sidecar: ${sqlFilePath}`);
+          }
+
+          const isReviewGated =
+            exportPolicy.gate === "review_results" ||
+            exportPolicy.gate === "confirm_and_review";
+          let stagedHandle: StagedExportHandle | null = null;
+
           const outcome = await executeWithPolicy({
             client: server.server,
             toolName: "export_query",
@@ -488,11 +543,82 @@ export function createDripDbMcpServer(
               detailLines,
               sql,
             }),
-            execute: () =>
-              runGuarded(extra.signal, exportPolicy.rateLimited, () =>
-                adapter.exportQuery(sql, format, outputPath, limit, extra.signal)
-              ),
-            formatReviewMessage: () => "",
+            execute: async () => {
+              const res = await runGuarded(
+                extra.signal,
+                exportPolicy.rateLimited,
+                () =>
+                  adapter.exportQuery(
+                    sql,
+                    format,
+                    outputPath,
+                    limit,
+                    extra.signal,
+                    {
+                      staged: isReviewGated,
+                      overwrite,
+                      onStaged: (handle) => {
+                        stagedHandle = handle;
+                      },
+                    }
+                  )
+              );
+              if (sqlFilePath) {
+                res.sqlFilePath = sqlFilePath;
+                if (!isReviewGated) {
+                  try {
+                    await writeSqlSidecar(sqlFilePath, sql, overwrite);
+                  } catch (err) {
+                    if (!overwrite) {
+                      await fs.promises.rm(outputPath, { force: true }).catch(() => {});
+                    }
+                    throw err;
+                  }
+                }
+              }
+              return res;
+            },
+            formatReviewMessage: (result) => {
+              const sizeText =
+                typeof result.fileSizeBytes === "number"
+                  ? `, ${formatByteSize(result.fileSizeBytes)}`
+                  : "";
+              const truncatedNote = result.truncated
+                ? ` (truncated at ${result.truncatedReason ?? "limit"})`
+                : "";
+              const sqlNote = result.sqlFilePath ? " + SQL sidecar" : "";
+              return formatResultReviewMessage({
+                toolName: "export_query",
+                connectionName: config.connectionName,
+                dialect: config.dialect,
+                reason,
+                sql,
+                summaryLine: `${result.rowCount} row(s), ${result.columns.length} column(s) staged as ${result.format.toUpperCase()}${sizeText} -> ${path.basename(result.filePath)}${sqlNote} in ${result.executionMs} ms${truncatedNote}.`,
+                previewTable: {
+                  columns: result.columns.map((c) => c.name),
+                  rows: result.sampleRows,
+                  totalRows: result.rowCount,
+                },
+              });
+            },
+            onReviewApproved: async (result) => {
+              if (stagedHandle) {
+                const finalSize = await stagedHandle.commit();
+                if (typeof finalSize === "number") {
+                  result.fileSizeBytes = finalSize;
+                }
+                stagedHandle = null;
+              }
+              if (sqlFilePath) {
+                await writeSqlSidecar(sqlFilePath, sql, overwrite);
+              }
+            },
+            onReviewDeclined: async () => {
+              if (stagedHandle) {
+                await stagedHandle.abort();
+                stagedHandle = null;
+              }
+            },
           });
           if (outcome.declined) return errorContent(outcome.message);
           return jsonContent(outcome.result);

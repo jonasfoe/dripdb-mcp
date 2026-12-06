@@ -4,7 +4,7 @@ import { Worker } from "worker_threads";
 import type { ExportColumnMeta, ExporterOptions, RowExporter } from "./types";
 
 type WorkerReply =
-  | { type: "ack"; id: number }
+  | { type: "ack"; id: number; fileSizeBytes?: number }
   | { type: "error"; id: number; message: string };
 
 interface PendingRequest {
@@ -24,10 +24,15 @@ export class WorkerParquetExporter implements RowExporter {
   private readonly exitPromise: Promise<number>;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly chunkSize: number;
+  private readonly staged: boolean;
 
   private buffer: unknown[][] = [];
   private nextId = 1;
   private finished = false;
+  private committed = false;
+  private aborted = false;
+  private exitingExpected = false;
+  private fileSizeBytes: number | undefined;
   private fatalError: Error | null = null;
 
   constructor(
@@ -35,6 +40,7 @@ export class WorkerParquetExporter implements RowExporter {
     columns: ExportColumnMeta[],
     opts?: ExporterOptions
   ) {
+    this.staged = opts?.staged === true;
     this.chunkSize = Math.max(
       1,
       Math.min(DEFAULT_WORKER_CHUNK_SIZE, opts?.batchSize ?? DEFAULT_WORKER_CHUNK_SIZE)
@@ -52,7 +58,7 @@ export class WorkerParquetExporter implements RowExporter {
 
     this.exitPromise = new Promise<number>((resolve) => {
       this.worker.once("exit", (code) => {
-        if (code !== 0 && !this.finished) {
+        if (!this.exitingExpected) {
           this.failAll(
             new Error(`Parquet worker exited unexpectedly with code ${code}.`)
           );
@@ -68,6 +74,9 @@ export class WorkerParquetExporter implements RowExporter {
       if (reply.type === "error") {
         entry.reject(new Error(reply.message));
       } else {
+        if (typeof reply.fileSizeBytes === "number") {
+          this.fileSizeBytes = reply.fileSizeBytes;
+        }
         entry.resolve();
       }
     });
@@ -88,7 +97,7 @@ export class WorkerParquetExporter implements RowExporter {
   }
 
   private sendCommand(payload: {
-    type: "rows" | "finish" | "abort";
+    type: "rows" | "finish" | "commit" | "abort";
     rows?: unknown[][];
   }): Promise<void> {
     if (this.fatalError) {
@@ -129,14 +138,33 @@ export class WorkerParquetExporter implements RowExporter {
   public async finish(): Promise<void> {
     if (this.finished) return;
     this.finished = true;
+    if (!this.staged) {
+      this.exitingExpected = true;
+    }
     await this.flushChunk();
     await this.sendCommand({ type: "finish" });
+    if (!this.staged) {
+      await this.exitPromise;
+    }
+  }
+
+  public async commit(): Promise<void> {
+    if (this.committed || this.aborted) return;
+    this.exitingExpected = true;
+    await this.sendCommand({ type: "commit" });
+    this.committed = true;
     await this.exitPromise;
   }
 
+  public getFileSizeBytes(): number | undefined {
+    return this.fileSizeBytes;
+  }
+
   public async abort(): Promise<void> {
-    if (this.finished) return;
+    if (this.aborted || this.committed) return;
+    this.aborted = true;
     this.finished = true;
+    this.exitingExpected = true;
     this.buffer = [];
     try {
       await Promise.race([
@@ -148,6 +176,8 @@ export class WorkerParquetExporter implements RowExporter {
     }
     await this.worker.terminate().catch(() => {});
     await this.exitPromise;
-    await fs.promises.rm(this.outputPath, { force: true }).catch(() => {});
+    if (!this.staged) {
+      await fs.promises.rm(this.outputPath, { force: true }).catch(() => {});
+    }
   }
 }

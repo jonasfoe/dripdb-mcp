@@ -108,17 +108,30 @@ function makeMockAdapter() {
         executionMs: 2,
       };
     },
-    async exportQuery(sql, format, outputPath) {
+    async exportQuery(sql, format, outputPath, _maxRows, _signal, options) {
       calls.push(`exportQuery:${format}:${outputPath}`);
       const cols = [
         { name: "id", sourceType: "INT", logicalType: "int32" },
         { name: "code", sourceType: "VARCHAR", logicalType: "utf8" },
       ];
-      const exporter = createRowExporter(format, outputPath, cols);
+      const exporter = createRowExporter(format, outputPath, cols, {
+        staged: options?.staged,
+        overwrite: options?.overwrite,
+      });
       await exporter.writeRow([1, "007"]);
       await exporter.finish();
+      if (options?.staged && options.onStaged) {
+        options.onStaged({
+          commit: async () => {
+            await exporter.commit();
+            return exporter.getFileSizeBytes();
+          },
+          abort: () => exporter.abort(),
+        });
+      }
       return {
         filePath: outputPath,
+        fileSizeBytes: exporter.getFileSizeBytes(),
         format,
         columns: cols.map((c) => ({ name: c.name, type: c.sourceType })),
         rowCount: 1,
@@ -264,6 +277,43 @@ test("MCP protocol: hides off tools, enforces requireReason, fails closed, and h
   const pqTable = readParquetFile(exportPayload.filePath);
   assert.equal(pqTable.numRows, 1);
   assert.equal(pqTable.getChild("code").get(0), "007");
+
+  // overwrite=false (default) fails fast before elicitation or SQL execution when target exists
+  const callsBeforeOverwriteReject = adapter.calls.length;
+  const existingReject = await client.callTool({
+    name: "export_query",
+    arguments: {
+      sql: "SELECT 2, '999'",
+      filename: "out",
+      format: "parquet",
+      reason: "Should fail without overwrite",
+    },
+  });
+  assert.equal(existingReject.isError, true);
+  assert.match(existingReject.content[0].text, /already exists/i);
+  assert.equal(adapter.calls.length, callsBeforeOverwriteReject);
+
+  // overwrite=true + write_sql=true writes both data file and .sql sidecar
+  elicitationActions.push({ action: "accept", content: { approve: true } });
+  const overwriteRes = await client.callTool({
+    name: "export_query",
+    arguments: {
+      sql: "SELECT 1, '007'",
+      filename: "out",
+      format: "parquet",
+      overwrite: true,
+      write_sql: true,
+      reason: "Overwrite existing export with SQL sidecar",
+    },
+  });
+  assert.equal(overwriteRes.isError, undefined);
+  const overwritePayload = JSON.parse(overwriteRes.content[0].text);
+  assert.equal(overwritePayload.sqlFilePath, `${overwritePayload.filePath}.sql`);
+  assert.equal(fs.existsSync(overwritePayload.sqlFilePath), true);
+  assert.equal(
+    fs.readFileSync(overwritePayload.sqlFilePath, "utf8"),
+    "SELECT 1, '007'\n"
+  );
 
   // Traversal path rejected before elicitation
   const traversalRes = await client.callTool({
@@ -527,5 +577,80 @@ test("MCP protocol: hides off tools, enforces requireReason, fails closed, and h
 
   await scriptClient.close();
   await scriptServer.close();
+
+  // 5. export_query with review_results stages in RAM/encrypted temp until user approval
+  const reviewExportConfig = makeTestConfig(tmpDir, {
+    toolPolicies: {
+      list_tables: { gate: "allow", requireReason: false, rateLimited: false },
+      describe_table: { gate: "allow", requireReason: false, rateLimited: false },
+      explain_query: { gate: "off", requireReason: false, rateLimited: false },
+      run_query: { gate: "allow", requireReason: false, rateLimited: false },
+      export_query: { gate: "review_results", requireReason: true, rateLimited: false },
+      execute_write: { gate: "off", requireReason: false, rateLimited: false },
+      execute_script: { gate: "off", requireReason: false, rateLimited: false },
+    },
+  });
+  const reviewPrompts = [];
+  const reviewDecisions = [];
+  const reviewServer = createDripDbMcpServer(reviewExportConfig, adapter);
+  const reviewClient = new Client(
+    { name: "review-export-client", version: "1.0.0" },
+    { capabilities: { elicitation: {} } }
+  );
+  reviewClient.setRequestHandler(ElicitRequestSchema, async (req) => {
+    reviewPrompts.push(req.params);
+    return (
+      reviewDecisions.shift() ?? { action: "accept", content: { approve: false } }
+    );
+  });
+  const [rec, resTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([
+    reviewServer.connect(resTransport),
+    reviewClient.connect(rec),
+  ]);
+
+  // Declining review hides result, keeps destination & sidecar absent, and leaves no .enc files
+  reviewDecisions.push({ action: "decline" });
+  const declinedReviewExport = await reviewClient.callTool({
+    name: "export_query",
+    arguments: {
+      sql: "SELECT 1, '007'",
+      filename: "staged_declined",
+      format: "csv",
+      write_sql: true,
+      reason: "Stage and decline export",
+    },
+  });
+  assert.equal(declinedReviewExport.isError, true);
+  assert.equal(fs.existsSync(path.join(tmpDir, "staged_declined.csv")), false);
+  assert.equal(fs.existsSync(path.join(tmpDir, "staged_declined.csv.sql")), false);
+  assert.equal(
+    fs.readdirSync(tmpDir).some((f) => f.includes(".enc")),
+    false
+  );
+  assert.match(reviewPrompts[0].message, /staged as CSV/i);
+
+  // Approving review reveals both Parquet output and .sql sidecar
+  reviewDecisions.push({ action: "accept", content: { approve: true } });
+  const approvedReviewExport = await reviewClient.callTool({
+    name: "export_query",
+    arguments: {
+      sql: "SELECT 1, '007'",
+      filename: "staged_approved",
+      format: "parquet",
+      write_sql: true,
+      reason: "Stage and approve export",
+    },
+  });
+  assert.equal(approvedReviewExport.isError, undefined);
+  const approvedReviewPayload = JSON.parse(approvedReviewExport.content[0].text);
+  assert.equal(fs.existsSync(approvedReviewPayload.filePath), true);
+  assert.equal(fs.existsSync(approvedReviewPayload.sqlFilePath), true);
+  assert.equal(approvedReviewPayload.fileSizeBytes > 0, true);
+  const revealedTable = readParquetFile(approvedReviewPayload.filePath);
+  assert.equal(revealedTable.getChild("code").get(0), "007");
+
+  await reviewClient.close();
+  await reviewServer.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

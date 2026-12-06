@@ -15,6 +15,7 @@ export function createRowExporter(
   return new DelimitedExporter(
     outputPath,
     columns,
-    format === "tsv" ? "\t" : ","
+    format === "tsv" ? "\t" : ",",
+    opts
   );
 }

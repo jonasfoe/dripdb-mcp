@@ -30,11 +30,7 @@ const STANDARD_POLICIES: readonly ToolGatePolicy[] = [
   "confirm_and_review",
 ] as const;
 
-const EXPORT_POLICIES: readonly ExportToolGatePolicy[] = [
-  "off",
-  "allow",
-  "confirm_before",
-] as const;
+const EXPORT_POLICIES: readonly ExportToolGatePolicy[] = STANDARD_POLICIES;
 
 const WRITE_POLICIES: readonly WriteToolGatePolicy[] = [
   "off",
@@ -136,13 +132,13 @@ export const TOOL_PRESETS: Record<ToolPresetId, ToolPresetDefinition> = {
     id: "review_results",
     label: "Review Query Results Before Sharing",
     description:
-      "Schema/explain allowed; review_results on run_query; confirm_before on export_query; writes/scripts off",
+      "Schema/explain allowed; review_results on run_query and export_query; writes/scripts off",
     gates: {
       list_tables: "allow",
       describe_table: "allow",
       explain_query: "allow",
       run_query: "review_results",
-      export_query: "confirm_before",
+      export_query: "review_results",
       execute_write: "off",
       execute_script: "off",
     },
@@ -264,7 +260,7 @@ export function createDefaultConnectionPolicy(
 
 /**
  * Clamp and validate a gate policy value for a given tool.
- * `export_query` and `execute_write` strictly forbid `review_results` and
+ * `execute_write` and `execute_script` strictly forbid `review_results` and
  * `confirm_and_review`, coercing any such input to `confirm_before`.
  */
 export function sanitizeToolGate<T extends McpToolName>(
@@ -272,11 +268,7 @@ export function sanitizeToolGate<T extends McpToolName>(
   raw: unknown,
   fallback: ConnectionToolPolicies[T]["gate"] = DEFAULT_TOOL_POLICIES[tool].gate
 ): ConnectionToolPolicies[T]["gate"] {
-  if (
-    tool === "export_query" ||
-    tool === "execute_write" ||
-    tool === "execute_script"
-  ) {
+  if (tool === "execute_write" || tool === "execute_script") {
     if (raw === "off" || raw === "allow" || raw === "confirm_before") {
       return raw as ConnectionToolPolicies[T]["gate"];
     }

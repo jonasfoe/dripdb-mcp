@@ -419,6 +419,8 @@ export async function executeWithPolicy<T>(opts: {
   beforeMessage: string;
   execute: () => Promise<T>;
   formatReviewMessage: (result: T) => string;
+  onReviewApproved?: (result: T) => Promise<void> | void;
+  onReviewDeclined?: (result: T) => Promise<void> | void;
   defaultApprove?: boolean;
   signal?: AbortSignal;
 }): Promise<PolicyOutcome<T>> {
@@ -455,20 +457,27 @@ export async function executeWithPolicy<T>(opts: {
     opts.policy === "review_results" ||
     opts.policy === "confirm_and_review"
   ) {
-    const reviewMsg = opts.formatReviewMessage(result);
-    const post = await requestUserConfirmation(
-      opts.client,
-      opts.toolName,
-      reviewMsg,
-      `Share ${opts.toolName} results with assistant`,
-      opts.defaultApprove ?? true,
-      opts.signal
-    );
-    if (!post.approved) {
-      return {
-        declined: true,
-        message: "User declined sharing results with the assistant.",
-      };
+    try {
+      const reviewMsg = opts.formatReviewMessage(result);
+      const post = await requestUserConfirmation(
+        opts.client,
+        opts.toolName,
+        reviewMsg,
+        `Share ${opts.toolName} results with assistant`,
+        opts.defaultApprove ?? true,
+        opts.signal
+      );
+      if (!post.approved) {
+        await opts.onReviewDeclined?.(result);
+        return {
+          declined: true,
+          message: "User declined sharing results with the assistant.",
+        };
+      }
+      await opts.onReviewApproved?.(result);
+    } catch (err) {
+      await Promise.resolve(opts.onReviewDeclined?.(result)).catch(() => {});
+      throw err;
     }
   }
 

@@ -22,7 +22,7 @@ export type ToolGatePolicy =
   | "review_results"
   | "confirm_and_review";
 
-export type ExportToolGatePolicy = "off" | "allow" | "confirm_before";
+export type ExportToolGatePolicy = ToolGatePolicy;
 
 export type WriteToolGatePolicy = "off" | "allow" | "confirm_before";
 
@@ -171,6 +171,8 @@ export interface QueryPreviewResult {
 
 export interface ExportResult {
   filePath: string;
+  fileSizeBytes?: number;
+  sqlFilePath?: string;
   format: ExportFormat;
   columns: Array<{ name: string; type: string }>;
   rowCount: number;

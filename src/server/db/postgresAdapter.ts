@@ -20,7 +20,12 @@ import {
   estimateRowBytes,
   truncateCell,
 } from "../guardrails";
-import { resolveEffectiveExportRowCap, type DbAdapter } from "./adapter";
+import {
+  createStagedExportHandle,
+  resolveEffectiveExportRowCap,
+  type DbAdapter,
+  type ExportQueryOptions,
+} from "./adapter";
 import { buildPostgresTlsConfig } from "./tls";
 
 // Preserve INT8 / BIGINT (OID 20) as exact string rather than lossy JS number.
@@ -483,11 +488,15 @@ export class PostgresAdapter implements DbAdapter {
     format: ExportFormat,
     outputPath: string,
     maxRows: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: ExportQueryOptions
   ): Promise<ExportResult> {
     const client = await this.pool.connect();
     const start = performance.now();
     let exporter: RowExporter | null = null;
+    const exporterOpts = options
+      ? { staged: options.staged, overwrite: options.overwrite }
+      : undefined;
 
     try {
       await this.prepareReadOnlyTx(client);
@@ -522,14 +531,22 @@ export class PostgresAdapter implements DbAdapter {
               return;
             }
             try {
-              if (exporter) {
-                await exporter.finish();
-              } else {
-                const emptyExp = createRowExporter(format, outputPath, exportColumns);
-                await emptyExp.finish();
+              const activeExporter =
+                exporter ??
+                createRowExporter(
+                  format,
+                  outputPath,
+                  exportColumns,
+                  exporterOpts
+                );
+              exporter = activeExporter;
+              await activeExporter.finish();
+              if (options?.staged && options.onStaged) {
+                options.onStaged(createStagedExportHandle(activeExporter));
               }
               resolve({
                 filePath: outputPath,
+                fileSizeBytes: activeExporter.getFileSizeBytes?.(),
                 format,
                 columns,
                 rowCount,
@@ -557,7 +574,12 @@ export class PostgresAdapter implements DbAdapter {
                 type: PG_OID_TYPE_NAMES[f.dataTypeID] ?? `OID(${f.dataTypeID})`,
               }));
               exportColumns = fields.map(mapPgFieldToExportColumn);
-              exporter = createRowExporter(format, outputPath, exportColumns);
+              exporter = createRowExporter(
+                format,
+                outputPath,
+                exportColumns,
+                exporterOpts
+              );
             }
           };
 
@@ -588,7 +610,12 @@ export class PostgresAdapter implements DbAdapter {
                 }
 
                 if (!exporter) {
-                  exporter = createRowExporter(format, outputPath, exportColumns);
+                  exporter = createRowExporter(
+                    format,
+                    outputPath,
+                    exportColumns,
+                    exporterOpts
+                  );
                 }
 
                 estimatedBytes += rowBytes;

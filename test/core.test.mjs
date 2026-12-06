@@ -12,6 +12,7 @@ const rootDir = path.resolve(__dirname, "..");
 const require = createRequire(import.meta.url);
 const {
   ALLOWED_POLICIES_BY_TOOL,
+  assertExportTargetAvailable,
   assertSingleSqlStatement,
   buildConfigFromConnectionParams,
   buildConnectionSkillResourceMarkdown,
@@ -21,6 +22,8 @@ const {
   ConcurrencyLimiter,
   createCredentialRequest,
   createDefaultToolPolicies,
+  DEFAULT_STAGE_CHUNK_BYTES,
+  DEFAULT_STAGE_RAM_THRESHOLD_BYTES,
   DEFAULT_TOOL_POLICIES,
   ELICITATION_TIMEOUT_MS,
   estimateRowBytes,
@@ -43,7 +46,9 @@ const {
   sanitizeToolPolicies,
   SelectionStore,
   setServerLogger,
+  StagedFileSink,
   summarizeToolPolicies,
+  sweepStaleStagingFiles,
   TokenBucketRateLimiter,
   TOOL_PRESETS,
   truncateCell,
@@ -96,11 +101,11 @@ test("SelectionStore manages per-connection policies, presets, legacy migration,
   await store.setToolPolicy("c1", "run_query", "review_results");
   assert.equal(store.getPolicy("c1").tools.run_query.gate, "review_results");
 
-  // Clamping: export_query must never enter review_results or confirm_and_review
+  // export_query now supports review_results and confirm_and_review
   await store.setToolPolicy("c1", "export_query", "review_results");
-  assert.equal(store.getPolicy("c1").tools.export_query.gate, "confirm_before");
+  assert.equal(store.getPolicy("c1").tools.export_query.gate, "review_results");
   await store.setToolPolicy("c1", "export_query", "confirm_and_review");
-  assert.equal(store.getPolicy("c1").tools.export_query.gate, "confirm_before");
+  assert.equal(store.getPolicy("c1").tools.export_query.gate, "confirm_and_review");
 
   // Per-tool requireReason and rateLimited toggles are independent per connection & per tool
   await store.setToolRequireReason("c1", "run_query", true);
@@ -153,7 +158,7 @@ test("SelectionStore manages per-connection policies, presets, legacy migration,
   assert.equal(migrated.tools.run_query.gate, "confirm_before");
   assert.equal(migrated.tools.run_query.requireReason, true);
   assert.equal(migrated.tools.run_query.rateLimited, true);
-  assert.equal(migrated.tools.export_query.gate, "confirm_before");
+  assert.equal(migrated.tools.export_query.gate, "review_results");
   assert.equal(migrated.tools.execute_write.gate, "off");
 
   // Clean up test key back to c1/c2 for prune check
@@ -277,7 +282,7 @@ test("SelectionStore persists per-connection limit overrides and custom instruct
   assert.equal(storeOtherWs.getPolicy("c1").limits, undefined);
 });
 
-test("policy clamping forbids review_results and confirm_and_review for export_query, execute_write, and execute_script", () => {
+test("policy clamping forbids review_results and confirm_and_review for execute_write and execute_script while allowing them on export_query", () => {
   assert.equal(DEFAULT_TOOL_POLICIES.execute_write.gate, "off");
   assert.equal(DEFAULT_TOOL_POLICIES.execute_script.gate, "off");
   for (const preset of Object.values(TOOL_PRESETS)) {
@@ -287,6 +292,8 @@ test("policy clamping forbids review_results and confirm_and_review for export_q
     "off",
     "allow",
     "confirm_before",
+    "review_results",
+    "confirm_and_review",
   ]);
   assert.deepEqual(ALLOWED_POLICIES_BY_TOOL.execute_write, [
     "off",
@@ -298,10 +305,10 @@ test("policy clamping forbids review_results and confirm_and_review for export_q
     "confirm_before",
     "allow",
   ]);
-  assert.equal(sanitizeToolGate("export_query", "review_results"), "confirm_before");
+  assert.equal(sanitizeToolGate("export_query", "review_results"), "review_results");
   assert.equal(
     sanitizeToolGate("export_query", "confirm_and_review"),
-    "confirm_before"
+    "confirm_and_review"
   );
   assert.equal(sanitizeToolGate("execute_write", "review_results"), "confirm_before");
   assert.equal(
@@ -323,7 +330,7 @@ test("policy clamping forbids review_results and confirm_and_review for export_q
   assert.equal(parsed.list_tables.requireReason, false);
   assert.equal(parsed.run_query.gate, "review_results");
   assert.equal(parsed.run_query.requireReason, true);
-  assert.equal(parsed.export_query.gate, "confirm_before");
+  assert.equal(parsed.export_query.gate, "review_results");
   assert.equal(parsed.export_query.requireReason, false);
   assert.equal(parsed.execute_write.gate, "confirm_before");
   assert.equal(parsed.execute_script.gate, "confirm_before");
@@ -668,7 +675,7 @@ test("buildServerLabel and buildConfigFromConnectionParams validate connection c
   assert.equal(cfg.queryTimeoutMs, 15000);
   assert.equal(cfg.toolPolicies.run_query.gate, "review_results");
   assert.equal(cfg.toolPolicies.run_query.requireReason, false);
-  assert.equal(cfg.toolPolicies.export_query.gate, "confirm_before");
+  assert.equal(cfg.toolPolicies.export_query.gate, "review_results");
   assert.equal(cfg.dbSkillTable, null);
 
   // Defaults empty ssl to fail-secure "require" and rejects invalid TLS settings
@@ -1212,4 +1219,113 @@ test("setServerLogger captures server/config warnings and resets cleanly", (t) =
     resolvedExportDir: "/tmp/exports",
   });
   assert.equal(recorded.length, 1);
+});
+
+test("StagedFileSink buffers in RAM under threshold, spills to AES-256-GCM encrypted file above threshold, detects tampering, and sweeps stale PID files", async () => {
+  assert.equal(DEFAULT_STAGE_RAM_THRESHOLD_BYTES, 100 * 1024 * 1024);
+  assert.equal(DEFAULT_STAGE_CHUNK_BYTES, 4 * 1024 * 1024);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dripdb-mcp-stage-"));
+
+  // 1. RAM-only path (< threshold): nothing written to disk until commit()
+  const ramTarget = path.join(tmpDir, "ram.csv");
+  const ramSink = new StagedFileSink(ramTarget, {
+    overwrite: false,
+    ramThresholdBytes: 1024,
+    chunkBytes: 256,
+  });
+  await new Promise((resolve, reject) => {
+    ramSink.writable.on("error", reject);
+    ramSink.writable.end(Buffer.from("id,name\n1,alice\n", "utf8"), resolve);
+  });
+  const ramMeta = await ramSink.finishStaging();
+  assert.equal(ramMeta.spilledToDisk, false);
+  assert.equal(fs.readdirSync(tmpDir).length, 0);
+  await ramSink.commit();
+  assert.equal(fs.readFileSync(ramTarget, "utf8"), "id,name\n1,alice\n");
+
+  // assertExportTargetAvailable enforces overwrite flag
+  assert.throws(
+    () => assertExportTargetAvailable(ramTarget, false),
+    /already exists/i
+  );
+  assert.doesNotThrow(() => assertExportTargetAvailable(ramTarget, true));
+
+  // 2. Disk-spill path (> threshold): ciphertext differs from plaintext, reveals exact bytes on commit
+  const spillTarget = path.join(tmpDir, "spill.bin");
+  const spillPayload = Buffer.concat([
+    Buffer.from("SECRET_MARKER_HEADER:", "utf8"),
+    Buffer.alloc(700, 0x41),
+    Buffer.from(":TAIL", "utf8"),
+  ]);
+  const spillSink = new StagedFileSink(spillTarget, {
+    overwrite: false,
+    ramThresholdBytes: 128,
+    chunkBytes: 100,
+  });
+  for (let offset = 0; offset < spillPayload.length; offset += 75) {
+    const slice = spillPayload.subarray(offset, offset + 75);
+    await new Promise((resolve, reject) => {
+      spillSink.writable.write(slice, (err) => (err ? reject(err) : resolve()));
+    });
+  }
+  await new Promise((resolve, reject) => {
+    spillSink.writable.end((err) => (err ? reject(err) : resolve()));
+  });
+  const spillMeta = await spillSink.finishStaging();
+  assert.equal(spillMeta.spilledToDisk, true);
+  assert.equal(spillMeta.totalBytes, spillPayload.length);
+  assert.equal(fs.existsSync(spillTarget), false);
+
+  const encFiles = fs.readdirSync(tmpDir).filter((f) => f.includes(".enc"));
+  assert.equal(encFiles.length, 1);
+  const cipherBytes = fs.readFileSync(path.join(tmpDir, encFiles[0]));
+  assert.equal(cipherBytes.length, spillPayload.length);
+  assert.equal(cipherBytes.includes(Buffer.from("SECRET_MARKER_HEADER")), false);
+
+  await spillSink.commit();
+  assert.equal(fs.existsSync(spillTarget), true);
+  assert.deepEqual(fs.readFileSync(spillTarget), spillPayload);
+  assert.deepEqual(
+    fs.readdirSync(tmpDir).filter((f) => f.includes(".enc")),
+    []
+  );
+
+  // 3. Tamper detection aborts reveal and deletes corrupted staging file
+  const tamperTarget = path.join(tmpDir, "tamper.bin");
+  const tamperSink = new StagedFileSink(tamperTarget, {
+    overwrite: false,
+    ramThresholdBytes: 64,
+    chunkBytes: 128,
+  });
+  await new Promise((resolve, reject) => {
+    tamperSink.writable.end(Buffer.alloc(300, 0x42), (err) =>
+      err ? reject(err) : resolve()
+    );
+  });
+  await tamperSink.finishStaging();
+  const tamperEncName = fs.readdirSync(tmpDir).find((f) => f.includes(".enc"));
+  assert.ok(tamperEncName);
+  const tamperEncPath = path.join(tmpDir, tamperEncName);
+  const tamperedBuf = fs.readFileSync(tamperEncPath);
+  tamperedBuf[10] ^= 0xff;
+  fs.writeFileSync(tamperEncPath, tamperedBuf);
+
+  await assert.rejects(() => tamperSink.commit(), /unable to authenticate|tamper/i);
+  assert.equal(fs.existsSync(tamperTarget), false);
+  assert.equal(fs.existsSync(tamperEncPath), false);
+
+  // 4. sweepStaleStagingFiles removes dead-PID .enc files and preserves live-PID ones
+  const deadEnc = path.join(tmpDir, ".dripdb-stage-99999999-0123456789abcdef.enc");
+  const liveEnc = path.join(
+    tmpDir,
+    `.dripdb-stage-${process.pid}-fedcba9876543210.enc`
+  );
+  fs.writeFileSync(deadEnc, "stale");
+  fs.writeFileSync(liveEnc, "active");
+  await sweepStaleStagingFiles(tmpDir);
+  assert.equal(fs.existsSync(deadEnc), false);
+  assert.equal(fs.existsSync(liveEnc), true);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 });
