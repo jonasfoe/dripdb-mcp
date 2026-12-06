@@ -14,6 +14,7 @@ const {
   ALLOWED_POLICIES_BY_TOOL,
   assertSingleSqlStatement,
   buildConfigFromConnectionParams,
+  buildConnectionSkillResourceMarkdown,
   buildServerInstructions,
   buildServerLabel,
   computePolicyVersionSuffix,
@@ -224,6 +225,50 @@ test("SelectionStore supports per-connection workspace vs user policy scope", as
   assert.equal(user.map.get("dripdbMcp.connectionPolicies.v1")["db-1"], undefined);
   assert.equal(freshAfter.isEnabled("db-1"), false);
   assert.equal(store1.isEnabled("db-1"), true);
+});
+
+test("SelectionStore persists per-connection limit overrides and custom instructions across scopes and version hashes", async () => {
+  const memWs = new Map();
+  const memUser = new Map();
+  const makeStorage = (map) => ({
+    get(key, fallback) {
+      return map.has(key) ? map.get(key) : fallback;
+    },
+    async update(key, value) {
+      map.set(key, value);
+    },
+  });
+
+  const store = new SelectionStore(makeStorage(memWs), makeStorage(memUser));
+  const vBase = computePolicyVersionSuffix(store.getPolicy("c1"));
+
+  await store.setLimits("c1", {
+    maxQueriesPerMinute: 0,
+    maxConcurrentQueries: 4,
+    queryTimeoutMs: 45000,
+  });
+  await store.setCustomInstructions("c1", "Always filter deleted_at IS NULL.");
+
+  const policy = store.getPolicy("c1");
+  assert.deepEqual(policy.limits, {
+    maxQueriesPerMinute: 0,
+    maxConcurrentQueries: 4,
+    queryTimeoutMs: 45000,
+  });
+  assert.equal(policy.customInstructions, "Always filter deleted_at IS NULL.");
+  assert.notEqual(computePolicyVersionSuffix(policy), vBase);
+
+  await store.setScope("c1", "user", true);
+  const storeOtherWs = new SelectionStore(makeStorage(new Map()), makeStorage(memUser));
+  assert.deepEqual(storeOtherWs.getPolicy("c1").limits, policy.limits);
+  assert.equal(
+    storeOtherWs.getPolicy("c1").customInstructions,
+    "Always filter deleted_at IS NULL."
+  );
+
+  // Clearing limits removes the overrides cleanly
+  await storeOtherWs.setLimits("c1", undefined);
+  assert.equal(storeOtherWs.getPolicy("c1").limits, undefined);
 });
 
 test("policy clamping forbids review_results and confirm_and_review for export_query, execute_write, and execute_script", () => {
@@ -678,14 +723,33 @@ test("buildServerLabel and buildConfigFromConnectionParams validate connection c
       readOnly: true,
     },
     settings: baseSettings,
-    policy: { enabled: true, tools: { ...DEFAULT_TOOL_POLICIES } },
+    policy: {
+      enabled: true,
+      tools: { ...DEFAULT_TOOL_POLICIES },
+      limits: {
+        maxQueriesPerMinute: 0,
+        maxConcurrentQueries: 5,
+        queryTimeoutMs: 30000,
+      },
+      customInstructions: "  Default schema is analytics.  ",
+    },
     resolvedExportDir: "/tmp/exports",
   });
   assert.equal(pinnedCfg.ssl, "pin-cert");
   assert.match(pinnedCfg.sslCertFingerprint256, /^0A:1B:/);
+  assert.equal(pinnedCfg.maxQueriesPerMinute, 0);
+  assert.equal(pinnedCfg.maxConcurrentQueries, 5);
+  assert.equal(pinnedCfg.queryTimeoutMs, 30000);
+  assert.equal(pinnedCfg.customInstructions, "Default schema is analytics.");
 });
 
 test("rate limiter, concurrency limiter, cell truncation, and CSV formatting behave safely", async () => {
+  const unlimitedBucket = new TokenBucketRateLimiter(0);
+  for (let i = 0; i < 20; i += 1) {
+    assert.equal(unlimitedBucket.tryAcquire(), true);
+  }
+  assert.doesNotThrow(() => unlimitedBucket.assertAllowed());
+
   let fakeNow = 1000;
   const bucket = new TokenBucketRateLimiter(2, () => fakeNow);
   assert.equal(bucket.tryAcquire(), true);
@@ -838,6 +902,7 @@ test("DB skill validation, formatting, adapter loading, and instructions builder
       tools: { ...DEFAULT_TOOL_POLICIES },
       loadDbSkill: true,
       dbSkillTable: "_dripdb_mcp_skill",
+      customInstructions: "Exclude internal test accounts (email LIKE '%@example.com').",
     },
     resolvedExportDir: ".dripdb-exports",
   });
@@ -849,12 +914,47 @@ test("DB skill validation, formatting, adapter loading, and instructions builder
   });
   assert.match(instructions, /Chinook MySQL/);
   assert.match(instructions, /MariaDB 11\.4\.3-MariaDB/);
+  assert.match(instructions, /list_tables \(allow\)/);
+  assert.match(instructions, /run_query \(confirm_before\)/);
+  assert.match(instructions, /Gated tools pause for user confirmation/);
+  assert.match(instructions, /Do not use `export_query` merely to bypass/);
+  assert.match(instructions, /compatible local pipeline/);
   assert.match(instructions, /READ ONLY transactions/);
   assert.match(instructions, /read-only \(write tools are disabled\)/);
   assert.equal(/maxQueriesPerMinute|queries\/minute/i.test(instructions), false);
   assert.equal(instructions.includes("execute_script"), false);
   assert.match(instructions, /Database-Provided Domain Guidance/);
   assert.match(instructions, /fiscal quarters/);
+  assert.match(instructions, /User-Provided Connection Notes/);
+  assert.match(instructions, /@example\.com/);
+
+  const resourceMd = buildConnectionSkillResourceMarkdown(
+    loaded,
+    cfg.customInstructions
+  );
+  assert.ok(resourceMd);
+  assert.match(resourceMd, /Database-Provided Domain Guidance/);
+  assert.match(resourceMd, /User-Provided Connection Notes/);
+  assert.equal(buildConnectionSkillResourceMarkdown(null, ""), null);
+
+  // When all enabled tools use gate="allow", gating guidance is omitted cleanly
+  const allAllowInstructions = buildServerInstructions(
+    {
+      ...cfg,
+      customInstructions: null,
+      toolPolicies: {
+        ...cfg.toolPolicies,
+        run_query: { gate: "allow", requireReason: false, rateLimited: false },
+        export_query: { gate: "allow", requireReason: false, rateLimited: false },
+      },
+    },
+    null,
+    { engine: "PostgreSQL", version: "16.4" }
+  );
+  assert.equal(
+    allAllowInstructions.includes("Gated tools pause for user confirmation"),
+    false
+  );
 
   const scriptInstructions = buildServerInstructions(
     {

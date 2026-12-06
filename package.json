@@ -57,11 +57,6 @@
     "onCommand:dripdbMcp.showLogs"
   ],
   "contributes": {
-    "chatSkills": [
-      {
-        "path": "./skills/dripdb-sql/SKILL.md"
-      }
-    ],
     "mcpServerDefinitionProviders": [
       {
         "id": "dripdbMcp.databases",
@@ -111,7 +106,7 @@
           "default": 15000,
           "minimum": 1000,
           "maximum": 300000,
-          "description": "Execution timeout in milliseconds enforced via server-side statement limits and client-side query cancellation."
+          "description": "Default execution timeout in milliseconds enforced via server-side statement limits and client-side query cancellation (overridable per connection)."
         },
         "dripdbMcp.maxPreviewRows": {
           "type": "number",
@@ -143,13 +138,13 @@
           "default": 2,
           "minimum": 1,
           "maximum": 8,
-          "description": "Maximum concurrent database queries per exposed connection."
+          "description": "Default maximum concurrent database queries per exposed connection (overridable per connection)."
         },
         "dripdbMcp.maxQueriesPerMinute": {
           "type": "number",
           "default": 60,
-          "minimum": 1,
-          "description": "Token-bucket rate limit (queries per minute) per exposed connection."
+          "minimum": 0,
+          "description": "Default token-bucket rate limit (queries per minute) per exposed connection (0 = unlimited; overridable per connection)."
         },
         "dripdbMcp.exportDirectory": {
           "type": "string",

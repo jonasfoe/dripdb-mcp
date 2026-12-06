@@ -2,7 +2,11 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { McpServerConfig, ServerBackendInfo } from "../types";
 import type { DbAdapter } from "./db/adapter";
-import { buildServerInstructions, type LoadedDbSkill } from "./dbSkill";
+import {
+  buildConnectionSkillResourceMarkdown,
+  buildServerInstructions,
+  type LoadedDbSkill,
+} from "./dbSkill";
 import {
   executeWithPolicy,
   formatBeforeExecutionMessage,
@@ -103,13 +107,23 @@ export function createDripDbMcpServer(
     }
   );
 
-  if (dbSkill?.markdown) {
+  const skillResourceMarkdown = buildConnectionSkillResourceMarkdown(
+    dbSkill,
+    config.customInstructions
+  );
+  if (skillResourceMarkdown) {
+    const resourceDesc =
+      dbSkill && config.customInstructions
+        ? `Domain guidance loaded from ${dbSkill.tableName} plus user-provided notes on ${config.connectionName}`
+        : dbSkill
+          ? `Domain guidance loaded from ${dbSkill.tableName} on ${config.connectionName}`
+          : `User-provided connection notes on ${config.connectionName}`;
     server.registerResource(
       "database-skill",
       `dripdb://${encodeURIComponent(config.connectionId)}/skill`,
       {
-        title: `${config.connectionName} — Database Skill`,
-        description: `Domain guidance loaded from ${dbSkill.tableName} on ${config.connectionName}`,
+        title: `${config.connectionName} — Connection Guidance`,
+        description: resourceDesc,
         mimeType: "text/markdown",
       },
       async (uri) => ({
@@ -117,7 +131,7 @@ export function createDripDbMcpServer(
           {
             uri: uri.href,
             mimeType: "text/markdown",
-            text: dbSkill.markdown,
+            text: skillResourceMarkdown,
           },
         ],
       })
@@ -340,7 +354,7 @@ export function createDripDbMcpServer(
       {
         title: "Run Read-Only SQL Preview",
         description:
-          `Execute a read-only SQL query and return a bounded preview (capped at ${config.maxPreviewRows} rows and ${config.maxPayloadBytes} bytes). For large result sets or downstream DuckDB/Polars/DripView analysis, use export_query instead.`,
+          `Execute a read-only SQL query for targeted filtering, aggregation, or bounded preview (capped at ${config.maxPreviewRows} rows and ${config.maxPayloadBytes} bytes). Reserve export_query for tasks that genuinely require writing a dataset to disk rather than bypassing row caps.`,
         inputSchema: {
           sql: z.string().min(1).describe("Read-only SQL query to execute."),
           max_rows: z
@@ -410,7 +424,7 @@ export function createDripDbMcpServer(
       {
         title: "Export Query Results to Workspace File",
         description:
-          `Stream a read-only SQL query directly into "${config.exportDir}" and return only the output path, schema, row count, and a 5-row sample. Supports 'csv' (default), 'tsv', and 'parquet'. Prefer format='parquet' when a DuckDB MCP, DripView, Polars, R, or Python analytics workflow will consume the file to preserve exact database types.`,
+          `Stream a read-only SQL query directly into "${config.exportDir}" and return only the output path, schema, row count, and a 5-row sample. Use only when a task genuinely calls for a local file export (not to bypass run_query row caps). Supports 'csv' (default), 'tsv', and 'parquet' (a good option when already working in a compatible local pipeline such as DuckDB, Polars, Arrow-capable Python/R, or DripView).`,
         inputSchema: {
           sql: z.string().min(1).describe("Read-only SQL query to export."),
           filename: z

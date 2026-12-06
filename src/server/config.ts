@@ -1,5 +1,10 @@
 import * as path from "path";
-import { createDefaultToolPolicies, sanitizeToolPolicies } from "../policy";
+import {
+  createDefaultToolPolicies,
+  sanitizeConnectionLimits,
+  sanitizeCustomInstructions,
+  sanitizeToolPolicies,
+} from "../policy";
 import type {
   ConnectionMcpPolicy,
   DbConnectionParams,
@@ -116,6 +121,9 @@ export function buildConfigFromConnectionParams(opts: {
     }
   }
 
+  const limits = sanitizeConnectionLimits(policy.limits);
+  const customInstructions = sanitizeCustomInstructions(policy.customInstructions);
+
   return {
     connectionId: params.id.trim() || "default",
     connectionName: params.name.trim() || `${database} (${host})`,
@@ -133,13 +141,26 @@ export function buildConfigFromConnectionParams(opts: {
       createDefaultToolPolicies(settings.requireQueryReason),
       settings.requireQueryReason
     ),
-    queryTimeoutMs: clampInt(settings.queryTimeoutMs, 15000, 1000),
+    queryTimeoutMs: clampInt(
+      limits?.queryTimeoutMs ?? settings.queryTimeoutMs,
+      15000,
+      1000
+    ),
     maxPreviewRows: clampInt(settings.maxPreviewRows, 100, 1),
     maxPayloadBytes: clampInt(settings.maxPayloadBytes, 65536, 4096),
     maxCellBytes: clampInt(settings.maxCellBytes, 4096, 256),
     maxExportRows: clampInt(settings.maxExportRows, 1000000, 1),
-    maxConcurrentQueries: clampInt(settings.maxConcurrentQueries, 2, 1),
-    maxQueriesPerMinute: clampInt(settings.maxQueriesPerMinute, 60, 1),
+    maxConcurrentQueries: clampInt(
+      limits?.maxConcurrentQueries ?? settings.maxConcurrentQueries,
+      2,
+      1
+    ),
+    maxQueriesPerMinute: clampInt(
+      limits?.maxQueriesPerMinute ?? settings.maxQueriesPerMinute,
+      60,
+      0
+    ),
     dbSkillTable,
+    customInstructions: customInstructions || null,
   };
 }

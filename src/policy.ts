@@ -1,5 +1,6 @@
 import * as crypto from "crypto";
 import type {
+  ConnectionLimitsOverride,
   ConnectionMcpPolicy,
   ConnectionToolPolicies,
   ExportToolGatePolicy,
@@ -193,6 +194,53 @@ export const TOOL_PRESETS: Record<ToolPresetId, ToolPresetDefinition> = {
   },
 };
 
+export const MAX_CUSTOM_INSTRUCTIONS_CHARS = 8192;
+
+export function sanitizeCustomInstructions(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  return trimmed.length > MAX_CUSTOM_INSTRUCTIONS_CHARS
+    ? trimmed.slice(0, MAX_CUSTOM_INSTRUCTIONS_CHARS).trimEnd()
+    : trimmed;
+}
+
+function clampOverrideInt(
+  raw: unknown,
+  min: number,
+  max?: number
+): number | undefined {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return undefined;
+  const floored = Math.floor(raw);
+  if (floored < min) return undefined;
+  return typeof max === "number" ? Math.min(max, floored) : floored;
+}
+
+export function sanitizeConnectionLimits(
+  raw: unknown
+): ConnectionLimitsOverride | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  const out: ConnectionLimitsOverride = {};
+  const queryTimeoutMs = clampOverrideInt(obj.queryTimeoutMs, 1000, 300000);
+  if (queryTimeoutMs !== undefined) out.queryTimeoutMs = queryTimeoutMs;
+  const maxConcurrentQueries = clampOverrideInt(
+    obj.maxConcurrentQueries,
+    1,
+    8
+  );
+  if (maxConcurrentQueries !== undefined) {
+    out.maxConcurrentQueries = maxConcurrentQueries;
+  }
+  const maxQueriesPerMinute = clampOverrideInt(obj.maxQueriesPerMinute, 0);
+  if (maxQueriesPerMinute !== undefined) {
+    out.maxQueriesPerMinute = maxQueriesPerMinute;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export function createDefaultConnectionPolicy(
   defaultRequireReason = true,
   enabled = false
@@ -202,6 +250,7 @@ export function createDefaultConnectionPolicy(
     tools: createDefaultToolPolicies(defaultRequireReason),
     loadDbSkill: false,
     dbSkillTable: "",
+    customInstructions: "",
   };
 }
 
@@ -395,6 +444,8 @@ export function computePolicyVersionSuffix(policy: ConnectionMcpPolicy): string 
     tools: sanitizeToolPolicies(policy.tools),
     loadDbSkill: policy.loadDbSkill === true,
     dbSkillTable: (policy.dbSkillTable ?? "").trim(),
+    customInstructions: sanitizeCustomInstructions(policy.customInstructions),
+    limits: sanitizeConnectionLimits(policy.limits) ?? null,
   });
   return crypto.createHash("sha256").update(canonical).digest("hex").slice(0, 8);
 }

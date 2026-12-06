@@ -10,6 +10,7 @@ import {
 import type { SelectionStore } from "./selectionStore";
 import { sanitizeDbSkillTableName } from "./server/dbSkill";
 import type {
+  ConnectionLimitsOverride,
   ConnectionMcpPolicy,
   DbDialect,
   DripDbApiV1,
@@ -249,7 +250,7 @@ function renderHtml(nonce: string): string {
       gap: 8px;
       flex-wrap: wrap;
     }
-    select, input[type="text"] {
+    select, input[type="text"], input[type="number"], textarea {
       font-family: inherit;
       font-size: 0.85rem;
       padding: 4px 8px;
@@ -286,20 +287,78 @@ function renderHtml(nonce: string): string {
     .center {
       text-align: center;
     }
+    .card-details {
+      border-top: 1px solid var(--vscode-panel-border);
+    }
+    .card-details > summary {
+      padding: 9px 16px;
+      cursor: pointer;
+      user-select: none;
+      font-size: 0.85rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      list-style-position: inside;
+    }
+    .card-details > summary:hover {
+      background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.08));
+    }
+    .details-summary-title {
+      font-weight: 600;
+    }
+    .details-body {
+      padding: 12px 16px 14px;
+      border-top: 1px solid var(--vscode-panel-border);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .details-section {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .limits-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 16px;
+      align-items: flex-end;
+    }
+    .limit-field {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      font-size: 0.82rem;
+    }
+    .limit-field input {
+      width: 132px;
+    }
     .skill-row {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      padding: 10px 16px;
-      border-top: 1px solid var(--vscode-panel-border);
     }
     .skill-controls {
       display: flex;
       align-items: center;
       gap: 10px;
       flex-wrap: wrap;
+    }
+    .notes-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .notes-box {
+      width: 100%;
+      resize: vertical;
+      min-height: 62px;
+      line-height: 1.4;
     }
     .checkbox-label {
       display: inline-flex;
@@ -336,7 +395,7 @@ function renderHtml(nonce: string): string {
       font-size: 0.84rem;
     }
     .card.disabled table,
-    .card.disabled .skill-row {
+    .card.disabled .card-details {
       opacity: 0.7;
     }
   </style>
@@ -352,6 +411,7 @@ function renderHtml(nonce: string): string {
       const app = document.getElementById("app");
       let currentState = null;
       const testResults = new Map();
+      const openDetails = new Set();
 
       function clearEl(el) {
         while (el.firstChild) el.removeChild(el.firstChild);
@@ -640,7 +700,139 @@ function renderHtml(nonce: string): string {
           table.appendChild(tbody);
           card.appendChild(table);
 
-          // DB-sourced skill row
+          // Collapsible per-connection limits, DB-stored skill, and user connection notes
+          const details = document.createElement("details");
+          details.className = "card-details";
+          if (openDetails.has(conn.id)) {
+            details.open = true;
+          }
+          details.addEventListener("toggle", () => {
+            if (details.open) {
+              openDetails.add(conn.id);
+            } else {
+              openDetails.delete(conn.id);
+            }
+          });
+
+          const lim = conn.policy.limits || {};
+          const digestParts = [];
+          const hasCustomLimits =
+            lim.maxQueriesPerMinute !== undefined ||
+            lim.maxConcurrentQueries !== undefined ||
+            lim.queryTimeoutMs !== undefined;
+          if (hasCustomLimits) {
+            const parts = [];
+            if (lim.maxQueriesPerMinute !== undefined) {
+              parts.push(
+                lim.maxQueriesPerMinute === 0
+                  ? "unlimited req/min"
+                  : lim.maxQueriesPerMinute + " req/min"
+              );
+            }
+            if (lim.maxConcurrentQueries !== undefined) {
+              parts.push(lim.maxConcurrentQueries + " concurrent");
+            }
+            if (lim.queryTimeoutMs !== undefined) {
+              parts.push(lim.queryTimeoutMs + " ms timeout");
+            }
+            digestParts.push("Limits: " + parts.join(", "));
+          } else {
+            digestParts.push("Limits: global defaults");
+          }
+          digestParts.push(conn.policy.loadDbSkill ? "DB skill: on" : "DB skill: off");
+          if (conn.policy.customInstructions && conn.policy.customInstructions.trim()) {
+            digestParts.push("User notes: set");
+          }
+
+          const summary = document.createElement("summary");
+          const summaryLeft = el("span", "details-summary-title", "Limits & Context");
+          const summaryRight = el("span", "muted", digestParts.join(" · "));
+          summary.append(summaryLeft, summaryRight);
+          details.appendChild(summary);
+
+          const body = el("div", "details-body");
+
+          // 1. Per-connection server-load limit overrides
+          const limitsSec = el("div", "details-section");
+          limitsSec.appendChild(
+            el(
+              "div",
+              "muted",
+              "Server-load limits for this connection (leave blank for global default; 0 = unlimited for rate limit):"
+            )
+          );
+          const limitsGrid = el("div", "limits-grid");
+
+          const makeNumInput = (labelText, value, placeholder, min, max) => {
+            const wrap = el("label", "limit-field");
+            wrap.appendChild(el("span", null, labelText));
+            const input = document.createElement("input");
+            input.type = "number";
+            input.min = String(min);
+            if (max !== undefined) input.max = String(max);
+            input.placeholder = String(placeholder);
+            if (value !== undefined && value !== null) {
+              input.value = String(value);
+            }
+            wrap.appendChild(input);
+            return { wrap, input };
+          };
+
+          const rateField = makeNumInput(
+            "Rate limit (req/min)",
+            lim.maxQueriesPerMinute,
+            state.settings.maxQueriesPerMinute === 0
+              ? "0 (unlimited)"
+              : state.settings.maxQueriesPerMinute,
+            0
+          );
+          const concField = makeNumInput(
+            "Max concurrent",
+            lim.maxConcurrentQueries,
+            state.settings.maxConcurrentQueries,
+            1,
+            8
+          );
+          const timeoutField = makeNumInput(
+            "Timeout (ms)",
+            lim.queryTimeoutMs,
+            state.settings.queryTimeoutMs,
+            1000,
+            300000
+          );
+
+          const commitLimits = () => {
+            const parseOpt = (input) => {
+              const raw = input.value.trim();
+              if (!raw) return undefined;
+              const num = Number(raw);
+              return Number.isFinite(num) ? num : undefined;
+            };
+            post("setLimits", {
+              connectionId: conn.id,
+              limits: {
+                maxQueriesPerMinute: parseOpt(rateField.input),
+                maxConcurrentQueries: parseOpt(concField.input),
+                queryTimeoutMs: parseOpt(timeoutField.input),
+              },
+            });
+          };
+          rateField.input.addEventListener("change", commitLimits);
+          concField.input.addEventListener("change", commitLimits);
+          timeoutField.input.addEventListener("change", commitLimits);
+
+          limitsGrid.append(rateField.wrap, concField.wrap, timeoutField.wrap);
+          const resetLimitsBtn = el("button", "secondary", "Reset to Defaults");
+          resetLimitsBtn.disabled = !hasCustomLimits;
+          resetLimitsBtn.addEventListener("click", () =>
+            post("setLimits", { connectionId: conn.id, limits: undefined })
+          );
+          limitsGrid.appendChild(resetLimitsBtn);
+          limitsSec.appendChild(limitsGrid);
+          body.appendChild(limitsSec);
+
+          // 2. DB-sourced skill row
+          const skillSec = el("div", "details-section");
           const skillRow = el("div", "skill-row");
           const skillControls = el("div", "skill-controls");
 
@@ -681,7 +873,41 @@ function renderHtml(nonce: string): string {
             })
           );
           skillRow.appendChild(copySqlBtn);
-          card.appendChild(skillRow);
+          skillSec.appendChild(skillRow);
+          body.appendChild(skillSec);
+
+          // 3. User-provided connection notes
+          const notesSec = el("div", "details-section");
+          const notesHeader = el("div", "notes-header");
+          notesHeader.appendChild(
+            el(
+              "span",
+              "muted",
+              "User-provided connection notes (appended separately after any DB-stored skill in MCP instructions):"
+            )
+          );
+          const saveNotesBtn = el("button", "secondary", "Save Notes");
+          notesHeader.appendChild(saveNotesBtn);
+          notesSec.appendChild(notesHeader);
+
+          const notesArea = document.createElement("textarea");
+          notesArea.className = "notes-box";
+          notesArea.rows = 3;
+          notesArea.value = conn.policy.customInstructions || "";
+          notesArea.placeholder =
+            "Optional domain notes, tenant filters, preferred join keys, or soft data-use rules for this connection...";
+          const commitNotes = () =>
+            post("setCustomInstructions", {
+              connectionId: conn.id,
+              customInstructions: notesArea.value,
+            });
+          notesArea.addEventListener("change", commitNotes);
+          saveNotesBtn.addEventListener("click", commitNotes);
+          notesSec.appendChild(notesArea);
+          body.appendChild(notesSec);
+
+          details.appendChild(body);
+          card.appendChild(details);
 
           app.appendChild(card);
         }
@@ -690,13 +916,17 @@ function renderHtml(nonce: string): string {
         const footer = el("div", "footer");
         const limits = el("div", "limits-list");
         const s = state.settings;
+        const rateSummary =
+          s.maxQueriesPerMinute <= 0
+            ? "Rate limit: Unlimited (default)"
+            : "Rate limit: " + s.maxQueriesPerMinute + " req/min (default)";
         const summaryItems = [
           "Transport: Extension-Host HTTP (credentials isolated)",
-          "Timeout: " + s.queryTimeoutMs + " ms",
+          "Timeout: " + s.queryTimeoutMs + " ms (default)",
           "Preview rows: " + s.maxPreviewRows,
           "Export max rows: " + s.maxExportRows.toLocaleString(),
-          "Rate limit: " + s.maxQueriesPerMinute + " req/min per DB",
-          "Max concurrent: " + s.maxConcurrentQueries,
+          rateSummary,
+          "Max concurrent: " + s.maxConcurrentQueries + " (default)",
           "Export dir: " + s.exportDirectory,
           "Default skill table: " + s.dbSkillTable,
         ];
@@ -950,6 +1180,36 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
           msg.connectionId,
           msg.loadDbSkill === true,
           table,
+          defaultReason
+        );
+        await this.deps.onStateChanged(msg.connectionId);
+        break;
+      }
+
+      case "setCustomInstructions": {
+        if (typeof msg.connectionId !== "string") return;
+        const customInstructions =
+          typeof msg.customInstructions === "string"
+            ? msg.customInstructions
+            : "";
+        await this.deps.selectionStore.setCustomInstructions(
+          msg.connectionId,
+          customInstructions,
+          defaultReason
+        );
+        await this.deps.onStateChanged(msg.connectionId);
+        break;
+      }
+
+      case "setLimits": {
+        if (typeof msg.connectionId !== "string") return;
+        const raw =
+          msg.limits && typeof msg.limits === "object"
+            ? (msg.limits as ConnectionLimitsOverride)
+            : undefined;
+        await this.deps.selectionStore.setLimits(
+          msg.connectionId,
+          raw,
           defaultReason
         );
         await this.deps.onStateChanged(msg.connectionId);

@@ -11,6 +11,8 @@ export {
   DEFAULT_TOOL_POLICIES,
   formatPolicyDescription,
   formatPolicyLabel,
+  sanitizeConnectionLimits,
+  sanitizeCustomInstructions,
   sanitizeToolGate,
   sanitizeToolPolicies,
   summarizeToolPolicies,
@@ -24,6 +26,7 @@ export {
   setServerLogger,
 } from "./server/config";
 export {
+  buildConnectionSkillResourceMarkdown,
   buildServerInstructions,
   formatDbSkillRows,
   isValidSkillTableName,

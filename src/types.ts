@@ -51,11 +51,19 @@ export type ToolPresetId =
   | "unrestricted_read"
   | "dev_read_write";
 
+export interface ConnectionLimitsOverride {
+  queryTimeoutMs?: number;
+  maxConcurrentQueries?: number;
+  maxQueriesPerMinute?: number;
+}
+
 export interface ConnectionMcpPolicy {
   enabled: boolean;
   tools: ConnectionToolPolicies;
   loadDbSkill?: boolean;
   dbSkillTable?: string;
+  customInstructions?: string;
+  limits?: ConnectionLimitsOverride;
 }
 
 export interface DripDbConnectionSummary {
@@ -128,6 +136,7 @@ export interface McpServerConfig {
   maxConcurrentQueries: number;
   maxQueriesPerMinute: number;
   dbSkillTable: string | null;
+  customInstructions: string | null;
 }
 
 export interface TableSummary {

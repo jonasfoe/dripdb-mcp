@@ -11,7 +11,6 @@ test("required runtime assets, manifest fields, and .vscodeignore rules are vali
   const expectedAssets = [
     "images/icon.png",
     "images/icon.svg",
-    "skills/dripdb-sql/SKILL.md",
     "dist/extension.js",
     "dist/parquet-exporter.cjs",
     "dist/parquet_wasm_bg.wasm",
@@ -24,11 +23,11 @@ test("required runtime assets, manifest fields, and .vscodeignore rules are vali
     );
   }
 
-  const skillText = fs.readFileSync(
-    path.join(rootDir, "skills/dripdb-sql/SKILL.md"),
-    "utf8"
+  assert.equal(
+    fs.existsSync(path.join(rootDir, "skills/dripdb-sql/SKILL.md")),
+    false,
+    "Static dripdb-sql skill should be removed in favor of dynamic MCP instructions"
   );
-  assert.match(skillText, /^---\r?\n[\s\S]*name:\s*dripdb-sql\b/);
 
   const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
   assert.equal(pkg.name, "dripdb-mcp");
@@ -42,12 +41,10 @@ test("required runtime assets, manifest fields, and .vscodeignore rules are vali
     true
   );
   assert.equal(pkg.contributes?.views, undefined);
+  assert.equal(pkg.contributes?.chatSkills, undefined);
   assert.equal(
-    Array.isArray(pkg.contributes?.chatSkills) &&
-      pkg.contributes.chatSkills.some(
-        (s) => s.path === "./skills/dripdb-sql/SKILL.md"
-      ),
-    true
+    pkg.contributes?.configuration?.properties?.["dripdbMcp.maxQueriesPerMinute"]?.minimum,
+    0
   );
   assert.equal(
     pkg.contributes?.configuration?.properties?.["dripdbMcp.transport"],
@@ -103,7 +100,6 @@ test("required runtime assets, manifest fields, and .vscodeignore rules are vali
   );
 
   assert.equal(rules.has("dist/core.cjs"), true);
-  assert.equal(rules.has("skills/**"), false);
   assert.equal(rules.has("dist/parquet-exporter.cjs"), false);
   assert.equal(rules.has("dist/parquet_wasm_bg.wasm"), false);
   assert.equal(rules.has("dist/extension.js"), false);

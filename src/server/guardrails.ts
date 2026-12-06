@@ -5,6 +5,7 @@ import type { ExportFormat } from "../types";
 export class TokenBucketRateLimiter {
   private tokens: number;
   private lastRefillMs: number;
+  private readonly unlimited: boolean;
   private readonly capacity: number;
   private readonly refillPerMs: number;
 
@@ -12,13 +13,24 @@ export class TokenBucketRateLimiter {
     queriesPerMinute: number,
     private readonly nowFn: () => number = () => Date.now()
   ) {
-    this.capacity = Math.max(1, queriesPerMinute);
-    this.tokens = this.capacity;
-    this.refillPerMs = this.capacity / 60_000;
+    if (!Number.isFinite(queriesPerMinute) || queriesPerMinute <= 0) {
+      this.unlimited = true;
+      this.capacity = Infinity;
+      this.tokens = Infinity;
+      this.refillPerMs = 0;
+    } else {
+      this.unlimited = false;
+      this.capacity = Math.max(1, queriesPerMinute);
+      this.tokens = this.capacity;
+      this.refillPerMs = this.capacity / 60_000;
+    }
     this.lastRefillMs = this.nowFn();
   }
 
   public tryAcquire(): boolean {
+    if (this.unlimited) {
+      return true;
+    }
     const now = this.nowFn();
     const elapsed = Math.max(0, now - this.lastRefillMs);
     this.tokens = Math.min(this.capacity, this.tokens + elapsed * this.refillPerMs);

@@ -30,7 +30,7 @@
 - **VS Code `SecretStorage` — never plaintext `mcp.json` or child `env`:** Reuses connections stored in **[DripDB](https://github.com/jonasfoe/dripgrep-vscode-db)** via push-only trusted-recipient credential handoff (`dripgrepDb.trustedCredentialExtensions`). Each opted-in database is served directly from an Extension-Host loopback endpoint (`http://127.0.0.1:<ephemeral>/mcp/<id>` via `McpHttpServerDefinition`) secured with a per-connection 256-bit Bearer token plus strict `Host` and no-`Origin` checks — so database passwords stay strictly in Extension Host memory, never enter child process `env` or `argv`, stay compatible with `chat.agent.sandbox.mcpServers: true`, and execute 100% workspace-side under Remote SSH / WSL. Forwards DripDB's TLS policy (`require` strict CA + hostname verification by default, or `pin-cert` SHA-256 certificate pinning enforced pre-auth before credentials are sent).
 - **Full granular per-connection, per-tool permissions:** Nothing is exposed until you opt in. Configure every tool (`list_tables`, `describe_table`, `explain_query`, `run_query`, `export_query`, and opt-in `execute_write` / `execute_script`) in one matrix with hard server-side MCP `elicitInput` gates (`Off`, `Allow`, `Confirm before`, `Review results`, `Confirm + Review` — failing closed if the client lacks elicitation), independent `Require Reason` toggles, and per-tool `Rate Limited` toggles. Confirmation and `review_results` dialogs render clean fenced ```` ```sql ```` blocks, bold metadata, and adaptive Markdown preview tables (vertical `Column | Value` cards for single-row results, horizontal tables for multi-row results); DB `queryTimeoutMs` applies strictly to database execution while open manual review/confirmation prompts stay open (24h cap, overriding the MCP SDK's 60s request timeout) until you respond or cancel. `export_query` writes only to an allowlisted directory, while `execute_write` (single-statement + `dry_run`) and `execute_script` (multi-statement, isolated off the read-only pool) are `Off` by default with `defaultApprove: false`.
 - **Zero external runtimes or native binaries:** Universal pure-JS `.vsix` running directly inside VS Code's Extension Host — no child MCP runtimes, Python, `uv`/`npx`, Docker, or system ODBC/database binaries required. Parquet export (`apache-arrow` + `parquet-wasm`) loads lazily on demand in an isolated `worker_threads` worker (with `env: {}`, zero DB credentials) only when Parquet is requested.
-- **Agent Skills, exact backend awareness & DB-stored context:** Bundles an open-standard SQL workflow skill ([`skills/dripdb-sql/SKILL.md`](skills/dripdb-sql/SKILL.md) via `chatSkills`), auto-detects the exact backend engine and version on startup (`MySQL`, `MariaDB`, or `PostgreSQL`) for MCP `instructions` alongside read-only/single-statement rules, and optionally loads domain notes from a designated DB table or view (`_dripdb_mcp_skill`) into `instructions` and the `dripdb://<connectionId>/skill` MCP resource.
+- **Exact backend awareness, gate-aware guidance & DB/user context:** Auto-detects the exact backend engine and version on startup (`MySQL`, `MariaDB`, or `PostgreSQL`) for dynamic MCP `instructions` alongside each tool's active gate policy and read-only/single-statement rules, optionally loads domain guidance from a designated DB table or view (`_dripdb_mcp_skill`), and lets you append per-connection user notes (`Scope: Workspace` or `Scope: User`) — surfaced cleanly in `instructions` and the `dripdb://<connectionId>/skill` MCP resource.
 
 ## Getting Started
 
@@ -38,7 +38,7 @@
 2. **Add a connection once in DripDB** — Open **Explorer → DripDB Connections → `+`** (or run **DripDB: Add Database Connection**) to save a MySQL, MariaDB, or PostgreSQL connection in VS Code `SecretStorage`.
 3. **Configure exposure & gates** — Click **`DripDB MCP`** in the bottom-right status bar (or run **DripDB MCP: Configure MCP Servers**) to open the configuration panel:
    - Toggle connections on/off, choose **Scope: Workspace** (default, per folder) or **Scope: User (All)** (persists exposure and tool policies across fresh workspaces), pick a preset, or set each tool's **Gate Policy**, **Require Reason**, and **Rate Limited** flags per connection.
-   - Optionally enable **Load DB-stored skill/context table on MCP init** (default `_dripdb_mcp_skill`) and click **Copy Example SQL** to seed database conventions.
+   - Open **Limits & Context** on a connection card to override server-load limits (`maxQueriesPerMinute` with `0 = unlimited`, `maxConcurrentQueries`, `queryTimeoutMs`), toggle **Load DB-stored skill/context table on MCP init** (default `_dripdb_mcp_skill` + **Copy Example SQL**), or save **User-provided connection notes**.
    - Use **Test Connection** to verify connectivity without spending LLM turns, and **Allow DripDB MCP in DripDB** if credential handoff is declined.
 4. **Use in Copilot Chat** — Open Copilot Chat → **Tools** (`Configure Tools`) and enable the `DripDB: <name>` server(s). Use **Output Log** (`DripDB MCP: Show Output Log`) or **Reset MCP Cache** if a server fails to start.
 
@@ -50,7 +50,7 @@
 | **`describe_table`** | `Allow` (`Rate Limited: Off`) | Inspects columns, types, nullability, and keys/indexes (`readOnlyHint: true`). |
 | **`explain_query`** | `Allow` (`Rate Limited: Off`) | Runs `EXPLAIN` on query plans without returning table rows (`readOnlyHint: true`). |
 | **`run_query`** | `Confirm before` (`Reason` & `Rate Limited: On`) | Single-statement `READ ONLY` preview capped by `maxPreviewRows`, `maxPayloadBytes`, and `maxCellBytes`. Supports `review_results` preview gating. |
-| **`export_query`** | `Confirm before` (`Reason` & `Rate Limited: On`) | Streams `csv`, `tsv`, or lazy-loaded typed `parquet` directly into `dripdbMcp.exportDirectory`, returning only path, schema, row count, and a 5-row sample (openable directly in **DripView** and DuckDB). Post-execution review disabled (`off` / `allow` / `confirm_before` only). |
+| **`export_query`** | `Confirm before` (`Reason` & `Rate Limited: On`) | Streams `csv` (default), `tsv`, or lazy-loaded typed `parquet` (for compatible local pipelines like DuckDB, Polars, Arrow Python/R, or **DripView**) into `dripdbMcp.exportDirectory`, returning only path, schema, row count, and a 5-row sample. Reserved for genuine local file exports (not bypassing `run_query` row caps). Post-execution review disabled (`off` / `allow` / `confirm_before` only). |
 | **`execute_write`** | `Off` *(opt-in)* | Single-statement write/DDL with `dry_run=true` rollback (rejects non-transactional MySQL/MariaDB DDL), `defaultApprove: false`, and automatic reset back to `transaction_read_only = 1`. |
 | **`execute_script`** | `Off` *(omitted from all presets)* | Unrestricted multi-statement SQL script (DDL/DML/temp tables) running outside the read-only pool on an isolated `multipleStatements: true` MySQL/MariaDB connection or discarded PostgreSQL session, with `defaultApprove: false`. |
 
@@ -70,7 +70,7 @@ DripDB (SecretStorage)
 
 - **DB-layer read-only enforcement:** Prefer a dedicated `SELECT`-only database account for read-only workflows. Read queries enforce `multipleStatements: false`, `SET SESSION transaction_read_only = 1` + `START TRANSACTION READ ONLY` (MySQL/MariaDB), and `BEGIN TRANSACTION READ ONLY` (PostgreSQL).
 - **Timeouts & cancellation:** Enforces `max_execution_time` (MySQL), `max_statement_time` (MariaDB), and `statement_timeout` (PostgreSQL), backed by client-side `KILL QUERY` / `pg_cancel_backend` on a spare pool connection.
-- **Per-connection rate & concurrency limits:** `maxConcurrentQueries` and `maxQueriesPerMinute` apply independently per exposed connection, with per-tool inclusion checkboxes so schema/explain calls don't burn query budget by default.
+- **Per-connection rate, concurrency & timeout limits:** `maxConcurrentQueries`, `maxQueriesPerMinute` (`0` = unlimited), and `queryTimeoutMs` can be overridden per exposed connection (inside **Limits & Context**), with per-tool rate-limit checkboxes so schema/explain calls don't burn query budget by default.
 - **Copilot sandbox + hooks:** Keep Copilot's MCP sandbox enabled in User `settings.json` — it isolates third-party stdio MCPs while DripDB MCP serves over Extension-Host loopback HTTP so DB passwords stay out of the sandbox. Optionally pair with a Copilot `preToolUse` hook (`.github/hooks/*.json` or `~/.copilot/hooks/*.json`) for client-side SQL filtering:
   ```json
   {
@@ -93,13 +93,13 @@ Each tool works standalone and integrates seamlessly when installed together (`c
 ## Settings
 
 - `dripdbMcp.requireQueryReason` (default `true`) — Default for `run_query`, `export_query`, and `execute_write` on newly added connections: require agents to supply a `reason` explaining purpose (toggleable per connection, per tool in **DripDB MCP: Configure MCP Servers**).
-- `dripdbMcp.queryTimeoutMs` (default `15000`) — Query execution timeout in milliseconds.
+- `dripdbMcp.queryTimeoutMs` (default `15000`) — Default query execution timeout in milliseconds (overridable per connection).
 - `dripdbMcp.maxPreviewRows` (default `100`) — Max rows returned inline by `run_query`.
 - `dripdbMcp.maxPayloadBytes` (default `65536`) — Max inline UTF-8 payload bytes for `run_query`.
 - `dripdbMcp.maxCellBytes` (default `4096`) — Max UTF-8 bytes per cell in `run_query`.
 - `dripdbMcp.maxExportRows` (default `1000000`) — Max rows written by `export_query`.
-- `dripdbMcp.maxConcurrentQueries` (default `2`) — Max concurrent queries per exposed connection.
-- `dripdbMcp.maxQueriesPerMinute` (default `60`) — Rate limit applied per connection (toggleable per tool in **DripDB MCP: Configure MCP Servers**).
+- `dripdbMcp.maxConcurrentQueries` (default `2`) — Default max concurrent queries per exposed connection (overridable per connection).
+- `dripdbMcp.maxQueriesPerMinute` (default `60`) — Default rate limit per exposed connection (`0` = unlimited; overridable per connection and toggleable per tool in **DripDB MCP: Configure MCP Servers**).
 - `dripdbMcp.exportDirectory` (default `".dripdb-exports"`) — Allowlisted directory for `export_query` output files.
 - `dripdbMcp.dbSkillTable` (default `"_dripdb_mcp_skill"`) — Default table/view queried on MCP startup when DB-sourced skill loading is enabled for a connection.
 

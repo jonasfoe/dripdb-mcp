@@ -1,11 +1,14 @@
 import {
   createDefaultConnectionPolicy,
   createDefaultToolPolicies,
+  sanitizeConnectionLimits,
+  sanitizeCustomInstructions,
   sanitizeToolGate,
   sanitizeToolPolicies,
   TOOL_PRESETS,
 } from "./policy";
 import type {
+  ConnectionLimitsOverride,
   ConnectionMcpPolicy,
   ConnectionToolPolicies,
   McpToolName,
@@ -46,6 +49,10 @@ export class SelectionStore {
         const obj = entry as Record<string, unknown>;
         const legacyReason =
           typeof obj.requireReason === "boolean" ? obj.requireReason : undefined;
+        const limits = sanitizeConnectionLimits(obj.limits);
+        const customInstructions = sanitizeCustomInstructions(
+          obj.customInstructions
+        );
         result[cleanId] = {
           enabled: obj.enabled === true,
           tools: sanitizeToolPolicies(
@@ -56,6 +63,8 @@ export class SelectionStore {
           loadDbSkill: obj.loadDbSkill === true,
           dbSkillTable:
             typeof obj.dbSkillTable === "string" ? obj.dbSkillTable.trim() : "",
+          customInstructions,
+          ...(limits ? { limits } : {}),
         };
       }
       return result;
@@ -138,6 +147,7 @@ export class SelectionStore {
     const all = this.readMergedAll();
     const existing = all[connectionId];
     if (existing) {
+      const limits = sanitizeConnectionLimits(existing.limits);
       return {
         enabled: existing.enabled,
         tools: sanitizeToolPolicies(existing.tools),
@@ -146,6 +156,10 @@ export class SelectionStore {
           typeof existing.dbSkillTable === "string"
             ? existing.dbSkillTable.trim()
             : "",
+        customInstructions: sanitizeCustomInstructions(
+          existing.customInstructions
+        ),
+        ...(limits ? { limits } : {}),
       };
     }
     return createDefaultConnectionPolicy(defaultRequireReason, false);
@@ -401,6 +415,45 @@ export class SelectionStore {
         loadDbSkill: loadDbSkill === true,
         dbSkillTable: dbSkillTable.trim(),
       })
+    );
+  }
+
+  public async setCustomInstructions(
+    connectionId: string,
+    customInstructions: string,
+    defaultRequireReason = true
+  ): Promise<ConnectionMcpPolicy> {
+    const cleanNotes = sanitizeCustomInstructions(customInstructions);
+    return this.updateConnection(
+      connectionId,
+      defaultRequireReason,
+      false,
+      (current) => ({
+        ...current,
+        customInstructions: cleanNotes,
+      })
+    );
+  }
+
+  public async setLimits(
+    connectionId: string,
+    limits: ConnectionLimitsOverride | undefined,
+    defaultRequireReason = true
+  ): Promise<ConnectionMcpPolicy> {
+    const cleanLimits = sanitizeConnectionLimits(limits);
+    return this.updateConnection(
+      connectionId,
+      defaultRequireReason,
+      false,
+      (current) => {
+        const next: ConnectionMcpPolicy = { ...current };
+        if (cleanLimits) {
+          next.limits = cleanLimits;
+        } else {
+          delete next.limits;
+        }
+        return next;
+      }
     );
   }
 
