@@ -128,12 +128,15 @@ npm run build
 npm test
 ```
 
-To run the optional live MySQL, MariaDB, or PostgreSQL integration tests (e.g., against Chinook):
+To run the self-seeding live MySQL 8.4, MariaDB 11, and PostgreSQL 16 integration tests locally with Docker:
 
 ```bash
-DRIPDB_MCP_TEST_MYSQL_HOST=127.0.0.1 DRIPDB_MCP_TEST_MYSQL_DB=chinook DRIPDB_MCP_TEST_MYSQL_USER=test DRIPDB_MCP_TEST_MYSQL_PASSWORD=test npm test
-DRIPDB_MCP_TEST_PG_HOST=127.0.0.1 DRIPDB_MCP_TEST_PG_DB=chinook DRIPDB_MCP_TEST_PG_USER=test DRIPDB_MCP_TEST_PG_PASSWORD=test npm test
+docker compose -f test/compose.yml up -d --wait
+npm run test:integration
+docker compose -f test/compose.yml down
 ```
+
+Individual dialects can also be targeted via `npm run test:integration:mysql`, `npm run test:integration:mariadb`, or `npm run test:integration:postgres` (or pointed at custom instances via `DRIPDB_MCP_TEST_{MYSQL,MARIADB,PG}_{HOST,PORT,DB,USER,PASSWORD}`).
 
 ## AI-Native Development
 

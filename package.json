@@ -171,7 +171,11 @@
     "build": "node esbuild.config.js",
     "watch": "node esbuild.config.js --watch",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test test/core.test.mjs test/httpHost.test.mjs test/mcpProtocol.test.mjs test/packaging.test.mjs test/parquet.test.mjs test/tls.test.mjs",
+    "test:integration": "node test/run-integration.mjs all",
+    "test:integration:mysql": "node test/run-integration.mjs mysql",
+    "test:integration:mariadb": "node test/run-integration.mjs mariadb",
+    "test:integration:postgres": "node test/run-integration.mjs postgres",
     "package": "npm run build && npx --yes @vscode/vsce package",
     "vscode:prepublish": "node esbuild.config.js --production"
   },

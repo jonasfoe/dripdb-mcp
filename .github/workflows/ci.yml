@@ -20,7 +20,7 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v6
         with:
@@ -40,7 +40,7 @@ jobs:
         image: mysql:8.4
         env:
           MYSQL_ROOT_PASSWORD: root
-          MYSQL_DATABASE: chinook
+          MYSQL_DATABASE: driptest
           MYSQL_USER: test
           MYSQL_PASSWORD: test
         ports:
@@ -52,7 +52,7 @@ jobs:
           --health-retries=12
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v6
         with:
@@ -61,18 +61,11 @@ jobs:
 
       - run: npm ci
       - run: npm run build
-      - run: node test/seed-ci-mysql.mjs
+      - run: npm run test:integration:mysql
         env:
           DRIPDB_MCP_TEST_MYSQL_HOST: 127.0.0.1
           DRIPDB_MCP_TEST_MYSQL_PORT: 3306
-          DRIPDB_MCP_TEST_MYSQL_DB: chinook
-          DRIPDB_MCP_TEST_MYSQL_USER: test
-          DRIPDB_MCP_TEST_MYSQL_PASSWORD: test
-      - run: npm test
-        env:
-          DRIPDB_MCP_TEST_MYSQL_HOST: 127.0.0.1
-          DRIPDB_MCP_TEST_MYSQL_PORT: 3306
-          DRIPDB_MCP_TEST_MYSQL_DB: chinook
+          DRIPDB_MCP_TEST_MYSQL_DB: driptest
           DRIPDB_MCP_TEST_MYSQL_USER: test
           DRIPDB_MCP_TEST_MYSQL_PASSWORD: test
 
@@ -84,7 +77,7 @@ jobs:
         image: mariadb:11
         env:
           MARIADB_ROOT_PASSWORD: root
-          MARIADB_DATABASE: chinook
+          MARIADB_DATABASE: driptest
           MARIADB_USER: test
           MARIADB_PASSWORD: test
         ports:
@@ -96,7 +89,7 @@ jobs:
           --health-retries=12
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v6
         with:
@@ -105,20 +98,13 @@ jobs:
 
       - run: npm ci
       - run: npm run build
-      - run: node test/seed-ci-mysql.mjs
+      - run: npm run test:integration:mariadb
         env:
-          DRIPDB_MCP_TEST_MYSQL_HOST: 127.0.0.1
-          DRIPDB_MCP_TEST_MYSQL_PORT: 3306
-          DRIPDB_MCP_TEST_MYSQL_DB: chinook
-          DRIPDB_MCP_TEST_MYSQL_USER: test
-          DRIPDB_MCP_TEST_MYSQL_PASSWORD: test
-      - run: npm test
-        env:
-          DRIPDB_MCP_TEST_MYSQL_HOST: 127.0.0.1
-          DRIPDB_MCP_TEST_MYSQL_PORT: 3306
-          DRIPDB_MCP_TEST_MYSQL_DB: chinook
-          DRIPDB_MCP_TEST_MYSQL_USER: test
-          DRIPDB_MCP_TEST_MYSQL_PASSWORD: test
+          DRIPDB_MCP_TEST_MARIADB_HOST: 127.0.0.1
+          DRIPDB_MCP_TEST_MARIADB_PORT: 3306
+          DRIPDB_MCP_TEST_MARIADB_DB: driptest
+          DRIPDB_MCP_TEST_MARIADB_USER: test
+          DRIPDB_MCP_TEST_MARIADB_PASSWORD: test
 
   postgres-integration:
     runs-on: ubuntu-latest
@@ -127,19 +113,19 @@ jobs:
       postgres:
         image: postgres:16
         env:
-          POSTGRES_DB: chinook
+          POSTGRES_DB: driptest
           POSTGRES_USER: test
           POSTGRES_PASSWORD: test
         ports:
           - "5432:5432"
         options: >-
-          --health-cmd="pg_isready -h 127.0.0.1 -U test -d chinook"
+          --health-cmd="pg_isready -h 127.0.0.1 -U test -d driptest"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=12
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v6
         with:
@@ -148,17 +134,10 @@ jobs:
 
       - run: npm ci
       - run: npm run build
-      - run: node test/seed-ci-postgres.mjs
+      - run: npm run test:integration:postgres
         env:
           DRIPDB_MCP_TEST_PG_HOST: 127.0.0.1
           DRIPDB_MCP_TEST_PG_PORT: 5432
-          DRIPDB_MCP_TEST_PG_DB: chinook
-          DRIPDB_MCP_TEST_PG_USER: test
-          DRIPDB_MCP_TEST_PG_PASSWORD: test
-      - run: npm test
-        env:
-          DRIPDB_MCP_TEST_PG_HOST: 127.0.0.1
-          DRIPDB_MCP_TEST_PG_PORT: 5432
-          DRIPDB_MCP_TEST_PG_DB: chinook
+          DRIPDB_MCP_TEST_PG_DB: driptest
           DRIPDB_MCP_TEST_PG_USER: test
           DRIPDB_MCP_TEST_PG_PASSWORD: test
