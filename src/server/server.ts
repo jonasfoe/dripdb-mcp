@@ -464,15 +464,15 @@ export function createDripDbMcpServer(
     server.registerTool(
       "export_query",
       {
-        title: "Export Query Results to Workspace File",
+        title: "Export Query Results to Drop Directory",
         description:
-          `Stream a read-only SQL query directly into "${config.exportDir}" and return only the output path, schema, row count, and a 5-row sample. Use only when a task genuinely calls for a local file export (not to bypass run_query row caps). Supports 'csv' (default), 'tsv', and 'parquet' (a good option when already working in a compatible local pipeline such as DuckDB, Polars, Arrow-capable Python/R, or DripView). Refuses to overwrite existing files by default unless overwrite=true; set write_sql=true to also save the executed SQL to <outputPath>.sql.`,
+          `Stream a read-only SQL query directly into the dedicated drop directory "${config.exportDir}" as a flat file (no subdirectories) and return only the output path, size, schema, row count, and a 5-row sample. Use only when a task genuinely calls for a local file export (not to bypass run_query row caps). If the exported file is needed elsewhere in the workspace, move or copy it from "${config.exportDir}" using your own file tools. Supports 'csv' (default), 'tsv', and 'parquet' (a good option when already working in a compatible local pipeline such as DuckDB, Polars, Arrow-capable Python/R, or DripView). Refuses to overwrite existing files by default unless overwrite=true; set write_sql=true to also save the executed SQL to <outputPath>.sql.`,
         inputSchema: {
           sql: z.string().min(1).describe("Read-only SQL query to export."),
           filename: z
             .string()
             .min(1)
-            .describe("Relative output filename inside the allowlisted export directory."),
+            .describe("Plain output basename (no directory separators; extension is appended from format if omitted). Always written directly inside the dedicated export drop directory."),
           format: z
             .enum(["csv", "tsv", "parquet"])
             .default("csv")

@@ -40,6 +40,7 @@ const {
   normalizeMysqlScriptResults,
   normalizePgScriptResults,
   receiveConnectionParams,
+  resolveExportDirectory,
   resolveExportPath,
   sanitizeDbSkillTableName,
   sanitizeToolGate,
@@ -912,25 +913,74 @@ test("rate limiter, concurrency limiter, cell truncation, and CSV formatting beh
   );
 });
 
-test("resolveExportPath rejects directory traversal, absolute paths, and symlink escapes", () => {
+test("resolveExportDirectory allows dedicated subfolders and falls back on workspace root, ancestors, and filesystem root", () => {
+  const wsRoot = path.resolve(os.tmpdir(), "dripdb-ws-root");
+  const defaultDir = path.resolve(wsRoot, ".dripdb-exports");
+
+  assert.deepEqual(resolveExportDirectory("", wsRoot), {
+    path: defaultDir,
+    fellBackToDefault: false,
+  });
+  assert.deepEqual(resolveExportDirectory("tmp/db-exports", wsRoot), {
+    path: path.resolve(wsRoot, "tmp/db-exports"),
+    fellBackToDefault: false,
+  });
+
+  const dotRes = resolveExportDirectory(".", wsRoot);
+  assert.equal(dotRes.fellBackToDefault, true);
+  assert.equal(dotRes.path, defaultDir);
+  assert.match(dotRes.reason ?? "", /workspace root/i);
+
+  const dotNoWs = resolveExportDirectory(".");
+  assert.equal(dotNoWs.fellBackToDefault, true);
+  assert.equal(dotNoWs.path, path.resolve(".dripdb-exports"));
+
+  const parentRes = resolveExportDirectory("..", wsRoot);
+  assert.equal(parentRes.fellBackToDefault, true);
+  assert.equal(parentRes.path, defaultDir);
+  assert.match(parentRes.reason ?? "", /ancestor/i);
+
+  const fsRootRes = resolveExportDirectory(path.parse(wsRoot).root, wsRoot);
+  assert.equal(fsRootRes.fellBackToDefault, true);
+  assert.equal(fsRootRes.path, defaultDir);
+});
+
+test("resolveExportPath enforces flat basenames and rejects subdirectories, traversal, absolute paths, reserved prefixes, and symlinks", () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dripdb-mcp-test-"));
   const exportDir = path.join(tmpRoot, "exports");
-  const outsideDir = path.join(tmpRoot, "outside");
+  const outsideFile = path.join(tmpRoot, "outside.csv");
   fs.mkdirSync(exportDir, { recursive: true });
-  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.writeFileSync(outsideFile, "secret", "utf8");
 
-  const okPath = resolveExportPath(exportDir, "sub/orders", "csv");
-  assert.equal(okPath, path.join(fs.realpathSync(exportDir), "sub", "orders.csv"));
+  const okPath = resolveExportPath(exportDir, "orders", "csv");
+  assert.equal(okPath, path.join(fs.realpathSync(exportDir), "orders.csv"));
+  const okWithExt = resolveExportPath(exportDir, "orders.csv", "csv");
+  assert.equal(okWithExt, path.join(fs.realpathSync(exportDir), "orders.csv"));
 
-  assert.throws(() => resolveExportPath(exportDir, "../secret", "csv"), /escapes/i);
-  assert.throws(() => resolveExportPath(exportDir, "/etc/passwd", "csv"), /relative/i);
+  assert.throws(() => resolveExportPath(exportDir, "sub/orders", "csv"), /separator/i);
+  assert.throws(() => resolveExportPath(exportDir, "sub\\orders", "csv"), /separator/i);
+  assert.throws(() => resolveExportPath(exportDir, "../secret", "csv"), /separator/i);
+  assert.throws(() => resolveExportPath(exportDir, "/etc/passwd", "csv"), /basename/i);
   assert.throws(() => resolveExportPath(exportDir, "bad\0name", "csv"), /NUL/i);
-
-  const linkDir = path.join(exportDir, "escape-link");
-  fs.symlinkSync(outsideDir, linkDir);
+  assert.throws(() => resolveExportPath(exportDir, "..", "csv"), /basename/i);
   assert.throws(
-    () => resolveExportPath(exportDir, "escape-link/dump", "csv"),
-    /symlink escapes/i
+    () => resolveExportPath(exportDir, ".dripdb-stage-123-abc", "csv"),
+    /reserved/i
+  );
+
+  const linkFile = path.join(exportDir, "sym.csv");
+  fs.symlinkSync(outsideFile, linkFile);
+  assert.throws(
+    () => resolveExportPath(exportDir, "sym", "csv"),
+    /symlink/i
+  );
+
+  // Dangling symlink must also be rejected
+  const danglingLink = path.join(exportDir, "dangling.csv");
+  fs.symlinkSync(path.join(tmpRoot, "missing.csv"), danglingLink);
+  assert.throws(
+    () => resolveExportPath(exportDir, "dangling.csv", "csv"),
+    /symlink/i
   );
 
   fs.rmSync(tmpRoot, { recursive: true, force: true });

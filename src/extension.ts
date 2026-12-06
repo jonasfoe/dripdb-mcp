@@ -6,6 +6,7 @@ import { createCredentialRequest, receiveConnectionParams } from "./credentialIn
 import { computePolicyVersionSuffix } from "./policy";
 import { SelectionStore } from "./selectionStore";
 import { buildConfigFromConnectionParams, setServerLogger } from "./server/config";
+import { resolveExportDirectory } from "./server/guardrails";
 import { DripDbMcpHttpHost } from "./server/httpHost";
 import { buildServerLabel, detectLoopbackProxyHazard } from "./serverDefinition";
 import type {
@@ -39,16 +40,16 @@ function getRuntimeSettings(): McpRuntimeSettings {
   };
 }
 
-function resolveWorkspaceExportDir(exportDirectory: string): string {
-  const trimmed = exportDirectory.trim() || ".dripdb-exports";
-  if (path.isAbsolute(trimmed)) {
-    return path.resolve(trimmed);
-  }
+function resolveWorkspaceExportDir(
+  exportDirectory: string,
+  onWarning?: (reason: string) => void
+): string {
   const firstFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-  if (firstFolder) {
-    return path.resolve(firstFolder, trimmed);
+  const resolved = resolveExportDirectory(exportDirectory, firstFolder);
+  if (resolved.fellBackToDefault && resolved.reason) {
+    onWarning?.(resolved.reason);
   }
-  return path.resolve(trimmed);
+  return resolved.path;
 }
 
 async function getDripDbApi(): Promise<DripDbApiV1 | undefined> {
@@ -100,6 +101,14 @@ export function activate(
   const blockedByTrust = new Set<string>();
   let promptedTrust = false;
   let lastProxyWarning = "";
+  let lastExportDirWarning = "";
+
+  const warnExportDir = (reason: string) => {
+    if (reason && reason !== lastExportDirWarning) {
+      lastExportDirWarning = reason;
+      log(`[warn] ${reason}`);
+    }
+  };
 
   const log = (msg: string) => {
     output.appendLine(`[${new Date().toISOString()}] ${msg}`);
@@ -341,7 +350,8 @@ export function activate(
       blockedByTrust.delete(conn.id);
       const currentSettings = getRuntimeSettings();
       const resolvedExportDir = resolveWorkspaceExportDir(
-        currentSettings.exportDirectory
+        currentSettings.exportDirectory,
+        warnExportDir
       );
       const policy = selectionStore.getPolicy(conn.id);
       return buildConfigFromConnectionParams({
@@ -383,7 +393,8 @@ export function activate(
           log(`[warn] ${proxyWarn}`);
         }
         const resolvedExportDir = resolveWorkspaceExportDir(
-          settings.exportDirectory
+          settings.exportDirectory,
+          warnExportDir
         );
 
         if (!isDripDbTrustConfigured()) {

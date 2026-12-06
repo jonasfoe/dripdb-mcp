@@ -89,9 +89,79 @@ function extensionForFormat(format: ExportFormat): string {
   }
 }
 
+export interface ExportDirectoryResolution {
+  path: string;
+  fellBackToDefault: boolean;
+  reason?: string;
+}
+
 /**
- * Resolve an export filename strictly inside `exportRootDir`, preventing
- * directory traversal, absolute paths, NUL bytes, and symlink escapes.
+ * Resolve `dripdbMcp.exportDirectory` into a dedicated drop-box folder.
+ * Rejects filesystem roots, the workspace root (`"."`), and ancestors of the
+ * workspace root so `export_query` cannot write into arbitrary project trees
+ * when an agent operates under stricter workspace write boundaries.
+ */
+export function resolveExportDirectory(
+  configuredDir: string,
+  workspaceRoot?: string
+): ExportDirectoryResolution {
+  const defaultPath = workspaceRoot
+    ? path.resolve(workspaceRoot, ".dripdb-exports")
+    : path.resolve(".dripdb-exports");
+
+  const trimmed = configuredDir.trim();
+  if (!trimmed) {
+    return { path: defaultPath, fellBackToDefault: false };
+  }
+  if (!workspaceRoot && trimmed === ".") {
+    return {
+      path: defaultPath,
+      fellBackToDefault: true,
+      reason:
+        'Export directory "." is disallowed; using default ".dripdb-exports" drop directory.',
+    };
+  }
+
+  const candidate = path.isAbsolute(trimmed)
+    ? path.resolve(trimmed)
+    : workspaceRoot
+      ? path.resolve(workspaceRoot, trimmed)
+      : path.resolve(trimmed);
+
+  if (path.dirname(candidate) === candidate) {
+    return {
+      path: defaultPath,
+      fellBackToDefault: true,
+      reason: `Export directory "${candidate}" cannot be a filesystem root; using default "${defaultPath}".`,
+    };
+  }
+
+  if (workspaceRoot) {
+    const wsResolved = path.resolve(workspaceRoot);
+    const relToWs = path.relative(candidate, wsResolved);
+    if (relToWs === "") {
+      return {
+        path: defaultPath,
+        fellBackToDefault: true,
+        reason: `Export directory cannot be the workspace root ("."); using default "${defaultPath}".`,
+      };
+    }
+    if (!relToWs.startsWith("..") && !path.isAbsolute(relToWs)) {
+      return {
+        path: defaultPath,
+        fellBackToDefault: true,
+        reason: `Export directory "${candidate}" cannot be an ancestor of the workspace root; using default "${defaultPath}".`,
+      };
+    }
+  }
+
+  return { path: candidate, fellBackToDefault: false };
+}
+
+/**
+ * Resolve a flat export basename strictly inside `exportRootDir`, preventing
+ * subdirectories, directory traversal, absolute paths, NUL bytes, reserved
+ * staging prefixes, and symlink escapes.
  */
 export function resolveExportPath(
   exportRootDir: string,
@@ -105,8 +175,23 @@ export function resolveExportPath(
   if (trimmed.includes("\0")) {
     throw new Error("Export filename contains invalid NUL byte.");
   }
-  if (path.isAbsolute(trimmed)) {
-    throw new Error("Export filename must be relative to the allowlisted export directory.");
+  if (path.isAbsolute(trimmed) || /^[A-Za-z]:/.test(trimmed)) {
+    throw new Error(
+      "Export filename must be a plain basename inside the dedicated export directory."
+    );
+  }
+  if (trimmed.includes("/") || trimmed.includes("\\")) {
+    throw new Error(
+      "Export filename must be a plain basename without directory separators (exports always write directly into the dedicated export directory; move the file afterward if needed)."
+    );
+  }
+  if (trimmed === "." || trimmed === "..") {
+    throw new Error("Export filename must be a valid file basename.");
+  }
+  if (trimmed.startsWith(".dripdb-stage-")) {
+    throw new Error(
+      'Export filename cannot start with the reserved ".dripdb-stage-" staging prefix.'
+    );
   }
 
   const rootResolved = path.resolve(exportRootDir);
@@ -114,30 +199,33 @@ export function resolveExportPath(
   const rootReal = fs.realpathSync(rootResolved);
 
   const ext = extensionForFormat(format);
-  const withExt = trimmed.toLowerCase().endsWith(ext) ? trimmed : `${trimmed}${ext}`;
-  const candidate = path.resolve(rootReal, withExt);
+  const withExt = trimmed.toLowerCase().endsWith(ext)
+    ? trimmed
+    : `${trimmed}${ext}`;
+  if (path.basename(withExt) !== withExt) {
+    throw new Error("Export filename must be a plain basename.");
+  }
+
+  const candidate = path.join(rootReal, withExt);
   const rel = path.relative(rootReal, candidate);
-
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
-    throw new Error("Export path escapes the allowlisted export directory.");
+  if (rel !== withExt) {
+    throw new Error("Export path escapes the dedicated export directory.");
   }
 
-  const parentDir = path.dirname(candidate);
-  fs.mkdirSync(parentDir, { recursive: true });
-  const parentReal = fs.realpathSync(parentDir);
-  const parentRel = path.relative(rootReal, parentReal);
-  if (parentRel.startsWith("..") || path.isAbsolute(parentRel)) {
-    throw new Error("Export parent directory symlink escapes the allowlisted export directory.");
-  }
-
-  if (fs.existsSync(candidate)) {
+  try {
     const stat = fs.lstatSync(candidate);
     if (stat.isSymbolicLink()) {
-      throw new Error("Refusing to overwrite a symlink inside the export directory.");
+      throw new Error(
+        "Refusing to overwrite a symlink inside the export directory."
+      );
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw err;
     }
   }
 
-  return path.join(parentReal, path.basename(candidate));
+  return candidate;
 }
 
 /**

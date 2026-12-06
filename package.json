@@ -157,7 +157,7 @@
         "dripdbMcp.exportDirectory": {
           "type": "string",
           "default": ".dripdb-exports",
-          "description": "Workspace-relative (or absolute allowlisted) directory where export_query writes CSV, TSV, and Parquet dumps."
+          "description": "Dedicated drop-box directory where export_query writes flat CSV, TSV, and Parquet dumps (workspace root '.' and ancestor directories are disallowed and fall back to '.dripdb-exports')."
         },
         "dripdbMcp.dbSkillTable": {
           "type": "string",

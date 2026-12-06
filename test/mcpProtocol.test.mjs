@@ -326,7 +326,7 @@ test("MCP protocol: hides off tools, enforces requireReason, fails closed, and h
     },
   });
   assert.equal(traversalRes.isError, true);
-  assert.match(traversalRes.content[0].text, /escapes/i);
+  assert.match(traversalRes.content[0].text, /basename|separator|escapes/i);
 
   await client.close();
   await server.close();

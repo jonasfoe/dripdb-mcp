@@ -50,6 +50,7 @@ export {
   ConcurrencyLimiter,
   estimateRowBytes,
   isDdlSqlStatement,
+  resolveExportDirectory,
   resolveExportPath,
   TokenBucketRateLimiter,
   truncateCell,
