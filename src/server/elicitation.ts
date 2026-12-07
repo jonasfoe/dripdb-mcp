@@ -153,11 +153,14 @@ export function formatSqlForDisplay(sql: string): string {
   return out;
 }
 
-function formatSqlFence(sql: string, maxBytes: number): string {
+function formatSqlFence(sql: string): string {
   const formatted = formatSqlForDisplay(sql);
-  const truncated = truncateUtf8String(formatted, maxBytes);
-  const fence = truncated.includes("```") ? "````" : "```";
-  return `${fence}sql\n${truncated}\n${fence}`;
+  const runs = formatted.match(/`+/g);
+  const maxBacktickRun = runs
+    ? runs.reduce((max, run) => Math.max(max, run.length), 0)
+    : 0;
+  const fence = "`".repeat(Math.max(3, maxBacktickRun + 1));
+  return `${fence}sql\n${formatted}\n${fence}`;
 }
 
 function escapePipe(text: string): string {
@@ -294,24 +297,6 @@ export function formatMarkdownTable(
   return lines.join("\n");
 }
 
-function boundMarkdownMessage(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text, "utf8") <= maxBytes) {
-    return text;
-  }
-  const suffix = "\n…[truncated]";
-  const clipped = truncateUtf8String(
-    text,
-    Math.max(64, maxBytes - Buffer.byteLength(suffix, "utf8"))
-  );
-  // Close any dangling triple/quadruple code fence introduced by truncation.
-  const fenceMatches = clipped.match(/^`{3,4}/gm);
-  if (fenceMatches && fenceMatches.length % 2 === 1) {
-    const opener = fenceMatches[fenceMatches.length - 1];
-    return truncateUtf8String(`${clipped}\n${opener}`, maxBytes);
-  }
-  return clipped;
-}
-
 export function formatBeforeExecutionMessage(opts: {
   toolName: McpToolName;
   connectionName: string;
@@ -334,9 +319,9 @@ export function formatBeforeExecutionMessage(opts: {
     );
   }
   if (opts.sql?.trim()) {
-    blocks.push(formatSqlFence(opts.sql, 700));
+    blocks.push(formatSqlFence(opts.sql));
   }
-  return boundMarkdownMessage(blocks.join("\n\n"), 1800);
+  return blocks.join("\n\n");
 }
 
 export function formatResultReviewMessage(opts: {
@@ -356,7 +341,7 @@ export function formatResultReviewMessage(opts: {
     blocks.push(`**Purpose:** ${truncateUtf8String(opts.reason.trim(), 240)}`);
   }
   if (opts.sql?.trim()) {
-    blocks.push(formatSqlFence(opts.sql, 500));
+    blocks.push(formatSqlFence(opts.sql));
   }
   blocks.push(`**Result:** ${truncateUtf8String(opts.summaryLine, 240)}`);
 
@@ -371,7 +356,7 @@ export function formatResultReviewMessage(opts: {
     );
   }
 
-  return boundMarkdownMessage(blocks.join("\n\n"), 2600);
+  return blocks.join("\n\n");
 }
 
 export async function requestUserConfirmation(

@@ -272,7 +272,32 @@ export class PostgresAdapter implements DbAdapter {
     }
   }
 
-  public async listTables(signal?: AbortSignal): Promise<TableSummary[]> {
+  public async listSchemas(signal?: AbortSignal): Promise<string[]> {
+    const client = await this.pool.connect();
+    try {
+      await this.prepareReadOnlyTx(client);
+      const res = await this.withAbortHandler(client, signal, () =>
+        client.query<{ nspname: string }>(
+          `SELECT nspname
+           FROM pg_namespace
+           WHERE nspname NOT IN ('pg_catalog', 'information_schema')
+             AND nspname NOT LIKE 'pg_toast%'
+             AND nspname NOT LIKE 'pg_temp_%'
+           ORDER BY nspname ASC`
+        )
+      );
+      return res.rows.map((r) => String(r.nspname));
+    } finally {
+      await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+  }
+
+  public async listTables(
+    schema?: string,
+    signal?: AbortSignal
+  ): Promise<TableSummary[]> {
+    const targetSchema = schema?.trim();
     const client = await this.pool.connect();
     try {
       await this.prepareReadOnlyTx(client);
@@ -298,8 +323,13 @@ export class PostgresAdapter implements DbAdapter {
            FROM pg_class c
            JOIN pg_namespace n ON n.oid = c.relnamespace
            WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
-             AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-           ORDER BY n.nspname ASC, c.relname ASC`
+             AND ${
+               targetSchema
+                 ? "n.nspname = $1"
+                 : "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%'"
+             }
+           ORDER BY n.nspname ASC, c.relname ASC`,
+          targetSchema ? [targetSchema] : []
         )
       );
 
@@ -318,9 +348,10 @@ export class PostgresAdapter implements DbAdapter {
 
   public async describeTable(
     table: string,
-    schema = "public",
+    schema?: string,
     signal?: AbortSignal
   ): Promise<ColumnDescription[]> {
+    const targetSchema = schema?.trim() || "public";
     const client = await this.pool.connect();
     try {
       await this.prepareReadOnlyTx(client);
@@ -352,12 +383,12 @@ export class PostgresAdapter implements DbAdapter {
            FROM information_schema.columns c
            WHERE c.table_schema = $1 AND c.table_name = $2
            ORDER BY c.ordinal_position ASC`,
-          [schema, table]
+          [targetSchema, table]
         )
       );
 
       if (res.rows.length === 0) {
-        throw new Error(`Table '${schema}.${table}' not found.`);
+        throw new Error(`Table '${targetSchema}.${table}' not found.`);
       }
 
       return res.rows.map((r) => ({

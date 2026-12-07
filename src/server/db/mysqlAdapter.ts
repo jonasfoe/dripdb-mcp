@@ -439,7 +439,30 @@ export class MysqlAdapter implements DbAdapter {
     }
   }
 
-  public async listTables(signal?: AbortSignal): Promise<TableSummary[]> {
+  public async listSchemas(signal?: AbortSignal): Promise<string[]> {
+    const conn = await this.pool.getConnection();
+    try {
+      await this.prepareReadOnlySession(conn);
+      const [rows] = await this.withTimeoutAndAbort(conn, signal, () =>
+        conn.query<mysql.RowDataPacket[]>(
+          `SELECT SCHEMA_NAME
+           FROM information_schema.SCHEMATA
+           WHERE SCHEMA_NAME NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
+           ORDER BY SCHEMA_NAME ASC`
+        )
+      );
+      return rows.map((r) => String(r.SCHEMA_NAME));
+    } finally {
+      await conn.query("ROLLBACK").catch(() => {});
+      conn.release();
+    }
+  }
+
+  public async listTables(
+    schema?: string,
+    signal?: AbortSignal
+  ): Promise<TableSummary[]> {
+    const targetSchema = schema?.trim() || this.config.database;
     const conn = await this.pool.getConnection();
     try {
       await this.prepareReadOnlySession(conn);
@@ -449,7 +472,7 @@ export class MysqlAdapter implements DbAdapter {
            FROM information_schema.TABLES
            WHERE TABLE_SCHEMA = ?
            ORDER BY TABLE_NAME ASC`,
-          [this.config.database]
+          [targetSchema]
         )
       );
       return rows.map((r) => ({
@@ -470,9 +493,10 @@ export class MysqlAdapter implements DbAdapter {
 
   public async describeTable(
     table: string,
-    _schema?: string,
+    schema?: string,
     signal?: AbortSignal
   ): Promise<ColumnDescription[]> {
+    const targetSchema = schema?.trim() || this.config.database;
     const conn = await this.pool.getConnection();
     try {
       await this.prepareReadOnlySession(conn);
@@ -482,12 +506,12 @@ export class MysqlAdapter implements DbAdapter {
            FROM information_schema.COLUMNS
            WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
            ORDER BY ORDINAL_POSITION ASC`,
-          [this.config.database, table]
+          [targetSchema, table]
         )
       );
       if (rows.length === 0) {
         throw new Error(
-          `Table '${table}' not found in database '${this.config.database}'.`
+          `Table '${table}' not found in database '${targetSchema}'.`
         );
       }
       return rows.map((r) => ({

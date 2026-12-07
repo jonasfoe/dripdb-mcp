@@ -499,17 +499,49 @@ test("executeWithPolicy enforces fail-closed elicitation for confirm_before, rev
   assert.deepEqual(bothAccept.result, { count: 42 });
 });
 
-test("formatResultReviewMessage and formatMarkdownTable format SQL fences, GFM tables, and bounded output", () => {
+test("formatBeforeExecutionMessage, formatResultReviewMessage, and formatMarkdownTable preserve full SQL and bound metadata", () => {
+  const longSql =
+    "SELECT " +
+    Array.from({ length: 750 }, (_, i) => `col_${i}`).join(", ") +
+    "\nFROM big_db.orders o\nJOIN other_db.customers c ON c.id = o.customer_id\nWHERE o.status = 'SHIPPED'\nORDER BY o.id DESC";
+  assert.equal(Buffer.byteLength(longSql, "utf8") > 5000, true);
+
+  const beforeMsg = formatBeforeExecutionMessage({
+    toolName: "export_query",
+    connectionName: "BigDB",
+    dialect: "mysql",
+    reason: "r".repeat(500),
+    detailLines: [`Destination: /tmp/${"d".repeat(400)}`],
+    sql: longSql,
+  });
+  assert.equal(beforeMsg.includes(longSql), true);
+  assert.equal(beforeMsg.includes("ORDER BY o.id DESC"), true);
+  assert.match(beforeMsg, /\*\*Purpose:\*\* r+…/);
+
   const msg = formatResultReviewMessage({
     toolName: "run_query",
     connectionName: "BigDB",
     dialect: "mysql",
     reason: "r".repeat(500),
-    sql: "SELECT " + "x,".repeat(500) + "1",
-    summaryLine: "Returned 100 rows",
+    sql: longSql,
+    summaryLine: "Returned 100 rows " + "s".repeat(400),
     previewLines: Array.from({ length: 10 }, (_, i) => `row-${i}-${"z".repeat(400)}`),
   });
-  assert.equal(Buffer.byteLength(msg, "utf8") <= 2600, true);
+  assert.equal(msg.includes(longSql), true);
+  assert.equal(msg.includes("ORDER BY o.id DESC"), true);
+  assert.match(msg, /\*\*Purpose:\*\* r+…/);
+  assert.match(msg, /\*\*Result:\*\* Returned 100 rows s+…/);
+  assert.equal(msg.includes("row-5-"), false);
+
+  // SQL containing triple backticks gets a longer fence so the SQL fence never breaks
+  const backtickSql = "SELECT '```' AS marker, id FROM notes";
+  const fencedMsg = formatBeforeExecutionMessage({
+    toolName: "run_query",
+    connectionName: "BigDB",
+    dialect: "mysql",
+    sql: backtickSql,
+  });
+  assert.match(fencedMsg, /````sql\nSELECT '```' AS marker, id\nFROM notes\n````/);
 
   // Single-row wide result -> vertical Column | Value table + preserved COUNT(*) in ```sql fence
   const wideSingle = formatResultReviewMessage({

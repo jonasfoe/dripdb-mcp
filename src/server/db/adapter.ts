@@ -24,7 +24,8 @@ export interface ExportQueryOptions {
 
 export interface DbAdapter {
   getServerInfo?(signal?: AbortSignal): Promise<ServerBackendInfo | null>;
-  listTables(signal?: AbortSignal): Promise<TableSummary[]>;
+  listSchemas?(signal?: AbortSignal): Promise<string[]>;
+  listTables(schema?: string, signal?: AbortSignal): Promise<TableSummary[]>;
   describeTable(
     table: string,
     schema?: string,

@@ -166,12 +166,18 @@ export function createDripDbMcpServer(
 
   const listPolicy = config.toolPolicies.list_tables;
   if (listPolicy.gate !== "off") {
+    const schemaParamDesc =
+      config.dialect === "postgres"
+        ? "Optional schema name to filter tables (defaults to all non-system schemas)."
+        : `Optional database/schema name on the same host (defaults to "${config.database}").`;
+
     server.registerTool(
       "list_tables",
       {
         title: "List Database Tables",
-        description: `List tables and views in "${config.connectionName}" (${config.dialect}) with estimated row counts.`,
+        description: `List tables and views in "${config.connectionName}" (${config.dialect}) with estimated row counts, plus \`accessibleSchemas\` (accessible databases/schemas on the connection). Pass optional \`schema\` to inspect another accessible database/schema.`,
         inputSchema: {
+          schema: z.string().min(1).optional().describe(schemaParamDesc),
           reason: buildReasonSchema(listPolicy.requireReason),
         },
         annotations: {
@@ -181,8 +187,19 @@ export function createDripDbMcpServer(
           openWorldHint: false,
         },
       },
-      async ({ reason }, extra) => {
+      async ({ schema, reason }, extra) => {
         try {
+          const targetSchema =
+            schema?.trim() ||
+            (config.dialect === "postgres" ? undefined : config.database);
+          const detailLines =
+            config.dialect === "postgres"
+              ? [
+                  `Database: ${config.database}`,
+                  ...(targetSchema ? [`Schema: ${targetSchema}`] : []),
+                ]
+              : [`Database/schema: ${targetSchema}`];
+
           const outcome = await executeWithPolicy({
             client: server.server,
             toolName: "list_tables",
@@ -193,19 +210,30 @@ export function createDripDbMcpServer(
               connectionName: config.connectionName,
               dialect: config.dialect,
               reason,
-              detailLines: [`Database: ${config.database}`],
+              detailLines,
             }),
             execute: () =>
-              runGuarded(extra.signal, listPolicy.rateLimited, () =>
-                adapter.listTables(extra.signal)
-              ),
-            formatReviewMessage: (tables) =>
-              formatResultReviewMessage({
+              runGuarded(extra.signal, listPolicy.rateLimited, async () => {
+                const tables = await adapter.listTables(
+                  targetSchema,
+                  extra.signal
+                );
+                const accessibleSchemas = adapter.listSchemas
+                  ? await adapter.listSchemas(extra.signal)
+                  : undefined;
+                return { tables, accessibleSchemas };
+              }),
+            formatReviewMessage: ({ tables, accessibleSchemas }) => {
+              const scopeNote = targetSchema ? ` in ${targetSchema}` : "";
+              const schemasNote = accessibleSchemas
+                ? ` (${accessibleSchemas.length} accessible schema(s))`
+                : "";
+              return formatResultReviewMessage({
                 toolName: "list_tables",
                 connectionName: config.connectionName,
                 dialect: config.dialect,
                 reason,
-                summaryLine: `Found ${tables.length} table(s)/view(s).`,
+                summaryLine: `Found ${tables.length} table(s)/view(s)${scopeNote}${schemasNote}.`,
                 previewTable: {
                   columns: ["Table", "Type", "Est. Rows"],
                   rows: tables
@@ -213,14 +241,19 @@ export function createDripDbMcpServer(
                     .map((t) => [t.qualifiedName, t.tableType, t.estimatedRows]),
                   totalRows: tables.length,
                 },
-              }),
+              });
+            },
           });
           if (outcome.declined) return errorContent(outcome.message);
           return jsonContent({
             connection: config.connectionName,
             dialect: config.dialect,
             database: config.database,
-            tables: outcome.result,
+            ...(targetSchema ? { schema: targetSchema } : {}),
+            ...(outcome.result.accessibleSchemas
+              ? { accessibleSchemas: outcome.result.accessibleSchemas }
+              : {}),
+            tables: outcome.result.tables,
           });
         } catch (err) {
           return errorContent(formatErrorMessage(err));
@@ -236,15 +269,22 @@ export function createDripDbMcpServer(
       {
         title: "Describe Table Columns",
         description:
-          "Inspect column names, data types, nullability, defaults, and index hints for a table.",
+          "Inspect column names, data types, nullability, defaults, and index hints for a table in the connected database/schema or any accessible database/schema on the same host.",
         inputSchema: {
-          table: z.string().min(1).describe("Table name to describe."),
+          table: z
+            .string()
+            .min(1)
+            .describe(
+              "Table name to describe (or 'schema.table' / 'database.table' when `schema` is omitted)."
+            ),
           schema: z
             .string()
             .min(1)
             .optional()
             .describe(
-              "Schema name (PostgreSQL defaults to 'public'; MySQL uses the connected database)."
+              config.dialect === "postgres"
+                ? "Schema name (defaults to 'public')."
+                : `Database/schema name on the same host (defaults to "${config.database}").`
             ),
           reason: buildReasonSchema(describePolicy.requireReason),
         },
@@ -257,8 +297,20 @@ export function createDripDbMcpServer(
       },
       async ({ table, schema, reason }, extra) => {
         try {
+          const trimmedTable = table.trim();
+          const trimmedSchema = schema?.trim();
+          let resolvedSchema = trimmedSchema || undefined;
+          let resolvedTable = trimmedTable;
+          if (!resolvedSchema) {
+            const parts = trimmedTable.split(".");
+            if (parts.length === 2 && parts[0].trim() && parts[1].trim()) {
+              resolvedSchema = parts[0].trim();
+              resolvedTable = parts[1].trim();
+            }
+          }
           const targetSchema =
-            schema ?? (config.dialect === "postgres" ? "public" : config.database);
+            resolvedSchema ??
+            (config.dialect === "postgres" ? "public" : config.database);
           const outcome = await executeWithPolicy({
             client: server.server,
             toolName: "describe_table",
@@ -269,11 +321,11 @@ export function createDripDbMcpServer(
               connectionName: config.connectionName,
               dialect: config.dialect,
               reason,
-              detailLines: [`Target: ${targetSchema}.${table}`],
+              detailLines: [`Target: ${targetSchema}.${resolvedTable}`],
             }),
             execute: () =>
               runGuarded(extra.signal, describePolicy.rateLimited, () =>
-                adapter.describeTable(table, schema, extra.signal)
+                adapter.describeTable(resolvedTable, targetSchema, extra.signal)
               ),
             formatReviewMessage: (columns) =>
               formatResultReviewMessage({
@@ -281,7 +333,7 @@ export function createDripDbMcpServer(
                 connectionName: config.connectionName,
                 dialect: config.dialect,
                 reason,
-                summaryLine: `${targetSchema}.${table}: ${columns.length} column(s).`,
+                summaryLine: `${targetSchema}.${resolvedTable}: ${columns.length} column(s).`,
                 previewTable: {
                   columns: ["Column", "Type", "Nullable", "Key"],
                   rows: columns
@@ -298,7 +350,7 @@ export function createDripDbMcpServer(
           });
           if (outcome.declined) return errorContent(outcome.message);
           return jsonContent({
-            table,
+            table: resolvedTable,
             schema: targetSchema,
             columns: outcome.result,
           });

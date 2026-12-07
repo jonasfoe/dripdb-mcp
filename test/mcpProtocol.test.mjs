@@ -57,8 +57,23 @@ function makeMockAdapter() {
   const calls = [];
   const adapter = {
     calls,
-    async listTables() {
-      calls.push("listTables");
+    async listSchemas() {
+      calls.push("listSchemas");
+      return ["chinook", "reporting"];
+    },
+    async listTables(schema) {
+      calls.push(`listTables:${schema ?? ""}`);
+      if (schema === "reporting") {
+        return [
+          {
+            schema: "reporting",
+            name: "DailySales",
+            qualifiedName: "reporting.DailySales",
+            tableType: "BASE TABLE",
+            estimatedRows: 42,
+          },
+        ];
+      }
       return [
         {
           schema: "chinook",
@@ -69,8 +84,8 @@ function makeMockAdapter() {
         },
       ];
     },
-    async describeTable(table) {
-      calls.push(`describeTable:${table}`);
+    async describeTable(table, schema) {
+      calls.push(`describeTable:${schema ?? ""}.${table}`);
       return [
         {
           name: "CustomerId",
@@ -210,13 +225,46 @@ test("MCP protocol: hides off tools, enforces requireReason, fails closed, and h
   });
   assert.equal(missingReasonRes.isError, true);
 
-  // Valid reason succeeds for allow tool
+  // Valid reason succeeds for allow tool and includes accessibleSchemas
   const listRes = await client.callTool({
     name: "list_tables",
     arguments: { reason: "Discover schema tables" },
   });
   assert.equal(listRes.isError, undefined);
-  assert.match(listRes.content[0].text, /chinook\.Customer/);
+  const listPayload = JSON.parse(listRes.content[0].text);
+  assert.deepEqual(listPayload.accessibleSchemas, ["chinook", "reporting"]);
+  assert.equal(listPayload.schema, "chinook");
+  assert.equal(listPayload.tables[0].qualifiedName, "chinook.Customer");
+
+  // Cross-database list_tables and describe_table forward target schema/database
+  const otherListRes = await client.callTool({
+    name: "list_tables",
+    arguments: { schema: "reporting", reason: "Inspect reporting DB" },
+  });
+  assert.equal(otherListRes.isError, undefined);
+  const otherListPayload = JSON.parse(otherListRes.content[0].text);
+  assert.equal(otherListPayload.schema, "reporting");
+  assert.equal(otherListPayload.tables[0].qualifiedName, "reporting.DailySales");
+
+  const describeExplicit = await client.callTool({
+    name: "describe_table",
+    arguments: { table: "DailySales", schema: "reporting" },
+  });
+  assert.equal(describeExplicit.isError, undefined);
+  const descExplicitPayload = JSON.parse(describeExplicit.content[0].text);
+  assert.equal(descExplicitPayload.schema, "reporting");
+  assert.equal(descExplicitPayload.table, "DailySales");
+  assert.equal(adapter.calls.includes("describeTable:reporting.DailySales"), true);
+
+  const describeQualified = await client.callTool({
+    name: "describe_table",
+    arguments: { table: "reporting.MonthlyRollup" },
+  });
+  assert.equal(describeQualified.isError, undefined);
+  const descQualPayload = JSON.parse(describeQualified.content[0].text);
+  assert.equal(descQualPayload.schema, "reporting");
+  assert.equal(descQualPayload.table, "MonthlyRollup");
+  assert.equal(adapter.calls.includes("describeTable:reporting.MonthlyRollup"), true);
 
   // review_results runs query, prompts with preview, and redacts when declined
   elicitationActions.push({ action: "decline" });
@@ -245,13 +293,18 @@ test("MCP protocol: hides off tools, enforces requireReason, fails closed, and h
   assert.equal(acceptedRun.isError, undefined);
   assert.match(acceptedRun.content[0].text, /hannah@example\.com/);
 
-  // export_query confirm_before blocks adapter when declined
+  // export_query confirm_before blocks adapter when declined and shows full untruncated SQL
+  const largeConfirmSql =
+    "SELECT " +
+    Array.from({ length: 600 }, (_, i) => `col_${i}`).join(", ") +
+    "\nFROM reporting.orders\nWHERE id > 0\nORDER BY id DESC";
+  assert.equal(Buffer.byteLength(largeConfirmSql, "utf8") > 4000, true);
   const callsBeforeExportDecline = adapter.calls.length;
   elicitationActions.push({ action: "decline" });
   const declinedExport = await client.callTool({
     name: "export_query",
     arguments: {
-      sql: "SELECT 1, '007'",
+      sql: largeConfirmSql,
       filename: "out",
       format: "parquet",
       reason: "Export sample to Parquet",
@@ -259,6 +312,8 @@ test("MCP protocol: hides off tools, enforces requireReason, fails closed, and h
   });
   assert.equal(declinedExport.isError, true);
   assert.equal(adapter.calls.length, callsBeforeExportDecline);
+  assert.equal(seenMessages.at(-1).includes(largeConfirmSql), true);
+  assert.equal(seenMessages.at(-1).includes("ORDER BY id DESC"), true);
 
   // export_query confirm_before writes real Parquet when accepted
   elicitationActions.push({ action: "accept", content: { approve: true } });
@@ -649,6 +704,27 @@ test("MCP protocol: hides off tools, enforces requireReason, fails closed, and h
   assert.equal(approvedReviewPayload.fileSizeBytes > 0, true);
   const revealedTable = readParquetFile(approvedReviewPayload.filePath);
   assert.equal(revealedTable.getChild("code").get(0), "007");
+
+  // Large SQL (> 4 KB) is never truncated in review_results elicitation dialogs
+  const largeSql =
+    "SELECT " +
+    Array.from({ length: 600 }, (_, i) => `field_${i}`).join(", ") +
+    "\nFROM reporting.orders\nWHERE id > 0\nORDER BY id DESC";
+  assert.equal(Buffer.byteLength(largeSql, "utf8") > 4000, true);
+
+  reviewDecisions.push({ action: "decline" });
+  const largeReviewExport = await reviewClient.callTool({
+    name: "export_query",
+    arguments: {
+      sql: largeSql,
+      filename: "large_review",
+      format: "csv",
+      reason: "Verify full SQL in review",
+    },
+  });
+  assert.equal(largeReviewExport.isError, true);
+  assert.equal(reviewPrompts.at(-1).message.includes(largeSql), true);
+  assert.equal(reviewPrompts.at(-1).message.includes("ORDER BY id DESC"), true);
 
   await reviewClient.close();
   await reviewServer.close();

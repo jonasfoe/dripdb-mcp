@@ -253,12 +253,17 @@ export function buildServerInstructions(
   const writeEnabled = config.toolPolicies.execute_write.gate !== "off";
   const scriptEnabled = config.toolPolicies.execute_script.gate !== "off";
 
+  const schemaDiscoveryGuidance =
+    config.dialect === "postgres"
+      ? "1. Discover schema before querying: start with `list_tables` (returns `accessibleSchemas` and tables; pass `schema` to filter a specific schema), inspect columns/keys with `describe_table` (pass `schema` when inspecting outside `public`), and use `explain_query` before heavy joins or large table scans."
+      : "1. Discover schema before querying: start with `list_tables` (returns `accessibleSchemas` for all accessible databases on the host without needing `SHOW DATABASES`, and accepts `schema` to list tables in another database), inspect columns/keys with `describe_table` (pass `schema` or `database.table` for cross-database tables), and use `explain_query` before heavy joins or large table scans.";
+
   const lines: string[] = [
     `You are connected to "${config.connectionName}" (backend: ${backendLabel}, database: "${config.database}") via DripDB MCP.`,
     `Enabled tools: ${enabledToolSummary}.`,
     "",
     "Workflow & Guardrails:",
-    "1. Discover schema before querying: start with `list_tables`, inspect columns/keys with `describe_table`, and use `explain_query` before heavy joins or large table scans.",
+    schemaDiscoveryGuidance,
     `2. \`run_query\` and \`export_query\` execute single SQL statements inside READ ONLY transactions (no multi-statement \`;\` chaining or temp tables). Use \`run_query\` for targeted filters, aggregations, and bounded previews (capped at ${config.maxPreviewRows} rows and ${config.maxPayloadBytes} UTF-8 bytes).`,
     "3. Do not use `export_query` merely to bypass `run_query` preview limits; reserve it for tasks that genuinely require writing a dataset to disk or local downstream processing. `csv` is the universal default; choose `format=\"parquet\"` when already working with a compatible local pipeline (e.g., DuckDB, Polars, Arrow-capable Python/R, or DripView).",
   ];
