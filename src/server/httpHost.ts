@@ -379,6 +379,12 @@ export class DripDbMcpHttpHost {
     session: HttpSessionEntry
   ): Promise<void> {
     if (session.closed) return;
+    if (session.activeRequests > 0) {
+      this.log(
+        "warn",
+        `Closing HTTP MCP session "${sessionId ?? "(uninitialized)"}" on "${route.connectionId}" while ${session.activeRequests} request(s) are still active.`
+      );
+    }
     session.closed = true;
     if (sessionId && route.sessions.get(sessionId) === session) {
       route.sessions.delete(sessionId);
@@ -395,6 +401,7 @@ export class DripDbMcpHttpHost {
   ): Promise<void> {
     req.setTimeout(0);
     res.setTimeout(0);
+    res.socket?.setKeepAlive?.(true, 15_000);
 
     if (this.disposed || this.boundPort === null) {
       writeJsonRpcError(res, 503, -32000, "MCP host is shutting down.");
@@ -604,6 +611,11 @@ export class DripDbMcpHttpHost {
         lastActivityAt: Date.now(),
         activeRequests: 1,
         closed: false,
+      };
+
+      transport.onerror = (err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.log("warn", `HTTP MCP transport error (${connectionId}): ${msg}`);
       };
 
       transport.onclose = () => {

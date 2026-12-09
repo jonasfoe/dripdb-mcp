@@ -88,8 +88,24 @@ function buildReasonSchema(required: boolean) {
 }
 
 export interface McpServerLimiters {
-  rateLimiter: TokenBucketRateLimiter;
-  concurrency: ConcurrencyLimiter;
+  rateLimiter?: TokenBucketRateLimiter;
+  concurrency?: ConcurrencyLimiter;
+  progressIntervalMs?: number;
+}
+
+interface ToolCallExtraLike {
+  signal?: AbortSignal;
+  _meta?: {
+    progressToken?: string | number;
+  };
+  sendNotification?: (notification: {
+    method: "notifications/progress";
+    params: {
+      progressToken: string | number;
+      progress: number;
+      message?: string;
+    };
+  }) => Promise<void>;
 }
 
 export function createDripDbMcpServer(
@@ -103,9 +119,10 @@ export function createDripDbMcpServer(
     limiters?.rateLimiter ?? new TokenBucketRateLimiter(config.maxQueriesPerMinute);
   const concurrency =
     limiters?.concurrency ?? new ConcurrencyLimiter(config.maxConcurrentQueries);
+  const progressIntervalMs = limiters?.progressIntervalMs ?? 10_000;
 
   const runGuarded = async <T>(
-    signal: AbortSignal | undefined,
+    extra: ToolCallExtraLike,
     rateLimited: boolean,
     fn: () => Promise<T>
   ): Promise<T> => {
@@ -113,10 +130,43 @@ export function createDripDbMcpServer(
       rateLimiter.assertAllowed();
     }
     return concurrency.run(async () => {
-      if (signal?.aborted) {
+      if (extra.signal?.aborted) {
         throw new Error("Request aborted.");
       }
-      return fn();
+      const progressToken = extra._meta?.progressToken;
+      const sendNotification = extra.sendNotification;
+      const startedAt = Date.now();
+      let timer: ReturnType<typeof setInterval> | undefined;
+      if (
+        progressToken !== undefined &&
+        typeof sendNotification === "function" &&
+        progressIntervalMs > 0
+      ) {
+        timer = setInterval(() => {
+          const elapsedSec = Math.max(
+            1,
+            Math.round((Date.now() - startedAt) / 1000)
+          );
+          void Promise.resolve(
+            sendNotification({
+              method: "notifications/progress",
+              params: {
+                progressToken,
+                progress: elapsedSec,
+                message: `Executing database query (${elapsedSec}s elapsed)...`,
+              },
+            })
+          ).catch(() => {});
+        }, progressIntervalMs);
+        timer.unref?.();
+      }
+      try {
+        return await fn();
+      } finally {
+        if (timer) {
+          clearInterval(timer);
+        }
+      }
     });
   };
 
@@ -213,7 +263,7 @@ export function createDripDbMcpServer(
               detailLines,
             }),
             execute: () =>
-              runGuarded(extra.signal, listPolicy.rateLimited, async () => {
+              runGuarded(extra, listPolicy.rateLimited, async () => {
                 const tables = await adapter.listTables(
                   targetSchema,
                   extra.signal
@@ -324,7 +374,7 @@ export function createDripDbMcpServer(
               detailLines: [`Target: ${targetSchema}.${resolvedTable}`],
             }),
             execute: () =>
-              runGuarded(extra.signal, describePolicy.rateLimited, () =>
+              runGuarded(extra, describePolicy.rateLimited, () =>
                 adapter.describeTable(resolvedTable, targetSchema, extra.signal)
               ),
             formatReviewMessage: (columns) =>
@@ -398,7 +448,7 @@ export function createDripDbMcpServer(
               sql,
             }),
             execute: () =>
-              runGuarded(extra.signal, explainPolicy.rateLimited, () =>
+              runGuarded(extra, explainPolicy.rateLimited, () =>
                 adapter.explainQuery(sql, extra.signal)
               ),
             formatReviewMessage: (plan) =>
@@ -468,7 +518,7 @@ export function createDripDbMcpServer(
               sql,
             }),
             execute: () =>
-              runGuarded(extra.signal, runPolicy.rateLimited, () =>
+              runGuarded(extra, runPolicy.rateLimited, () =>
                 adapter.runQuery(sql, limit, extra.signal)
               ),
             formatReviewMessage: (res) =>
@@ -597,7 +647,7 @@ export function createDripDbMcpServer(
             }),
             execute: async () => {
               const res = await runGuarded(
-                extra.signal,
+                extra,
                 exportPolicy.rateLimited,
                 () =>
                   adapter.exportQuery(
@@ -728,7 +778,7 @@ export function createDripDbMcpServer(
               sql,
             }),
             execute: () =>
-              runGuarded(extra.signal, writePolicy.rateLimited, () =>
+              runGuarded(extra, writePolicy.rateLimited, () =>
                 adapter.executeWrite(sql, dry_run, extra.signal)
               ),
             formatReviewMessage: () => "",
@@ -782,7 +832,7 @@ export function createDripDbMcpServer(
               sql,
             }),
             execute: () =>
-              runGuarded(extra.signal, scriptPolicy.rateLimited, () =>
+              runGuarded(extra, scriptPolicy.rateLimited, () =>
                 adapter.executeScript(sql, extra.signal)
               ),
             formatReviewMessage: () => "",

@@ -58,6 +58,13 @@ export {
 } from "./server/guardrails";
 export { formatDelimitedRow } from "./server/db/adapter";
 export {
+  formatQueryTimeoutError,
+  formatTransientDbError,
+  isServerQueryTimeoutError,
+  raceWithCancelGrace,
+  runWithBoundedRollback,
+} from "./server/db/timeout";
+export {
   buildMysqlTlsOptions,
   buildPostgresTlsConfig,
   computeCertFingerprint256,

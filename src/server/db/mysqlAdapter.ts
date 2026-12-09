@@ -26,6 +26,7 @@ import {
   type DbAdapter,
   type ExportQueryOptions,
 } from "./adapter";
+import { raceWithCancelGrace, runWithBoundedRollback } from "./timeout";
 import { buildMysqlTlsOptions } from "./tls";
 
 function quoteMysqlIdent(ident: string): string {
@@ -276,12 +277,24 @@ function openMysqlRowStream(
   return rawConn.query({ sql, rowsAsArray: true }).stream({ highWaterMark: 16 });
 }
 
+export interface MysqlAdapterOptions {
+  cancelGraceMs?: number;
+  rollbackTimeoutMs?: number;
+}
+
 export class MysqlAdapter implements DbAdapter {
   private readonly pool: mysql.Pool;
+  private readonly cancelGraceMs: number;
+  private readonly rollbackTimeoutMs: number;
   private isMariaDb: boolean | null = null;
   private serverVersion: string | null = null;
 
-  constructor(private readonly config: McpServerConfig) {
+  constructor(
+    private readonly config: McpServerConfig,
+    options: MysqlAdapterOptions = {}
+  ) {
+    this.cancelGraceMs = options.cancelGraceMs ?? 2000;
+    this.rollbackTimeoutMs = options.rollbackTimeoutMs ?? 2000;
     // Size pool to maxConcurrentQueries + 1 so timeout/abort KILL QUERY never deadlocks.
     this.pool = mysql.createPool({
       host: config.host,
@@ -291,6 +304,7 @@ export class MysqlAdapter implements DbAdapter {
       password: config.password,
       ssl: buildMysqlTlsOptions(config.ssl, config.sslCertFingerprint256),
       ...(config.ssl === "disable" ? { allowPublicKeyRetrieval: true } : {}),
+      connectTimeout: Math.min(10_000, config.queryTimeoutMs),
       connectionLimit: config.maxConcurrentQueries + 1,
       multipleStatements: false,
       supportBigNumbers: true,
@@ -298,6 +312,17 @@ export class MysqlAdapter implements DbAdapter {
       decimalNumbers: false,
       dateStrings: true,
       waitForConnections: true,
+    });
+    const rawPool = (this.pool as unknown as {
+      pool?: { on?: (event: string, cb: (err: unknown) => void) => void };
+      on?: (event: string, cb: (err: unknown) => void) => void;
+    });
+    const emitter = rawPool.pool?.on ? rawPool.pool : rawPool;
+    emitter.on?.("error", (err: unknown) => {
+      logServer(
+        "warn",
+        `MySQL pool error: ${err instanceof Error ? err.message : String(err)}`
+      );
     });
   }
 
@@ -390,57 +415,48 @@ export class MysqlAdapter implements DbAdapter {
     await conn.query("START TRANSACTION READ ONLY");
   }
 
-  private async cancelConnection(threadId: number | undefined): Promise<void> {
-    if (!threadId) return;
+  private async cancelConnection(threadId: number | undefined): Promise<boolean> {
+    if (!threadId) return false;
     try {
       await this.pool.query(`KILL QUERY ${Number(threadId)}`);
+      return true;
     } catch (err) {
       logServer(
         "warn",
         `KILL QUERY ${threadId} failed: ${err instanceof Error ? err.message : String(err)}`
       );
+      return false;
     }
   }
 
-  private async withTimeoutAndAbort<T>(
-    conn: { threadId?: number },
+  private destroyPoolConn(conn: { destroy?: () => void }): void {
+    try {
+      conn.destroy?.();
+    } catch {
+      // ignore destroy errors
+    }
+  }
+
+  private withTimeoutAndAbort<T>(
+    conn: { threadId?: number; destroy?: () => void },
     signal: AbortSignal | undefined,
     fn: () => Promise<T>
   ): Promise<T> {
     const threadId = conn.threadId;
-    let timedOut = false;
-    let aborted = false;
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      void this.cancelConnection(threadId);
-    }, this.config.queryTimeoutMs);
-    timer.unref?.();
-
-    const onAbort = () => {
-      aborted = true;
-      void this.cancelConnection(threadId);
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-
-    try {
-      return await fn();
-    } catch (err) {
-      if (timedOut) {
-        throw new Error(`Query timed out after ${this.config.queryTimeoutMs} ms.`);
-      }
-      if (aborted) {
-        throw new Error("Query cancelled by client.");
-      }
-      throw err;
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-    }
+    return raceWithCancelGrace({
+      fn,
+      timeoutMs: this.config.queryTimeoutMs,
+      cancelGraceMs: this.cancelGraceMs,
+      dialect: "mysql",
+      signal,
+      requestCancel: () => this.cancelConnection(threadId),
+      forceDestroy: () => this.destroyPoolConn(conn),
+    });
   }
 
   public async listSchemas(signal?: AbortSignal): Promise<string[]> {
     const conn = await this.pool.getConnection();
+    let tainted = false;
     try {
       await this.prepareReadOnlySession(conn);
       const [rows] = await this.withTimeoutAndAbort(conn, signal, () =>
@@ -452,9 +468,17 @@ export class MysqlAdapter implements DbAdapter {
         )
       );
       return rows.map((r) => String(r.SCHEMA_NAME));
+    } catch (err) {
+      tainted = true;
+      throw err;
     } finally {
-      await conn.query("ROLLBACK").catch(() => {});
-      conn.release();
+      await runWithBoundedRollback(
+        () => conn.query("ROLLBACK"),
+        () => this.destroyPoolConn(conn),
+        () => conn.release(),
+        tainted,
+        this.rollbackTimeoutMs
+      );
     }
   }
 
@@ -464,6 +488,7 @@ export class MysqlAdapter implements DbAdapter {
   ): Promise<TableSummary[]> {
     const targetSchema = schema?.trim() || this.config.database;
     const conn = await this.pool.getConnection();
+    let tainted = false;
     try {
       await this.prepareReadOnlySession(conn);
       const [rows] = await this.withTimeoutAndAbort(conn, signal, () =>
@@ -485,9 +510,17 @@ export class MysqlAdapter implements DbAdapter {
             ? Number(r.TABLE_ROWS)
             : null,
       }));
+    } catch (err) {
+      tainted = true;
+      throw err;
     } finally {
-      await conn.query("ROLLBACK").catch(() => {});
-      conn.release();
+      await runWithBoundedRollback(
+        () => conn.query("ROLLBACK"),
+        () => this.destroyPoolConn(conn),
+        () => conn.release(),
+        tainted,
+        this.rollbackTimeoutMs
+      );
     }
   }
 
@@ -498,6 +531,7 @@ export class MysqlAdapter implements DbAdapter {
   ): Promise<ColumnDescription[]> {
     const targetSchema = schema?.trim() || this.config.database;
     const conn = await this.pool.getConnection();
+    let tainted = false;
     try {
       await this.prepareReadOnlySession(conn);
       const [rows] = await this.withTimeoutAndAbort(conn, signal, () =>
@@ -526,9 +560,17 @@ export class MysqlAdapter implements DbAdapter {
             : null,
         extra: r.EXTRA ? String(r.EXTRA) : null,
       }));
+    } catch (err) {
+      tainted = true;
+      throw err;
     } finally {
-      await conn.query("ROLLBACK").catch(() => {});
-      conn.release();
+      await runWithBoundedRollback(
+        () => conn.query("ROLLBACK"),
+        () => this.destroyPoolConn(conn),
+        () => conn.release(),
+        tainted,
+        this.rollbackTimeoutMs
+      );
     }
   }
 
@@ -546,6 +588,7 @@ export class MysqlAdapter implements DbAdapter {
   ): Promise<QueryPreviewResult> {
     const conn = await this.pool.getConnection();
     const start = performance.now();
+    let tainted = false;
     try {
       await this.prepareReadOnlySession(conn);
       const effectiveMax = Math.min(maxRows, this.config.maxPreviewRows);
@@ -586,6 +629,7 @@ export class MysqlAdapter implements DbAdapter {
             if (rows.length >= effectiveMax) {
               truncated = true;
               truncatedReason = "row_limit";
+              tainted = true;
               stream.destroy();
               void this.cancelConnection(conn.threadId);
               done();
@@ -599,6 +643,7 @@ export class MysqlAdapter implements DbAdapter {
             if (rows.length > 0 && usedBytes + rowBytes > this.config.maxPayloadBytes) {
               truncated = true;
               truncatedReason = "byte_limit";
+              tainted = true;
               stream.destroy();
               void this.cancelConnection(conn.threadId);
               done();
@@ -620,9 +665,17 @@ export class MysqlAdapter implements DbAdapter {
           stream.on("end", () => done());
         });
       });
+    } catch (err) {
+      tainted = true;
+      throw err;
     } finally {
-      await conn.query("ROLLBACK").catch(() => {});
-      conn.release();
+      await runWithBoundedRollback(
+        () => conn.query("ROLLBACK"),
+        () => this.destroyPoolConn(conn),
+        () => conn.release(),
+        tainted,
+        this.rollbackTimeoutMs
+      );
     }
   }
 
@@ -637,6 +690,7 @@ export class MysqlAdapter implements DbAdapter {
     const conn = await this.pool.getConnection();
     const start = performance.now();
     let exporter: RowExporter | null = null;
+    let tainted = false;
     const exporterOpts = options
       ? {
           staged: options.staged,
@@ -732,6 +786,7 @@ export class MysqlAdapter implements DbAdapter {
                 if (rowCount >= effectiveMaxRows) {
                   truncated = true;
                   truncatedReason = "row_limit";
+                  tainted = true;
                   stream.destroy();
                   void this.cancelConnection(conn.threadId);
                   await finalize();
@@ -743,6 +798,7 @@ export class MysqlAdapter implements DbAdapter {
                 if (estimatedBytes + rowBytes > effectiveMaxBytes) {
                   truncated = true;
                   truncatedReason = "byte_limit";
+                  tainted = true;
                   stream.destroy();
                   void this.cancelConnection(conn.threadId);
                   await finalize();
@@ -796,9 +852,17 @@ export class MysqlAdapter implements DbAdapter {
           });
         });
       });
+    } catch (err) {
+      tainted = true;
+      throw err;
     } finally {
-      await conn.query("ROLLBACK").catch(() => {});
-      conn.release();
+      await runWithBoundedRollback(
+        () => conn.query("ROLLBACK"),
+        () => this.destroyPoolConn(conn),
+        () => conn.release(),
+        tainted,
+        this.rollbackTimeoutMs
+      );
     }
   }
 
@@ -817,6 +881,7 @@ export class MysqlAdapter implements DbAdapter {
     const conn = await this.pool.getConnection();
     const start = performance.now();
     let txFinished = false;
+    let tainted = false;
 
     try {
       await conn.query("SET SESSION transaction_read_only = 0");
@@ -887,12 +952,27 @@ export class MysqlAdapter implements DbAdapter {
         committed: !dryRun,
         executionMs,
       };
+    } catch (err) {
+      tainted = true;
+      throw err;
     } finally {
-      if (!txFinished) {
-        await conn.query("ROLLBACK").catch(() => {});
+      if (tainted || !txFinished) {
+        await runWithBoundedRollback(
+          async () => {
+            if (!txFinished) {
+              await conn.query("ROLLBACK");
+            }
+            await conn.query("SET SESSION transaction_read_only = 1");
+          },
+          () => this.destroyPoolConn(conn),
+          () => conn.release(),
+          tainted,
+          this.rollbackTimeoutMs
+        );
+      } else {
+        await conn.query("SET SESSION transaction_read_only = 1").catch(() => {});
+        conn.release();
       }
-      await conn.query("SET SESSION transaction_read_only = 1").catch(() => {});
-      conn.release();
     }
   }
 
@@ -914,6 +994,7 @@ export class MysqlAdapter implements DbAdapter {
       password: this.config.password,
       ssl: buildMysqlTlsOptions(this.config.ssl, this.config.sslCertFingerprint256),
       ...(this.config.ssl === "disable" ? { allowPublicKeyRetrieval: true } : {}),
+      connectTimeout: Math.min(10_000, this.config.queryTimeoutMs),
       multipleStatements: true,
       supportBigNumbers: true,
       bigNumberStrings: true,
@@ -921,6 +1002,7 @@ export class MysqlAdapter implements DbAdapter {
       dateStrings: true,
     });
 
+    let scriptFailed = false;
     try {
       await conn.query("SET SESSION transaction_read_only = 0");
       const maria = await this.detectServerFlavor(conn);
@@ -964,12 +1046,17 @@ export class MysqlAdapter implements DbAdapter {
         results,
         executionMs: Math.round(performance.now() - start),
       };
+    } catch (err) {
+      scriptFailed = true;
+      throw err;
     } finally {
-      try {
-        await conn.end();
-      } catch {
-        conn.destroy();
-      }
+      await runWithBoundedRollback(
+        () => conn.end(),
+        () => conn.destroy(),
+        () => {},
+        scriptFailed,
+        this.rollbackTimeoutMs
+      );
     }
   }
 

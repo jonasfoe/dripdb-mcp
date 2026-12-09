@@ -7,7 +7,10 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import {
+  ElicitRequestSchema,
+  ProgressNotificationSchema,
+} from "@modelcontextprotocol/sdk/types.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -729,4 +732,86 @@ test("MCP protocol: hides off tools, enforces requireReason, fails closed, and h
   await reviewClient.close();
   await reviewServer.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("MCP server emits progress heartbeats during slow queries and returns clean tool error on timeout", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dripdb-mcp-progress-"));
+  const cfg = makeTestConfig(tmpDir, {
+    toolPolicies: {
+      list_tables: { gate: "allow", requireReason: false, rateLimited: false },
+      describe_table: { gate: "allow", requireReason: false, rateLimited: false },
+      explain_query: { gate: "allow", requireReason: false, rateLimited: false },
+      run_query: { gate: "allow", requireReason: false, rateLimited: false },
+      export_query: { gate: "off", requireReason: false, rateLimited: false },
+      execute_write: { gate: "off", requireReason: false, rateLimited: false },
+      execute_script: { gate: "off", requireReason: false, rateLimited: false },
+    },
+    queryTimeoutMs: 1200,
+  });
+
+  let shouldTimeout = false;
+  const slowAdapter = {
+    ...makeMockAdapter(),
+    async runQuery() {
+      if (shouldTimeout) {
+        await new Promise((r) => setTimeout(r, 40));
+        throw new Error(
+          "Query timed out after 1200 ms (MySQL/MariaDB). The database query was cancelled."
+        );
+      }
+      await new Promise((r) => setTimeout(r, 85));
+      return {
+        columns: [{ name: "n", type: "INT" }],
+        rows: [[1]],
+        rowsReturned: 1,
+        truncated: false,
+        truncatedReason: null,
+        executionMs: 85,
+      };
+    },
+  };
+
+  const server = createDripDbMcpServer(cfg, slowAdapter, null, null, {
+    progressIntervalMs: 25,
+  });
+  const client = new Client(
+    { name: "progress-client", version: "1.0.0" },
+    { capabilities: {} }
+  );
+  const progressEvents = [];
+  client.setNotificationHandler(ProgressNotificationSchema, (note) => {
+    progressEvents.push(note.params);
+  });
+
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+
+  try {
+    const okRes = await client.callTool(
+      {
+        name: "run_query",
+        arguments: { sql: "SELECT 1" },
+        _meta: { progressToken: "q-1" },
+      },
+      undefined,
+      {}
+    );
+    assert.equal(okRes.isError, undefined);
+    assert.ok(progressEvents.length >= 1, "Expected progress heartbeat notifications");
+    assert.equal(progressEvents[0].progressToken, "q-1");
+
+    shouldTimeout = true;
+    const timeoutRes = await client.callTool({
+      name: "run_query",
+      arguments: { sql: "SELECT SLEEP(10)" },
+      _meta: { progressToken: "q-2" },
+    });
+    assert.equal(timeoutRes.isError, true);
+    assert.match(timeoutRes.content[0].text, /Query timed out after 1200 ms/);
+  } finally {
+    await client.close();
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

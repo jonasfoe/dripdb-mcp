@@ -26,6 +26,7 @@ import {
   type DbAdapter,
   type ExportQueryOptions,
 } from "./adapter";
+import { raceWithCancelGrace, runWithBoundedRollback } from "./timeout";
 import { buildPostgresTlsConfig } from "./tls";
 
 // Preserve INT8 / BIGINT (OID 20) as exact string rather than lossy JS number.
@@ -145,11 +146,23 @@ export function normalizePgScriptResults(
   });
 }
 
+export interface PostgresAdapterOptions {
+  cancelGraceMs?: number;
+  rollbackTimeoutMs?: number;
+}
+
 export class PostgresAdapter implements DbAdapter {
   private readonly pool: Pool;
+  private readonly cancelGraceMs: number;
+  private readonly rollbackTimeoutMs: number;
   private cachedInfo: ServerBackendInfo | null = null;
 
-  constructor(private readonly config: McpServerConfig) {
+  constructor(
+    private readonly config: McpServerConfig,
+    options: PostgresAdapterOptions = {}
+  ) {
+    this.cancelGraceMs = options.cancelGraceMs ?? 2000;
+    this.rollbackTimeoutMs = options.rollbackTimeoutMs ?? 2000;
     // Size pool to maxConcurrentQueries + 1 so pg_cancel_backend never deadlocks.
     this.pool = new Pool({
       host: config.host,
@@ -158,7 +171,14 @@ export class PostgresAdapter implements DbAdapter {
       user: config.user,
       password: config.password,
       ...buildPostgresTlsConfig(config.ssl, config.sslCertFingerprint256),
+      connectionTimeoutMillis: Math.min(10_000, config.queryTimeoutMs),
       max: config.maxConcurrentQueries + 1,
+    });
+    this.pool.on("error", (err) => {
+      logServer(
+        "warn",
+        `PostgreSQL pool error: ${err instanceof Error ? err.message : String(err)}`
+      );
     });
   }
 
@@ -207,15 +227,26 @@ export class PostgresAdapter implements DbAdapter {
     }
   }
 
-  private async cancelBackend(pid: number | undefined): Promise<void> {
-    if (!pid) return;
+  private makeGuardedRelease(client: PoolClient): (destroy?: boolean) => void {
+    let released = false;
+    return (destroy = false) => {
+      if (released) return;
+      released = true;
+      client.release(destroy);
+    };
+  }
+
+  private async cancelBackend(pid: number | undefined): Promise<boolean> {
+    if (!pid) return false;
     try {
       await this.pool.query("SELECT pg_cancel_backend($1)", [pid]);
+      return true;
     } catch (err) {
       logServer(
         "warn",
         `pg_cancel_backend(${pid}) failed: ${err instanceof Error ? err.message : String(err)}`
       );
+      return false;
     }
   }
 
@@ -238,58 +269,54 @@ export class PostgresAdapter implements DbAdapter {
   private async withAbortHandler<T>(
     client: PoolClient,
     signal: AbortSignal | undefined,
-    fn: () => Promise<T>
+    fn: () => Promise<T>,
+    releaseFn?: (destroy?: boolean) => void
   ): Promise<T> {
     const pid = await this.getBackendPid(client);
-    let timedOut = false;
-    let aborted = false;
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      void this.cancelBackend(pid);
-    }, this.config.queryTimeoutMs + 500);
-    timer.unref?.();
-
-    const onAbort = () => {
-      aborted = true;
-      void this.cancelBackend(pid);
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-
-    try {
-      return await fn();
-    } catch (err) {
-      if (timedOut) {
-        throw new Error(`Query timed out after ${this.config.queryTimeoutMs} ms.`);
-      }
-      if (aborted) {
-        throw new Error("Query cancelled by client.");
-      }
-      throw err;
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-    }
+    const release = releaseFn ?? this.makeGuardedRelease(client);
+    return raceWithCancelGrace({
+      fn,
+      timeoutMs: this.config.queryTimeoutMs + 500,
+      cancelGraceMs: this.cancelGraceMs,
+      dialect: "postgres",
+      signal,
+      requestCancel: () => this.cancelBackend(pid),
+      forceDestroy: () => release(true),
+    });
   }
 
   public async listSchemas(signal?: AbortSignal): Promise<string[]> {
     const client = await this.pool.connect();
+    const release = this.makeGuardedRelease(client);
+    let tainted = false;
     try {
       await this.prepareReadOnlyTx(client);
-      const res = await this.withAbortHandler(client, signal, () =>
-        client.query<{ nspname: string }>(
-          `SELECT nspname
-           FROM pg_namespace
-           WHERE nspname NOT IN ('pg_catalog', 'information_schema')
-             AND nspname NOT LIKE 'pg_toast%'
-             AND nspname NOT LIKE 'pg_temp_%'
-           ORDER BY nspname ASC`
-        )
+      const res = await this.withAbortHandler(
+        client,
+        signal,
+        () =>
+          client.query<{ nspname: string }>(
+            `SELECT nspname
+             FROM pg_namespace
+             WHERE nspname NOT IN ('pg_catalog', 'information_schema')
+               AND nspname NOT LIKE 'pg_toast%'
+               AND nspname NOT LIKE 'pg_temp_%'
+             ORDER BY nspname ASC`
+          ),
+        release
       );
       return res.rows.map((r) => String(r.nspname));
+    } catch (err) {
+      tainted = true;
+      throw err;
     } finally {
-      await client.query("ROLLBACK").catch(() => {});
-      client.release();
+      await runWithBoundedRollback(
+        () => client.query("ROLLBACK"),
+        () => release(true),
+        () => release(false),
+        tainted,
+        this.rollbackTimeoutMs
+      );
     }
   }
 
@@ -299,38 +326,44 @@ export class PostgresAdapter implements DbAdapter {
   ): Promise<TableSummary[]> {
     const targetSchema = schema?.trim();
     const client = await this.pool.connect();
+    const release = this.makeGuardedRelease(client);
+    let tainted = false;
     try {
       await this.prepareReadOnlyTx(client);
-      const res = await this.withAbortHandler(client, signal, () =>
-        client.query<{
-          table_schema: string;
-          table_name: string;
-          table_type: string;
-          est_rows: string | null;
-        }>(
-          `SELECT
-             n.nspname AS table_schema,
-             c.relname AS table_name,
-             CASE c.relkind
-               WHEN 'r' THEN 'BASE TABLE'
-               WHEN 'p' THEN 'PARTITIONED TABLE'
-               WHEN 'v' THEN 'VIEW'
-               WHEN 'm' THEN 'MATERIALIZED VIEW'
-               WHEN 'f' THEN 'FOREIGN TABLE'
-               ELSE 'OTHER'
-             END AS table_type,
-             GREATEST(c.reltuples::bigint, 0) AS est_rows
-           FROM pg_class c
-           JOIN pg_namespace n ON n.oid = c.relnamespace
-           WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
-             AND ${
-               targetSchema
-                 ? "n.nspname = $1"
-                 : "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%'"
-             }
-           ORDER BY n.nspname ASC, c.relname ASC`,
-          targetSchema ? [targetSchema] : []
-        )
+      const res = await this.withAbortHandler(
+        client,
+        signal,
+        () =>
+          client.query<{
+            table_schema: string;
+            table_name: string;
+            table_type: string;
+            est_rows: string | null;
+          }>(
+            `SELECT
+               n.nspname AS table_schema,
+               c.relname AS table_name,
+               CASE c.relkind
+                 WHEN 'r' THEN 'BASE TABLE'
+                 WHEN 'p' THEN 'PARTITIONED TABLE'
+                 WHEN 'v' THEN 'VIEW'
+                 WHEN 'm' THEN 'MATERIALIZED VIEW'
+                 WHEN 'f' THEN 'FOREIGN TABLE'
+                 ELSE 'OTHER'
+               END AS table_type,
+               GREATEST(c.reltuples::bigint, 0) AS est_rows
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+               AND ${
+                 targetSchema
+                   ? "n.nspname = $1"
+                   : "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%'"
+               }
+             ORDER BY n.nspname ASC, c.relname ASC`,
+            targetSchema ? [targetSchema] : []
+          ),
+        release
       );
 
       return res.rows.map((r) => ({
@@ -340,9 +373,17 @@ export class PostgresAdapter implements DbAdapter {
         tableType: r.table_type,
         estimatedRows: r.est_rows !== null ? Number(r.est_rows) : null,
       }));
+    } catch (err) {
+      tainted = true;
+      throw err;
     } finally {
-      await client.query("ROLLBACK").catch(() => {});
-      client.release();
+      await runWithBoundedRollback(
+        () => client.query("ROLLBACK"),
+        () => release(true),
+        () => release(false),
+        tainted,
+        this.rollbackTimeoutMs
+      );
     }
   }
 
@@ -353,38 +394,44 @@ export class PostgresAdapter implements DbAdapter {
   ): Promise<ColumnDescription[]> {
     const targetSchema = schema?.trim() || "public";
     const client = await this.pool.connect();
+    const release = this.makeGuardedRelease(client);
+    let tainted = false;
     try {
       await this.prepareReadOnlyTx(client);
-      const res = await this.withAbortHandler(client, signal, () =>
-        client.query<{
-          column_name: string;
-          data_type: string;
-          udt_name: string;
-          is_nullable: string;
-          column_default: string | null;
-          is_indexed: boolean;
-        }>(
-          `SELECT
-             c.column_name,
-             c.data_type,
-             c.udt_name,
-             c.is_nullable,
-             c.column_default,
-             EXISTS (
-               SELECT 1
-               FROM pg_index ix
-               JOIN pg_class tbl ON tbl.oid = ix.indrelid
-               JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
-               JOIN pg_attribute a ON a.attrelid = tbl.oid AND a.attnum = ANY(ix.indkey)
-               WHERE ns.nspname = c.table_schema
-                 AND tbl.relname = c.table_name
-                 AND a.attname = c.column_name
-             ) AS is_indexed
-           FROM information_schema.columns c
-           WHERE c.table_schema = $1 AND c.table_name = $2
-           ORDER BY c.ordinal_position ASC`,
-          [targetSchema, table]
-        )
+      const res = await this.withAbortHandler(
+        client,
+        signal,
+        () =>
+          client.query<{
+            column_name: string;
+            data_type: string;
+            udt_name: string;
+            is_nullable: string;
+            column_default: string | null;
+            is_indexed: boolean;
+          }>(
+            `SELECT
+               c.column_name,
+               c.data_type,
+               c.udt_name,
+               c.is_nullable,
+               c.column_default,
+               EXISTS (
+                 SELECT 1
+                 FROM pg_index ix
+                 JOIN pg_class tbl ON tbl.oid = ix.indrelid
+                 JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
+                 JOIN pg_attribute a ON a.attrelid = tbl.oid AND a.attnum = ANY(ix.indkey)
+                 WHERE ns.nspname = c.table_schema
+                   AND tbl.relname = c.table_name
+                   AND a.attname = c.column_name
+               ) AS is_indexed
+             FROM information_schema.columns c
+             WHERE c.table_schema = $1 AND c.table_name = $2
+             ORDER BY c.ordinal_position ASC`,
+            [targetSchema, table]
+          ),
+        release
       );
 
       if (res.rows.length === 0) {
@@ -400,9 +447,17 @@ export class PostgresAdapter implements DbAdapter {
         defaultValue: r.column_default,
         extra: null,
       }));
+    } catch (err) {
+      tainted = true;
+      throw err;
     } finally {
-      await client.query("ROLLBACK").catch(() => {});
-      client.release();
+      await runWithBoundedRollback(
+        () => client.query("ROLLBACK"),
+        () => release(true),
+        () => release(false),
+        tainted,
+        this.rollbackTimeoutMs
+      );
     }
   }
 
@@ -419,98 +474,115 @@ export class PostgresAdapter implements DbAdapter {
     signal?: AbortSignal
   ): Promise<QueryPreviewResult> {
     const client = await this.pool.connect();
+    const release = this.makeGuardedRelease(client);
     const start = performance.now();
+    let tainted = false;
     try {
       await this.prepareReadOnlyTx(client);
       const effectiveMax = Math.min(maxRows, this.config.maxPreviewRows);
 
-      return await this.withAbortHandler(client, signal, () => {
-        return new Promise<QueryPreviewResult>((resolve, reject) => {
-          const qs = new QueryStream(sql, [], { rowMode: "array" });
-          const stream = client.query(qs);
-          let columns: Array<{ name: string; type: string }> = [];
-          const rows: unknown[][] = [];
-          let usedBytes = 0;
-          let truncated = false;
-          let truncatedReason: "row_limit" | "byte_limit" | null = null;
-          let finished = false;
+      return await this.withAbortHandler(
+        client,
+        signal,
+        () => {
+          return new Promise<QueryPreviewResult>((resolve, reject) => {
+            const qs = new QueryStream(sql, [], { rowMode: "array" });
+            const stream = client.query(qs);
+            let columns: Array<{ name: string; type: string }> = [];
+            const rows: unknown[][] = [];
+            let usedBytes = 0;
+            let truncated = false;
+            let truncatedReason: "row_limit" | "byte_limit" | null = null;
+            let finished = false;
 
-          const done = (err?: unknown) => {
-            if (finished) return;
-            finished = true;
-            if (err) {
-              reject(err);
-              return;
-            }
-            resolve({
-              columns,
-              rows,
-              rowsReturned: rows.length,
-              truncated,
-              truncatedReason,
-              executionMs: Math.round(performance.now() - start),
-            });
-          };
-
-          const captureColumns = () => {
-            if (columns.length > 0) return;
-            const fields = (
-              qs as unknown as {
-                _result?: { fields?: PgFieldLike[] };
+            const done = (err?: unknown) => {
+              if (finished) return;
+              finished = true;
+              if (err) {
+                reject(err);
+                return;
               }
-            )._result?.fields;
-            if (Array.isArray(fields)) {
-              columns = fields.map((f) => ({
-                name: f.name,
-                type: PG_OID_TYPE_NAMES[f.dataTypeID] ?? `OID(${f.dataTypeID})`,
-              }));
-            }
-          };
+              resolve({
+                columns,
+                rows,
+                rowsReturned: rows.length,
+                truncated,
+                truncatedReason,
+                executionMs: Math.round(performance.now() - start),
+              });
+            };
 
-          stream.on("data", (row: unknown[]) => {
-            if (finished) return;
-            captureColumns();
-            if (rows.length >= effectiveMax) {
-              truncated = true;
-              truncatedReason = "row_limit";
-              stream.destroy();
+            const captureColumns = () => {
+              if (columns.length > 0) return;
+              const fields = (
+                qs as unknown as {
+                  _result?: { fields?: PgFieldLike[] };
+                }
+              )._result?.fields;
+              if (Array.isArray(fields)) {
+                columns = fields.map((f) => ({
+                  name: f.name,
+                  type: PG_OID_TYPE_NAMES[f.dataTypeID] ?? `OID(${f.dataTypeID})`,
+                }));
+              }
+            };
+
+            stream.on("data", (row: unknown[]) => {
+              if (finished) return;
+              captureColumns();
+              if (rows.length >= effectiveMax) {
+                truncated = true;
+                truncatedReason = "row_limit";
+                tainted = true;
+                stream.destroy();
+                done();
+                return;
+              }
+
+              const sanitized = Array.isArray(row)
+                ? row.map((cell) => truncateCell(cell, this.config.maxCellBytes))
+                : [truncateCell(row, this.config.maxCellBytes)];
+              const rowBytes = Buffer.byteLength(JSON.stringify(sanitized), "utf8");
+              if (rows.length > 0 && usedBytes + rowBytes > this.config.maxPayloadBytes) {
+                truncated = true;
+                truncatedReason = "byte_limit";
+                tainted = true;
+                stream.destroy();
+                done();
+                return;
+              }
+
+              usedBytes += rowBytes;
+              rows.push(sanitized);
+            });
+
+            stream.on("error", (err: unknown) => {
+              if (truncated) {
+                done();
+              } else {
+                done(err);
+              }
+            });
+
+            stream.on("end", () => {
+              captureColumns();
               done();
-              return;
-            }
-
-            const sanitized = Array.isArray(row)
-              ? row.map((cell) => truncateCell(cell, this.config.maxCellBytes))
-              : [truncateCell(row, this.config.maxCellBytes)];
-            const rowBytes = Buffer.byteLength(JSON.stringify(sanitized), "utf8");
-            if (rows.length > 0 && usedBytes + rowBytes > this.config.maxPayloadBytes) {
-              truncated = true;
-              truncatedReason = "byte_limit";
-              stream.destroy();
-              done();
-              return;
-            }
-
-            usedBytes += rowBytes;
-            rows.push(sanitized);
+            });
           });
-
-          stream.on("error", (err: unknown) => {
-            if (truncated) {
-              done();
-            } else {
-              done(err);
-            }
-          });
-
-          stream.on("end", () => {
-            captureColumns();
-            done();
-          });
-        });
-      });
+        },
+        release
+      );
+    } catch (err) {
+      tainted = true;
+      throw err;
     } finally {
-      await client.query("ROLLBACK").catch(() => {});
-      client.release();
+      await runWithBoundedRollback(
+        () => client.query("ROLLBACK"),
+        () => release(true),
+        () => release(false),
+        tainted,
+        this.rollbackTimeoutMs
+      );
     }
   }
 
@@ -523,8 +595,10 @@ export class PostgresAdapter implements DbAdapter {
     options?: ExportQueryOptions
   ): Promise<ExportResult> {
     const client = await this.pool.connect();
+    const release = this.makeGuardedRelease(client);
     const start = performance.now();
     let exporter: RowExporter | null = null;
+    let tainted = false;
     const exporterOpts = options
       ? {
           staged: options.staged,
@@ -542,159 +616,174 @@ export class PostgresAdapter implements DbAdapter {
       const effectiveMaxBytes =
         this.config.maxExportBytes > 0 ? this.config.maxExportBytes : Infinity;
 
-      return await this.withAbortHandler(client, signal, () => {
-        return new Promise<ExportResult>((resolve, reject) => {
-          const qs = new QueryStream(sql, [], { rowMode: "array" });
-          const stream = client.query(qs);
-          let columns: Array<{ name: string; type: string }> = [];
-          let exportColumns: ExportColumnMeta[] = [];
-          let rowCount = 0;
-          let estimatedBytes = 0;
-          let truncated = false;
-          let truncatedReason: "row_limit" | "byte_limit" | null = null;
-          const sampleRows: unknown[][] = [];
-          let finished = false;
-          let writing = false;
-          let ended = false;
+      return await this.withAbortHandler(
+        client,
+        signal,
+        () => {
+          return new Promise<ExportResult>((resolve, reject) => {
+            const qs = new QueryStream(sql, [], { rowMode: "array" });
+            const stream = client.query(qs);
+            let columns: Array<{ name: string; type: string }> = [];
+            let exportColumns: ExportColumnMeta[] = [];
+            let rowCount = 0;
+            let estimatedBytes = 0;
+            let truncated = false;
+            let truncatedReason: "row_limit" | "byte_limit" | null = null;
+            const sampleRows: unknown[][] = [];
+            let finished = false;
+            let writing = false;
+            let ended = false;
 
-          const finalize = async (err?: unknown) => {
-            if (finished) return;
-            finished = true;
-            if (err) {
-              await exporter?.abort();
-              reject(err);
-              return;
-            }
-            try {
-              const activeExporter =
-                exporter ??
-                createRowExporter(
-                  format,
-                  outputPath,
-                  exportColumns,
-                  exporterOpts
-                );
-              exporter = activeExporter;
-              await activeExporter.finish();
-              if (options?.staged && options.onStaged) {
-                options.onStaged(createStagedExportHandle(activeExporter));
+            const finalize = async (err?: unknown) => {
+              if (finished) return;
+              finished = true;
+              if (err) {
+                await exporter?.abort();
+                reject(err);
+                return;
               }
-              resolve({
-                filePath: outputPath,
-                fileSizeBytes: activeExporter.getFileSizeBytes?.(),
-                format,
-                columns,
-                rowCount,
-                truncated,
-                truncatedReason,
-                sampleRows,
-                executionMs: Math.round(performance.now() - start),
-              });
-            } catch (finishErr) {
-              await exporter?.abort();
-              reject(finishErr);
-            }
-          };
-
-          const ensureExporter = () => {
-            if (exporter) return;
-            const fields = (
-              qs as unknown as {
-                _result?: { fields?: PgFieldLike[] };
-              }
-            )._result?.fields;
-            if (Array.isArray(fields) && fields.length > 0) {
-              columns = fields.map((f) => ({
-                name: f.name,
-                type: PG_OID_TYPE_NAMES[f.dataTypeID] ?? `OID(${f.dataTypeID})`,
-              }));
-              exportColumns = fields.map(mapPgFieldToExportColumn);
-              exporter = createRowExporter(
-                format,
-                outputPath,
-                exportColumns,
-                exporterOpts
-              );
-            }
-          };
-
-          stream.on("data", (row: unknown[]) => {
-            if (finished) return;
-            stream.pause();
-            writing = true;
-
-            void (async () => {
               try {
-                ensureExporter();
-                if (rowCount >= effectiveMaxRows) {
-                  truncated = true;
-                  truncatedReason = "row_limit";
-                  stream.destroy();
-                  await finalize();
-                  return;
-                }
-
-                const arr = Array.isArray(row) ? row : [row];
-                const rowBytes = estimateRowBytes(arr);
-                if (estimatedBytes + rowBytes > effectiveMaxBytes) {
-                  truncated = true;
-                  truncatedReason = "byte_limit";
-                  stream.destroy();
-                  await finalize();
-                  return;
-                }
-
-                if (!exporter) {
-                  exporter = createRowExporter(
+                const activeExporter =
+                  exporter ??
+                  createRowExporter(
                     format,
                     outputPath,
                     exportColumns,
                     exporterOpts
                   );
+                exporter = activeExporter;
+                await activeExporter.finish();
+                if (options?.staged && options.onStaged) {
+                  options.onStaged(createStagedExportHandle(activeExporter));
                 }
-
-                estimatedBytes += rowBytes;
-                rowCount += 1;
-                if (sampleRows.length < 5) {
-                  sampleRows.push(
-                    arr.map((cell) => truncateCell(cell, this.config.maxCellBytes))
-                  );
-                }
-
-                await exporter.writeRow(arr);
-                writing = false;
-                if (ended) {
-                  await finalize();
-                } else if (!finished) {
-                  stream.resume();
-                }
-              } catch (writeErr) {
-                writing = false;
-                await finalize(writeErr);
+                resolve({
+                  filePath: outputPath,
+                  fileSizeBytes: activeExporter.getFileSizeBytes?.(),
+                  format,
+                  columns,
+                  rowCount,
+                  truncated,
+                  truncatedReason,
+                  sampleRows,
+                  executionMs: Math.round(performance.now() - start),
+                });
+              } catch (finishErr) {
+                await exporter?.abort();
+                reject(finishErr);
               }
-            })();
-          });
+            };
 
-          stream.on("error", (err: unknown) => {
-            if (truncated) {
-              void finalize();
-            } else {
-              void finalize(err);
-            }
-          });
+            const ensureExporter = () => {
+              if (exporter) return;
+              const fields = (
+                qs as unknown as {
+                  _result?: { fields?: PgFieldLike[] };
+                }
+              )._result?.fields;
+              if (Array.isArray(fields) && fields.length > 0) {
+                columns = fields.map((f) => ({
+                  name: f.name,
+                  type: PG_OID_TYPE_NAMES[f.dataTypeID] ?? `OID(${f.dataTypeID})`,
+                }));
+                exportColumns = fields.map(mapPgFieldToExportColumn);
+                exporter = createRowExporter(
+                  format,
+                  outputPath,
+                  exportColumns,
+                  exporterOpts
+                );
+              }
+            };
 
-          stream.on("end", () => {
-            ended = true;
-            ensureExporter();
-            if (!writing) {
-              void finalize();
-            }
+            stream.on("data", (row: unknown[]) => {
+              if (finished) return;
+              stream.pause();
+              writing = true;
+
+              void (async () => {
+                try {
+                  ensureExporter();
+                  if (rowCount >= effectiveMaxRows) {
+                    truncated = true;
+                    truncatedReason = "row_limit";
+                    tainted = true;
+                    stream.destroy();
+                    await finalize();
+                    return;
+                  }
+
+                  const arr = Array.isArray(row) ? row : [row];
+                  const rowBytes = estimateRowBytes(arr);
+                  if (estimatedBytes + rowBytes > effectiveMaxBytes) {
+                    truncated = true;
+                    truncatedReason = "byte_limit";
+                    tainted = true;
+                    stream.destroy();
+                    await finalize();
+                    return;
+                  }
+
+                  if (!exporter) {
+                    exporter = createRowExporter(
+                      format,
+                      outputPath,
+                      exportColumns,
+                      exporterOpts
+                    );
+                  }
+
+                  estimatedBytes += rowBytes;
+                  rowCount += 1;
+                  if (sampleRows.length < 5) {
+                    sampleRows.push(
+                      arr.map((cell) => truncateCell(cell, this.config.maxCellBytes))
+                    );
+                  }
+
+                  await exporter.writeRow(arr);
+                  writing = false;
+                  if (ended) {
+                    await finalize();
+                  } else if (!finished) {
+                    stream.resume();
+                  }
+                } catch (writeErr) {
+                  writing = false;
+                  await finalize(writeErr);
+                }
+              })();
+            });
+
+            stream.on("error", (err: unknown) => {
+              if (truncated) {
+                void finalize();
+              } else {
+                void finalize(err);
+              }
+            });
+
+            stream.on("end", () => {
+              ended = true;
+              ensureExporter();
+              if (!writing) {
+                void finalize();
+              }
+            });
           });
-        });
-      });
+        },
+        release
+      );
+    } catch (err) {
+      tainted = true;
+      throw err;
     } finally {
-      await client.query("ROLLBACK").catch(() => {});
-      client.release();
+      await runWithBoundedRollback(
+        () => client.query("ROLLBACK"),
+        () => release(true),
+        () => release(false),
+        tainted,
+        this.rollbackTimeoutMs
+      );
     }
   }
 
@@ -706,17 +795,23 @@ export class PostgresAdapter implements DbAdapter {
     assertSingleSqlStatement(sql);
 
     const client = await this.pool.connect();
+    const release = this.makeGuardedRelease(client);
     const start = performance.now();
     let txFinished = false;
+    let tainted = false;
 
     try {
       await client.query("BEGIN");
       await client.query(`SET LOCAL statement_timeout = ${this.config.queryTimeoutMs}`);
-      const res = await this.withAbortHandler(client, signal, () =>
-        client.query<unknown[]>({
-          text: sql,
-          rowMode: "array",
-        })
+      const res = await this.withAbortHandler(
+        client,
+        signal,
+        () =>
+          client.query<unknown[]>({
+            text: sql,
+            rowMode: "array",
+          }),
+        release
       );
 
       if (dryRun) {
@@ -756,11 +851,21 @@ export class PostgresAdapter implements DbAdapter {
         committed: !dryRun,
         executionMs,
       };
+    } catch (err) {
+      tainted = true;
+      throw err;
     } finally {
-      if (!txFinished) {
-        await client.query("ROLLBACK").catch(() => {});
+      if (tainted || !txFinished) {
+        await runWithBoundedRollback(
+          () => client.query("ROLLBACK"),
+          () => release(true),
+          () => release(false),
+          tainted,
+          this.rollbackTimeoutMs
+        );
+      } else {
+        release(false);
       }
-      client.release();
     }
   }
 
@@ -773,15 +878,20 @@ export class PostgresAdapter implements DbAdapter {
     }
 
     const client = await this.pool.connect();
+    const release = this.makeGuardedRelease(client);
     const start = performance.now();
 
     try {
       await client.query(`SET statement_timeout = ${this.config.queryTimeoutMs}`);
-      const resOrArray = await this.withAbortHandler(client, signal, () =>
-        client.query<unknown[]>({
-          text: sql,
-          rowMode: "array",
-        })
+      const resOrArray = await this.withAbortHandler(
+        client,
+        signal,
+        () =>
+          client.query<unknown[]>({
+            text: sql,
+            rowMode: "array",
+          }),
+        release
       );
 
       const results = normalizePgScriptResults(
@@ -797,7 +907,7 @@ export class PostgresAdapter implements DbAdapter {
       };
     } finally {
       // Destroy connection after arbitrary scripts (temp tables, GUCs, transactions) so pool stays clean.
-      client.release(true);
+      release(true);
     }
   }
 

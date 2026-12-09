@@ -32,16 +32,21 @@ const {
   formatDbSkillRows,
   formatDelimitedRow,
   formatMarkdownTable,
+  formatQueryTimeoutError,
   formatResultReviewMessage,
   formatSqlForDisplay,
+  formatTransientDbError,
   isDdlSqlStatement,
+  isServerQueryTimeoutError,
   isValidSkillTableName,
   loadDbSkillFromAdapter,
   normalizeMysqlScriptResults,
   normalizePgScriptResults,
+  raceWithCancelGrace,
   receiveConnectionParams,
   resolveExportDirectory,
   resolveExportPath,
+  runWithBoundedRollback,
   sanitizeDbSkillTableName,
   sanitizeToolGate,
   sanitizeToolPolicies,
@@ -1475,4 +1480,121 @@ test("StagedFileSink buffers in RAM under threshold, spills to AES-256-GCM encry
   assert.equal(fs.existsSync(liveEnc), true);
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("raceWithCancelGrace force-destroys hung queries and normalizes server timeout and transient errors", async () => {
+  // 1. Hung query where KILL QUERY never unblocks -> grace deadline destroys socket and rejects fast
+  let destroyed = 0;
+  let cancelCalled = 0;
+  let rejectLate;
+  await assert.rejects(
+    () =>
+      raceWithCancelGrace({
+        fn: () =>
+          new Promise((_resolve, reject) => {
+            rejectLate = reject;
+          }),
+        timeoutMs: 25,
+        cancelGraceMs: 25,
+        dialect: "mysql",
+        requestCancel: async () => {
+          cancelCalled += 1;
+          return true;
+        },
+        forceDestroy: () => {
+          destroyed += 1;
+        },
+      }),
+    /Query timed out after 25 ms \(MySQL\/MariaDB\).*dripdbMcp\.queryTimeoutMs/i
+  );
+  assert.equal(cancelCalled, 1);
+  assert.equal(destroyed, 1);
+  // Triggering a late rejection after forceDestroy must not cause an unhandled rejection
+  rejectLate(new Error("Connection lost after destroy"));
+  await new Promise((r) => setTimeout(r, 10));
+
+  // 2. Server-side MySQL/MariaDB/PostgreSQL timeout errors normalize to actionable messages
+  assert.equal(
+    isServerQueryTimeoutError(
+      { errno: 3024, message: "Query execution was interrupted, maximum statement execution time exceeded" },
+      "mysql"
+    ),
+    true
+  );
+  assert.equal(
+    isServerQueryTimeoutError(
+      { errno: 1969, message: "Query execution was interrupted (max_statement_time exceeded)" },
+      "mysql"
+    ),
+    true
+  );
+  assert.equal(
+    isServerQueryTimeoutError(
+      { code: "57014", message: "canceling statement due to statement timeout" },
+      "postgres"
+    ),
+    true
+  );
+
+  await assert.rejects(
+    () =>
+      raceWithCancelGrace({
+        fn: async () => {
+          const err = new Error("canceling statement due to statement timeout");
+          err.code = "57014";
+          throw err;
+        },
+        timeoutMs: 5000,
+        cancelGraceMs: 50,
+        dialect: "postgres",
+        requestCancel: async () => true,
+        forceDestroy: () => {},
+      }),
+    /Query timed out after 5000 ms \(PostgreSQL\).*explain_query/i
+  );
+
+  // 3. Transient connection drop produces clear retry/narrowing error
+  const transientErr = formatTransientDbError(
+    Object.assign(new Error("Connection lost: The server closed the connection."), {
+      code: "PROTOCOL_CONNECTION_LOST",
+    }),
+    "mysql"
+  );
+  assert.match(transientErr.message, /PROTOCOL_CONNECTION_LOST/);
+  assert.match(transientErr.message, /Retry the query/i);
+
+  // 4. runWithBoundedRollback destroys tainted or hung rollback connections instead of hanging/releasing
+  let rbDestroyed = 0;
+  let rbReleased = 0;
+  let rbCalled = 0;
+  await runWithBoundedRollback(
+    async () => {
+      rbCalled += 1;
+    },
+    () => {
+      rbDestroyed += 1;
+    },
+    () => {
+      rbReleased += 1;
+    },
+    true,
+    50
+  );
+  assert.equal(rbCalled, 0);
+  assert.equal(rbDestroyed, 1);
+  assert.equal(rbReleased, 0);
+
+  await runWithBoundedRollback(
+    () => new Promise(() => {}),
+    () => {
+      rbDestroyed += 1;
+    },
+    () => {
+      rbReleased += 1;
+    },
+    false,
+    50
+  );
+  assert.equal(rbDestroyed, 2);
+  assert.equal(rbReleased, 0);
 });
