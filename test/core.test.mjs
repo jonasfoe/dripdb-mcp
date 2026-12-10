@@ -36,6 +36,7 @@ const {
   formatResultReviewMessage,
   formatSqlForDisplay,
   formatTransientDbError,
+  groupIndexRows,
   isDdlSqlStatement,
   isServerQueryTimeoutError,
   isValidSkillTableName,
@@ -1597,4 +1598,21 @@ test("raceWithCancelGrace force-destroys hung queries and normalizes server time
   );
   assert.equal(rbDestroyed, 2);
   assert.equal(rbReleased, 0);
+});
+
+test("groupIndexRows groups ordered composite, unique, primary, and expression index rows", () => {
+  const indexes = groupIndexRows([
+    { name: "PRIMARY", column: "CustomerId", unique: true, primary: true, type: "BTREE" },
+    { name: "idx_customer_name", column: "LastName", unique: false, primary: false, type: "BTREE" },
+    { name: "idx_customer_name", column: "FirstName", unique: false, primary: false, type: "BTREE" },
+    { name: "uq_email", column: "Email", unique: true, primary: false, type: "btree" },
+    { name: "idx_expr", column: null, unique: false, primary: false, type: "" },
+  ]);
+
+  assert.deepEqual(indexes, [
+    { name: "PRIMARY", columns: ["CustomerId"], unique: true, primary: true, type: "BTREE" },
+    { name: "idx_customer_name", columns: ["LastName", "FirstName"], unique: false, primary: false, type: "BTREE" },
+    { name: "uq_email", columns: ["Email"], unique: true, primary: false, type: "btree" },
+    { name: "idx_expr", columns: ["(expr)"], unique: false, primary: false, type: null },
+  ]);
 });

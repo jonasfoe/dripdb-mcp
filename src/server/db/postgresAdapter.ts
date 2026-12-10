@@ -4,6 +4,7 @@ import type {
   ColumnDescription,
   ExportFormat,
   ExportResult,
+  IndexDescription,
   McpServerConfig,
   QueryPreviewResult,
   ScriptResult,
@@ -22,6 +23,7 @@ import {
 } from "../guardrails";
 import {
   createStagedExportHandle,
+  groupIndexRows,
   resolveEffectiveExportRowCap,
   type DbAdapter,
   type ExportQueryOptions,
@@ -447,6 +449,74 @@ export class PostgresAdapter implements DbAdapter {
         defaultValue: r.column_default,
         extra: null,
       }));
+    } catch (err) {
+      tainted = true;
+      throw err;
+    } finally {
+      await runWithBoundedRollback(
+        () => client.query("ROLLBACK"),
+        () => release(true),
+        () => release(false),
+        tainted,
+        this.rollbackTimeoutMs
+      );
+    }
+  }
+
+  public async listIndexes(
+    table: string,
+    schema?: string,
+    signal?: AbortSignal
+  ): Promise<IndexDescription[]> {
+    const targetSchema = schema?.trim() || "public";
+    const client = await this.pool.connect();
+    const release = this.makeGuardedRelease(client);
+    let tainted = false;
+    try {
+      await this.prepareReadOnlyTx(client);
+      const res = await this.withAbortHandler(
+        client,
+        signal,
+        () =>
+          client.query<{
+            index_name: string;
+            is_unique: boolean;
+            is_primary: boolean;
+            index_type: string | null;
+            column_name: string | null;
+          }>(
+            `SELECT
+               idx.relname AS index_name,
+               ix.indisunique AS is_unique,
+               ix.indisprimary AS is_primary,
+               am.amname AS index_type,
+               COALESCE(a.attname, pg_get_indexdef(ix.indexrelid, ord.n::int, true)) AS column_name
+             FROM pg_index ix
+             JOIN pg_class tbl ON tbl.oid = ix.indrelid
+             JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
+             JOIN pg_class idx ON idx.oid = ix.indexrelid
+             JOIN pg_am am ON am.oid = idx.relam
+             CROSS JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS ord(attnum, n)
+             LEFT JOIN pg_attribute a ON a.attrelid = tbl.oid AND a.attnum = ord.attnum
+             WHERE ns.nspname = $1
+               AND tbl.relname = $2
+               AND ix.indisvalid
+               AND ord.n <= ix.indnkeyatts
+             ORDER BY ix.indisprimary DESC, idx.relname ASC, ord.n ASC`,
+            [targetSchema, table]
+          ),
+        release
+      );
+
+      return groupIndexRows(
+        res.rows.map((r) => ({
+          name: r.index_name,
+          column: r.column_name,
+          unique: Boolean(r.is_unique),
+          primary: Boolean(r.is_primary),
+          type: r.index_type,
+        }))
+      );
     } catch (err) {
       tainted = true;
       throw err;

@@ -2,6 +2,7 @@ import type {
   ColumnDescription,
   ExportFormat,
   ExportResult,
+  IndexDescription,
   QueryPreviewResult,
   ScriptResult,
   ServerBackendInfo,
@@ -31,6 +32,11 @@ export interface DbAdapter {
     schema?: string,
     signal?: AbortSignal
   ): Promise<ColumnDescription[]>;
+  listIndexes?(
+    table: string,
+    schema?: string,
+    signal?: AbortSignal
+  ): Promise<IndexDescription[]>;
   explainQuery(sql: string, signal?: AbortSignal): Promise<QueryPreviewResult>;
   runQuery(
     sql: string,
@@ -52,6 +58,33 @@ export interface DbAdapter {
   ): Promise<WriteResult>;
   executeScript(sql: string, signal?: AbortSignal): Promise<ScriptResult>;
   close(): Promise<void>;
+}
+
+export interface RawIndexRow {
+  name: string;
+  column: string | null | undefined;
+  unique: boolean;
+  primary: boolean;
+  type: string | null | undefined;
+}
+
+export function groupIndexRows(rows: readonly RawIndexRow[]): IndexDescription[] {
+  const byName = new Map<string, IndexDescription>();
+  for (const r of rows) {
+    let entry = byName.get(r.name);
+    if (!entry) {
+      entry = {
+        name: r.name,
+        columns: [],
+        unique: r.unique,
+        primary: r.primary,
+        type: r.type && r.type.trim() ? r.type : null,
+      };
+      byName.set(r.name, entry);
+    }
+    entry.columns.push(r.column && r.column.trim() ? r.column : "(expr)");
+  }
+  return Array.from(byName.values());
 }
 
 export function createStagedExportHandle(

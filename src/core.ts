@@ -56,7 +56,7 @@ export {
   truncateCell,
   truncateUtf8String,
 } from "./server/guardrails";
-export { formatDelimitedRow } from "./server/db/adapter";
+export { formatDelimitedRow, groupIndexRows } from "./server/db/adapter";
 export {
   formatQueryTimeoutError,
   formatTransientDbError,

@@ -101,6 +101,18 @@ function makeMockAdapter() {
         },
       ];
     },
+    async listIndexes(table, schema) {
+      calls.push(`listIndexes:${schema ?? ""}.${table}`);
+      return [
+        {
+          name: "PRIMARY",
+          columns: ["CustomerId"],
+          unique: true,
+          primary: true,
+          type: "BTREE",
+        },
+      ];
+    },
     async explainQuery(sql) {
       calls.push(`explainQuery:${sql}`);
       return {
@@ -258,6 +270,16 @@ test("MCP protocol: hides off tools, enforces requireReason, fails closed, and h
   assert.equal(descExplicitPayload.schema, "reporting");
   assert.equal(descExplicitPayload.table, "DailySales");
   assert.equal(adapter.calls.includes("describeTable:reporting.DailySales"), true);
+  assert.equal(adapter.calls.includes("listIndexes:reporting.DailySales"), true);
+  assert.deepEqual(descExplicitPayload.indexes, [
+    {
+      name: "PRIMARY",
+      columns: ["CustomerId"],
+      unique: true,
+      primary: true,
+      type: "BTREE",
+    },
+  ]);
 
   const describeQualified = await client.callTool({
     name: "describe_table",
@@ -809,6 +831,19 @@ test("MCP server emits progress heartbeats during slow queries and returns clean
     });
     assert.equal(timeoutRes.isError, true);
     assert.match(timeoutRes.content[0].text, /Query timed out after 1200 ms/);
+
+    // describe_table gracefully omits indexes if listIndexes fails (e.g., restricted metadata privilege)
+    slowAdapter.listIndexes = async () => {
+      throw new Error("permission denied for statistics");
+    };
+    const descFallbackRes = await client.callTool({
+      name: "describe_table",
+      arguments: { table: "Customer" },
+    });
+    assert.equal(descFallbackRes.isError, undefined);
+    const descFallbackPayload = JSON.parse(descFallbackRes.content[0].text);
+    assert.equal(descFallbackPayload.columns.length, 1);
+    assert.equal("indexes" in descFallbackPayload, false);
   } finally {
     await client.close();
     await server.close();

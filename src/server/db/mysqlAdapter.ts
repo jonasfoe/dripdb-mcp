@@ -3,6 +3,7 @@ import type {
   ColumnDescription,
   ExportFormat,
   ExportResult,
+  IndexDescription,
   McpServerConfig,
   QueryPreviewResult,
   ScriptResult,
@@ -22,6 +23,7 @@ import {
 } from "../guardrails";
 import {
   createStagedExportHandle,
+  groupIndexRows,
   resolveEffectiveExportRowCap,
   type DbAdapter,
   type ExportQueryOptions,
@@ -560,6 +562,57 @@ export class MysqlAdapter implements DbAdapter {
             : null,
         extra: r.EXTRA ? String(r.EXTRA) : null,
       }));
+    } catch (err) {
+      tainted = true;
+      throw err;
+    } finally {
+      await runWithBoundedRollback(
+        () => conn.query("ROLLBACK"),
+        () => this.destroyPoolConn(conn),
+        () => conn.release(),
+        tainted,
+        this.rollbackTimeoutMs
+      );
+    }
+  }
+
+  public async listIndexes(
+    table: string,
+    schema?: string,
+    signal?: AbortSignal
+  ): Promise<IndexDescription[]> {
+    const targetSchema = schema?.trim() || this.config.database;
+    const conn = await this.pool.getConnection();
+    let tainted = false;
+    try {
+      await this.prepareReadOnlySession(conn);
+      const [rows] = await this.withTimeoutAndAbort(conn, signal, () =>
+        conn.query<mysql.RowDataPacket[]>(
+          `SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE, INDEX_TYPE, SEQ_IN_INDEX
+           FROM information_schema.STATISTICS
+           WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+           ORDER BY (INDEX_NAME = 'PRIMARY') DESC, INDEX_NAME ASC, SEQ_IN_INDEX ASC`,
+          [targetSchema, table]
+        )
+      );
+      return groupIndexRows(
+        rows.map((r) => {
+          const name = String(r.INDEX_NAME ?? "");
+          return {
+            name,
+            column:
+              r.COLUMN_NAME !== null && r.COLUMN_NAME !== undefined
+                ? String(r.COLUMN_NAME)
+                : null,
+            unique: Number(r.NON_UNIQUE) === 0,
+            primary: name === "PRIMARY",
+            type:
+              r.INDEX_TYPE !== null && r.INDEX_TYPE !== undefined
+                ? String(r.INDEX_TYPE)
+                : null,
+          };
+        })
+      );
     } catch (err) {
       tainted = true;
       throw err;

@@ -317,9 +317,9 @@ export function createDripDbMcpServer(
     server.registerTool(
       "describe_table",
       {
-        title: "Describe Table Columns",
+        title: "Describe Table Columns & Indexes",
         description:
-          "Inspect column names, data types, nullability, defaults, and index hints for a table in the connected database/schema or any accessible database/schema on the same host.",
+          "Inspect column names, data types, nullability, defaults, and full index definitions (names, ordered columns, primary/unique flags, index type) for a table in the connected database/schema or any accessible database/schema on the same host (no need to run SHOW INDEX via run_query).",
         inputSchema: {
           table: z
             .string()
@@ -374,16 +374,36 @@ export function createDripDbMcpServer(
               detailLines: [`Target: ${targetSchema}.${resolvedTable}`],
             }),
             execute: () =>
-              runGuarded(extra, describePolicy.rateLimited, () =>
-                adapter.describeTable(resolvedTable, targetSchema, extra.signal)
-              ),
-            formatReviewMessage: (columns) =>
+              runGuarded(extra, describePolicy.rateLimited, async () => {
+                const columns = await adapter.describeTable(
+                  resolvedTable,
+                  targetSchema,
+                  extra.signal
+                );
+                let indexes;
+                if (adapter.listIndexes) {
+                  try {
+                    indexes = await adapter.listIndexes(
+                      resolvedTable,
+                      targetSchema,
+                      extra.signal
+                    );
+                  } catch (err) {
+                    if (extra.signal?.aborted) {
+                      throw err;
+                    }
+                    indexes = undefined;
+                  }
+                }
+                return { columns, indexes };
+              }),
+            formatReviewMessage: ({ columns, indexes }) =>
               formatResultReviewMessage({
                 toolName: "describe_table",
                 connectionName: config.connectionName,
                 dialect: config.dialect,
                 reason,
-                summaryLine: `${targetSchema}.${resolvedTable}: ${columns.length} column(s).`,
+                summaryLine: `${targetSchema}.${resolvedTable}: ${columns.length} column(s)${indexes ? `, ${indexes.length} index(es)` : ""}.`,
                 previewTable: {
                   columns: ["Column", "Type", "Nullable", "Key"],
                   rows: columns
@@ -402,7 +422,8 @@ export function createDripDbMcpServer(
           return jsonContent({
             table: resolvedTable,
             schema: targetSchema,
-            columns: outcome.result,
+            columns: outcome.result.columns,
+            ...(outcome.result.indexes ? { indexes: outcome.result.indexes } : {}),
           });
         } catch (err) {
           return errorContent(formatErrorMessage(err));

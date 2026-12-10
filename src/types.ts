@@ -162,6 +162,14 @@ export interface ColumnDescription {
   extra: string | null;
 }
 
+export interface IndexDescription {
+  name: string;
+  columns: string[];
+  unique: boolean;
+  primary: boolean;
+  type: string | null;
+}
+
 export interface QueryPreviewResult {
   columns: Array<{ name: string; type: string }>;
   rows: unknown[][];
