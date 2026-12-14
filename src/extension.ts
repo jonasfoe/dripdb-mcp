@@ -5,6 +5,7 @@ import { DripDbMcpConfigPanel } from "./configPanel";
 import { createCredentialRequest, receiveConnectionParams } from "./credentialInbox";
 import { computePolicyVersionSuffix } from "./policy";
 import { SelectionStore } from "./selectionStore";
+import { SharedUserMemento } from "./sharedUserStorage";
 import { buildConfigFromConnectionParams, setServerLogger } from "./server/config";
 import { resolveExportDirectory } from "./server/guardrails";
 import { DripDbMcpHttpHost } from "./server/httpHost";
@@ -92,10 +93,6 @@ export function activate(
   context: vscode.ExtensionContext
 ): DripDbMcpExports {
   const output = vscode.window.createOutputChannel("DripDB MCP");
-  const selectionStore = new SelectionStore(
-    context.workspaceState,
-    context.globalState
-  );
   const changeEmitter = new vscode.EventEmitter<void>();
   const labelToConnection = new Map<string, DripDbConnectionSummary>();
   const blockedByTrust = new Set<string>();
@@ -103,15 +100,33 @@ export function activate(
   let lastProxyWarning = "";
   let lastExportDirWarning = "";
 
+  const log = (msg: string) => {
+    output.appendLine(`[${new Date().toISOString()}] ${msg}`);
+  };
+
+  let notifyChangedRef: ((connectionId?: string) => Promise<void>) | undefined;
+  const sharedUserStorage = new SharedUserMemento(
+    context.globalState,
+    context.secrets,
+    {
+      onExternalChange: () => {
+        log(
+          "Detected User-scoped policy change from another window — refreshing MCP servers."
+        );
+        void notifyChangedRef?.();
+      },
+    }
+  );
+  const selectionStore = new SelectionStore(
+    context.workspaceState,
+    sharedUserStorage
+  );
+
   const warnExportDir = (reason: string) => {
     if (reason && reason !== lastExportDirWarning) {
       lastExportDirWarning = reason;
       log(`[warn] ${reason}`);
     }
-  };
-
-  const log = (msg: string) => {
-    output.appendLine(`[${new Date().toISOString()}] ${msg}`);
   };
 
   setServerLogger((level, msg) => log(`[server:${level}] ${msg}`));
@@ -197,6 +212,7 @@ export function activate(
   statusBarItem.command = "dripdbMcp.configure";
 
   const updateStatusBar = async () => {
+    await sharedUserStorage.ready();
     const api = await getDripDbApi();
     const conns = api ? await api.listConnections() : [];
     const enabled = new Set(selectionStore.listEnabledIds());
@@ -237,10 +253,12 @@ export function activate(
     void updateStatusBar();
     void configPanel.refresh();
   };
+  notifyChangedRef = notifyChanged;
 
   configPanel = new DripDbMcpConfigPanel({
     extensionUri: context.extensionUri,
     selectionStore,
+    ensureReady: () => sharedUserStorage.ready(),
     getDripDbApi,
     getSettings: getRuntimeSettings,
     isBlockedByTrust: (id) => blockedByTrust.has(id),
@@ -248,6 +266,7 @@ export function activate(
   });
 
   const syncEnabledHttpRoutes = async (): Promise<void> => {
+    await sharedUserStorage.ready();
     const api = await getDripDbApi();
     if (!api) {
       log(
@@ -373,6 +392,7 @@ export function activate(
       onDidChangeMcpServerDefinitions: changeEmitter.event,
 
       async provideMcpServerDefinitions(): Promise<vscode.McpHttpServerDefinition[]> {
+        await sharedUserStorage.ready();
         labelToConnection.clear();
         const api = await getDripDbApi();
         if (!api) {
@@ -387,7 +407,11 @@ export function activate(
           selectionStore.listEnabledIds().filter((id) => knownIds.has(id))
         );
         if (enabledIds.size === 0) {
-          if (allConnections.length > 0) {
+          if (allConnections.length === 0) {
+            log(
+              "0 DripDB connections found in this window (add a connection in DripDB, or open an editor window with existing connections once to sync them to shared storage)."
+            );
+          } else {
             log(
               `0 of ${allConnections.length} DripDB connection(s) are exposed in this window (Workspace-scoped opt-ins apply only to that folder; switch to "Scope: User (All)" in DripDB MCP configuration to expose connections in the Agents window and all workspaces).`
             );
@@ -486,6 +510,7 @@ export function activate(
       async resolveMcpServerDefinition(
         server: vscode.McpHttpServerDefinition
       ): Promise<vscode.McpHttpServerDefinition> {
+        await sharedUserStorage.ready();
         const api = await getDripDbApi();
         if (!api) {
           throw new Error(
@@ -576,6 +601,7 @@ export function activate(
   const selectCmd = vscode.commands.registerCommand(
     "dripdbMcp.selectConnections",
     async () => {
+      await sharedUserStorage.ready();
       const api = await getDripDbApi();
       if (!api) {
         void vscode.window.showErrorMessage(
@@ -651,6 +677,7 @@ export function activate(
   const statusCmd = vscode.commands.registerCommand(
     "dripdbMcp.showStatus",
     async () => {
+      await sharedUserStorage.ready();
       const api = await getDripDbApi();
       const connections = api ? await api.listConnections() : [];
       const enabled = new Set(selectionStore.listEnabledIds());
@@ -679,6 +706,7 @@ export function activate(
 
   context.subscriptions.push(
     output,
+    sharedUserStorage,
     changeEmitter,
     statusBarItem,
     configPanel,

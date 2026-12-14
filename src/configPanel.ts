@@ -25,6 +25,7 @@ import type {
 export interface DripDbMcpConfigPanelDeps {
   extensionUri: vscode.Uri;
   selectionStore: SelectionStore;
+  ensureReady?: () => Promise<void>;
   getDripDbApi: () => Promise<DripDbApiV1 | undefined>;
   getSettings: () => McpRuntimeSettings;
   isBlockedByTrust: (connectionId: string) => boolean;
@@ -1074,6 +1075,7 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
   }
 
   private async buildStateSnapshot(): Promise<PanelStateSnapshot> {
+    await this.deps.ensureReady?.();
     const settings = this.deps.getSettings();
     const api = await this.deps.getDripDbApi();
     const rawConnections: DripDbConnectionSummary[] = api
@@ -1121,6 +1123,7 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
 
   private async handleMessage(raw: unknown): Promise<void> {
     if (!raw || typeof raw !== "object") return;
+    await this.deps.ensureReady?.();
     const msg = raw as Record<string, unknown>;
     const type = typeof msg.type === "string" ? msg.type : "";
 

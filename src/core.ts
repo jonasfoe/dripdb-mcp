@@ -19,6 +19,13 @@ export {
   TOOL_PRESETS,
 } from "./policy";
 export { SelectionStore, type MementoLike } from "./selectionStore";
+export {
+  SHARED_USER_POLICIES_SECRET_KEY,
+  SharedUserMemento,
+  USER_POLICIES_MEMENTO_KEY,
+  type DisposableLike,
+  type SecretStorageLike,
+} from "./sharedUserStorage";
 export { buildServerLabel, detectLoopbackProxyHazard } from "./serverDefinition";
 export {
   buildConfigFromConnectionParams,

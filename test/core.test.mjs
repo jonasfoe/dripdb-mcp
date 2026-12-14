@@ -53,12 +53,15 @@ const {
   sanitizeToolPolicies,
   SelectionStore,
   setServerLogger,
+  SHARED_USER_POLICIES_SECRET_KEY,
+  SharedUserMemento,
   StagedFileSink,
   summarizeToolPolicies,
   sweepStaleStagingFiles,
   TokenBucketRateLimiter,
   TOOL_PRESETS,
   truncateCell,
+  USER_POLICIES_MEMENTO_KEY,
 } = require(path.join(rootDir, "dist", "core.cjs"));
 
 test("credential inbox resolves single-use request IDs and rejects unknown IDs", async () => {
@@ -1615,4 +1618,120 @@ test("groupIndexRows groups ordered composite, unique, primary, and expression i
     { name: "uq_email", columns: ["Email"], unique: true, primary: false, type: "btree" },
     { name: "idx_expr", columns: ["(expr)"], unique: false, primary: false, type: null },
   ]);
+});
+
+test("SharedUserMemento + SelectionStore shares User-scoped policies live across Editor and Agents windows", async () => {
+  const createMem = (initial = {}) => {
+    const map = new Map(Object.entries(initial));
+    return {
+      map,
+      get(key, defaultValue) {
+        return map.has(key) ? map.get(key) : defaultValue;
+      },
+      async update(key, value) {
+        if (value === undefined) {
+          map.delete(key);
+        } else {
+          map.set(key, value);
+        }
+      },
+    };
+  };
+
+  const secretMap = new Map();
+  const secretListeners = new Set();
+  const sharedSecrets = {
+    async get(key) {
+      return secretMap.get(key);
+    },
+    async store(key, value) {
+      secretMap.set(key, value);
+      for (const listener of [...secretListeners]) {
+        listener({ key });
+      }
+    },
+    async delete(key) {
+      secretMap.delete(key);
+      for (const listener of [...secretListeners]) {
+        listener({ key });
+      }
+    },
+    onDidChange(listener) {
+      secretListeners.add(listener);
+      return {
+        dispose() {
+          secretListeners.delete(listener);
+        },
+      };
+    },
+  };
+
+  // Agents window opens FIRST with empty workspaceState + empty globalState
+  const agentsWs = createMem();
+  const agentsGlobal = createMem();
+  let agentsExternalEvents = 0;
+  const agentsSharedUser = new SharedUserMemento(agentsGlobal, sharedSecrets, {
+    onExternalChange: () => {
+      agentsExternalEvents += 1;
+    },
+  });
+  const agentsStore = new SelectionStore(agentsWs, agentsSharedUser);
+
+  await agentsSharedUser.ready();
+  assert.deepEqual(agentsStore.listEnabledIds(), []);
+  assert.equal(
+    secretMap.has(SHARED_USER_POLICIES_SECRET_KEY),
+    false,
+    "empty Agents window must not write '{}' over unmigrated editor globalState"
+  );
+
+  // Editor window opens later with existing Scope: User (All) policy in its globalState
+  const editorWs = createMem();
+  const editorUserStore = new SelectionStore(createMem(), createMem());
+  await editorUserStore.setEnabled("chinook-1", true);
+  await editorUserStore.setToolPolicy("chinook-1", "run_query", "allow");
+  const legacyUserMap = {
+    "chinook-1": editorUserStore.getPolicy("chinook-1"),
+  };
+  const editorGlobal = createMem({
+    [USER_POLICIES_MEMENTO_KEY]: legacyUserMap,
+  });
+  let editorExternalEvents = 0;
+  const editorSharedUser = new SharedUserMemento(editorGlobal, sharedSecrets, {
+    onExternalChange: () => {
+      editorExternalEvents += 1;
+    },
+  });
+  const editorStore = new SelectionStore(editorWs, editorSharedUser);
+
+  await editorSharedUser.ready();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(editorExternalEvents, 0, "editor migration must not echo externally to self");
+  assert.equal(agentsExternalEvents, 1, "agents window receives migrated User policy");
+  assert.deepEqual(agentsStore.listEnabledIds(), ["chinook-1"]);
+  assert.equal(agentsStore.getScope("chinook-1"), "user");
+  assert.equal(agentsStore.getPolicy("chinook-1").tools.run_query.gate, "allow");
+
+  // Moving the connection back to Workspace scope in Editor writes "{}" to secrets and propagates
+  await editorStore.setScope("chinook-1", "workspace");
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(editorExternalEvents, 0, "own write must be suppressed");
+  assert.equal(agentsExternalEvents, 2);
+  assert.deepEqual(agentsStore.listEnabledIds(), []);
+  assert.equal(secretMap.get(SHARED_USER_POLICIES_SECRET_KEY), "{}");
+
+  // Stale globalState on a fresh window must not resurrect deleted User-scoped policies
+  const staleGlobal = createMem({
+    [USER_POLICIES_MEMENTO_KEY]: legacyUserMap,
+  });
+  const freshShared = new SharedUserMemento(staleGlobal, sharedSecrets);
+  const freshStore = new SelectionStore(createMem(), freshShared);
+  await freshShared.ready();
+  assert.deepEqual(freshStore.listEnabledIds(), []);
+
+  agentsSharedUser.dispose();
+  editorSharedUser.dispose();
+  freshShared.dispose();
 });
