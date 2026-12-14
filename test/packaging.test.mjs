@@ -32,6 +32,7 @@ test("required runtime assets, manifest fields, and .vscodeignore rules are vali
   const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
   assert.equal(pkg.name, "dripdb-mcp");
   assert.equal(pkg.publisher, "dripgrep");
+  assert.equal(pkg.capabilities?.agentsWindow?.supported, true);
   assert.deepEqual(pkg.extensionDependencies, ["dripgrep.dripdb"]);
   assert.equal(
     Array.isArray(pkg.contributes?.mcpServerDefinitionProviders) &&

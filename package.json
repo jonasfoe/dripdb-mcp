@@ -44,6 +44,11 @@
   "extensionKind": [
     "workspace"
   ],
+  "capabilities": {
+    "agentsWindow": {
+      "supported": true
+    }
+  },
   "extensionDependencies": [
     "dripgrep.dripdb"
   ],

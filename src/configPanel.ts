@@ -560,7 +560,7 @@ function renderHtml(nonce: string): string {
             {
               value: "user",
               label: "Scope: User (All)",
-              title: "Save exposure and tool policies in VS Code User state so fresh workspaces inherit them",
+              title: "Save exposure and tool policies in VS Code User state so the Agents window and fresh workspaces inherit them",
             },
           ];
           for (const optDef of scopeOptions) {

@@ -249,7 +249,12 @@ export function activate(
 
   const syncEnabledHttpRoutes = async (): Promise<void> => {
     const api = await getDripDbApi();
-    if (!api) return;
+    if (!api) {
+      log(
+        "[warn] DripDB (dripgrep.dripdb) is unavailable or disabled in this window — ensure both dripgrep.dripdb and dripgrep.dripdb-mcp are enabled for the Agents window."
+      );
+      return;
+    }
     const allConnections = await api.listConnections();
     const knownIds = new Set(allConnections.map((c) => c.id));
     const enabledIds = new Set(
@@ -382,6 +387,11 @@ export function activate(
           selectionStore.listEnabledIds().filter((id) => knownIds.has(id))
         );
         if (enabledIds.size === 0) {
+          if (allConnections.length > 0) {
+            log(
+              `0 of ${allConnections.length} DripDB connection(s) are exposed in this window (Workspace-scoped opt-ins apply only to that folder; switch to "Scope: User (All)" in DripDB MCP configuration to expose connections in the Agents window and all workspaces).`
+            );
+          }
           await httpHost.syncConnections(new Set());
           return [];
         }
