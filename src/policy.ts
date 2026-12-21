@@ -222,6 +222,8 @@ export function sanitizeConnectionLimits(
   const out: ConnectionLimitsOverride = {};
   const queryTimeoutMs = clampOverrideInt(obj.queryTimeoutMs, 1000, 300000);
   if (queryTimeoutMs !== undefined) out.queryTimeoutMs = queryTimeoutMs;
+  const exportTimeoutMs = clampOverrideInt(obj.exportTimeoutMs, 1000, 1800000);
+  if (exportTimeoutMs !== undefined) out.exportTimeoutMs = exportTimeoutMs;
   const maxConcurrentQueries = clampOverrideInt(
     obj.maxConcurrentQueries,
     1,

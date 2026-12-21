@@ -28,6 +28,7 @@ function getRuntimeSettings(): McpRuntimeSettings {
   const cfg = vscode.workspace.getConfiguration("dripdbMcp");
   return {
     queryTimeoutMs: cfg.get<number>("queryTimeoutMs", 15000),
+    exportTimeoutMs: cfg.get<number>("exportTimeoutMs", 120000),
     maxPreviewRows: cfg.get<number>("maxPreviewRows", 100),
     maxPayloadBytes: cfg.get<number>("maxPayloadBytes", 65536),
     maxCellBytes: cfg.get<number>("maxCellBytes", 4096),
@@ -73,6 +74,7 @@ function computeSettingsVersionSuffix(
     .update(
       JSON.stringify([
         settings.queryTimeoutMs,
+        settings.exportTimeoutMs,
         settings.maxPreviewRows,
         settings.maxPayloadBytes,
         settings.maxCellBytes,

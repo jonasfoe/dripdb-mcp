@@ -7,6 +7,8 @@ import type { DbAdapter, StagedExportHandle } from "./db/adapter";
 import {
   buildConnectionSkillResourceMarkdown,
   buildServerInstructions,
+  formatByteBudget,
+  formatTimeoutLabel,
   type LoadedDbSkill,
 } from "./dbSkill";
 import {
@@ -169,6 +171,19 @@ export function createDripDbMcpServer(
       }
     });
   };
+
+  const queryTimeoutLabel = formatTimeoutLabel(config.queryTimeoutMs);
+  const exportTimeoutLabel = formatTimeoutLabel(
+    config.exportTimeoutMs ?? config.queryTimeoutMs
+  );
+  const exportRowsLabel =
+    config.maxExportRows > 0
+      ? `${config.maxExportRows.toLocaleString("en-US")} rows`
+      : "unlimited rows";
+  const exportSizeLabel =
+    config.maxExportBytes > 0
+      ? formatByteBudget(config.maxExportBytes)
+      : "unlimited size";
 
   const server = new McpServer(
     {
@@ -503,7 +518,7 @@ export function createDripDbMcpServer(
       {
         title: "Run Read-Only SQL Preview",
         description:
-          `Execute a read-only SQL query for targeted filtering, aggregation, or bounded preview (capped at ${config.maxPreviewRows} rows and ${config.maxPayloadBytes} bytes). Reserve export_query for tasks that genuinely require writing a dataset to disk rather than bypassing row caps.`,
+          `Execute a read-only SQL query for targeted filtering, aggregation, or bounded preview (timeout: ${queryTimeoutLabel}, capped at ${config.maxPreviewRows} rows, ${formatByteBudget(config.maxPayloadBytes)} total, ${formatByteBudget(config.maxCellBytes)}/cell). Reserve export_query for tasks that genuinely require writing a dataset to disk rather than bypassing row caps.`,
         inputSchema: {
           sql: z.string().min(1).describe("Read-only SQL query to execute."),
           max_rows: z
@@ -535,7 +550,7 @@ export function createDripDbMcpServer(
               connectionName: config.connectionName,
               dialect: config.dialect,
               reason,
-              detailLines: [`Max rows: ${limit}`],
+              detailLines: [`Max rows: ${limit}`, `Timeout: ${queryTimeoutLabel}`],
               sql,
             }),
             execute: () =>
@@ -589,7 +604,7 @@ export function createDripDbMcpServer(
       {
         title: "Export Query Results to Drop Directory",
         description:
-          `Stream a read-only SQL query directly into the dedicated drop directory "${config.exportDir}" as a flat file (no subdirectories) and return only the output path, size, schema, row count, and a 5-row sample. Use only when a task genuinely calls for a local file export (not to bypass run_query row caps). If the exported file is needed elsewhere in the workspace, move or copy it from "${config.exportDir}" using your own file tools. Supports 'csv' (default), 'tsv', and 'parquet' (a good option when already working in a compatible local pipeline such as DuckDB, Polars, Arrow-capable Python/R, or DripView). Refuses to overwrite existing files by default unless overwrite=true; set write_sql=true to also save the executed SQL to <outputPath>.sql.`,
+          `Stream a read-only SQL query directly into the dedicated drop directory "${config.exportDir}" as a flat file (no subdirectories) (timeout: ${exportTimeoutLabel}, max ${exportRowsLabel}, max ${exportSizeLabel}) and return only the output path, size, schema, row count, and a 5-row sample. Use only when a task genuinely calls for a local file export (not to bypass run_query row caps). If the exported file is needed elsewhere in the workspace, move or copy it from "${config.exportDir}" using your own file tools. Supports 'csv' (default), 'tsv', and 'parquet' (a good option when already working in a compatible local pipeline such as DuckDB, Polars, Arrow-capable Python/R, or DripView). Refuses to overwrite existing files by default unless overwrite=true; set write_sql=true to also save the executed SQL to <outputPath>.sql.`,
         inputSchema: {
           sql: z.string().min(1).describe("Read-only SQL query to export."),
           filename: z
@@ -635,6 +650,7 @@ export function createDripDbMcpServer(
           const detailLines = [
             `Format: ${format}`,
             `Destination: ${outputPath}`,
+            `Timeout: ${exportTimeoutLabel}`,
             `Max rows: ${limit > 0 ? limit : "unlimited"}`,
           ];
           if (config.maxExportBytes > 0) {
@@ -760,7 +776,7 @@ export function createDripDbMcpServer(
       {
         title: "Execute Single Write Statement",
         description:
-          `Execute a single write/DDL SQL statement against "${config.connectionName}" (${config.dialect}) inside a transaction. Supports dry_run=true to execute inside a transaction and ROLLBACK (rejected for non-transactional MySQL/MariaDB DDL). Disabled by default; requires explicit opt-in per connection.`,
+          `Execute a single write/DDL SQL statement against "${config.connectionName}" (${config.dialect}) inside a transaction (timeout: ${queryTimeoutLabel}; returned rows capped at ${config.maxPreviewRows} rows, ${formatByteBudget(config.maxCellBytes)}/cell). Supports dry_run=true to execute inside a transaction and ROLLBACK (rejected for non-transactional MySQL/MariaDB DDL). Disabled by default; requires explicit opt-in per connection.`,
         inputSchema: {
           sql: z.string().min(1).describe("Single SQL write or DDL statement to execute."),
           dry_run: z
@@ -820,7 +836,7 @@ export function createDripDbMcpServer(
       {
         title: "Execute Multi-Statement SQL Script",
         description:
-          `Execute an unrestricted multi-statement SQL script (DDL/DML/temp tables/multiple statements) against "${config.connectionName}" (${config.dialect}) outside the read-only pool. Disabled by default across all presets; requires explicit opt-in per connection.`,
+          `Execute an unrestricted multi-statement SQL script (DDL/DML/temp tables/multiple statements) against "${config.connectionName}" (${config.dialect}) outside the read-only pool (timeout: ${queryTimeoutLabel}; returned rows per result set capped at ${config.maxPreviewRows} rows, ${formatByteBudget(config.maxCellBytes)}/cell). Disabled by default across all presets; requires explicit opt-in per connection.`,
         inputSchema: {
           sql: z.string().min(1).describe("Multi-statement SQL script to execute."),
           reason: buildReasonSchema(scriptPolicy.requireReason),

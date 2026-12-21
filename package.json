@@ -106,7 +106,14 @@
           "default": 15000,
           "minimum": 1000,
           "maximum": 300000,
-          "description": "Default execution timeout in milliseconds enforced via server-side statement limits and client-side query cancellation (overridable per connection)."
+          "description": "Default execution timeout in milliseconds for non-export queries (run_query, schema/explain, writes/scripts) enforced via server-side statement limits and client-side query cancellation (overridable per connection)."
+        },
+        "dripdbMcp.exportTimeoutMs": {
+          "type": "number",
+          "default": 120000,
+          "minimum": 1000,
+          "maximum": 1800000,
+          "description": "Default execution timeout in milliseconds for export_query enforced via server-side statement limits and client-side query cancellation (overridable per connection)."
         },
         "dripdbMcp.maxPreviewRows": {
           "type": "number",

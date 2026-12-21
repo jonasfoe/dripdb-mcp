@@ -263,25 +263,30 @@ export class PostgresAdapter implements DbAdapter {
     }
   }
 
-  private async prepareReadOnlyTx(client: PoolClient): Promise<void> {
+  private async prepareReadOnlyTx(
+    client: PoolClient,
+    timeoutMs = this.config.queryTimeoutMs
+  ): Promise<void> {
     await client.query("BEGIN TRANSACTION READ ONLY");
-    await client.query(`SET LOCAL statement_timeout = ${this.config.queryTimeoutMs}`);
+    await client.query(`SET LOCAL statement_timeout = ${timeoutMs}`);
   }
 
   private async withAbortHandler<T>(
     client: PoolClient,
     signal: AbortSignal | undefined,
     fn: () => Promise<T>,
-    releaseFn?: (destroy?: boolean) => void
+    releaseFn?: (destroy?: boolean) => void,
+    opts?: { timeoutMs?: number; settingName?: string }
   ): Promise<T> {
     const pid = await this.getBackendPid(client);
     const release = releaseFn ?? this.makeGuardedRelease(client);
     return raceWithCancelGrace({
       fn,
-      timeoutMs: this.config.queryTimeoutMs + 500,
+      timeoutMs: (opts?.timeoutMs ?? this.config.queryTimeoutMs) + 500,
       cancelGraceMs: this.cancelGraceMs,
       dialect: "postgres",
       signal,
+      settingName: opts?.settingName,
       requestCancel: () => this.cancelBackend(pid),
       forceDestroy: () => release(true),
     });
@@ -678,7 +683,9 @@ export class PostgresAdapter implements DbAdapter {
       : undefined;
 
     try {
-      await this.prepareReadOnlyTx(client);
+      const exportTimeoutMs =
+        this.config.exportTimeoutMs ?? this.config.queryTimeoutMs;
+      await this.prepareReadOnlyTx(client, exportTimeoutMs);
       const effectiveMaxRows = resolveEffectiveExportRowCap(
         maxRows,
         this.config.maxExportRows
@@ -841,7 +848,11 @@ export class PostgresAdapter implements DbAdapter {
             });
           });
         },
-        release
+        release,
+        {
+          timeoutMs: exportTimeoutMs,
+          settingName: "dripdbMcp.exportTimeoutMs",
+        }
       );
     } catch (err) {
       tainted = true;

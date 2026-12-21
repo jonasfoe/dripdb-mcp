@@ -263,6 +263,7 @@ test("SelectionStore persists per-connection limit overrides and custom instruct
     maxQueriesPerMinute: 0,
     maxConcurrentQueries: 4,
     queryTimeoutMs: 45000,
+    exportTimeoutMs: 300000,
     maxExportRows: 0,
     maxExportMb: 250,
   });
@@ -273,6 +274,7 @@ test("SelectionStore persists per-connection limit overrides and custom instruct
     maxQueriesPerMinute: 0,
     maxConcurrentQueries: 4,
     queryTimeoutMs: 45000,
+    exportTimeoutMs: 300000,
     maxExportRows: 0,
     maxExportMb: 250,
   });
@@ -649,6 +651,7 @@ test("buildServerLabel and buildConfigFromConnectionParams validate connection c
 
   const baseSettings = {
     queryTimeoutMs: 15000,
+    exportTimeoutMs: 120000,
     maxPreviewRows: 100,
     maxPayloadBytes: 65536,
     maxCellBytes: 4096,
@@ -715,6 +718,7 @@ test("buildServerLabel and buildConfigFromConnectionParams validate connection c
   assert.equal(cfg.ssl, "require");
   assert.equal(cfg.sslCertFingerprint256, null);
   assert.equal(cfg.queryTimeoutMs, 15000);
+  assert.equal(cfg.exportTimeoutMs, 120000);
   assert.equal(cfg.exportStageRamBytes, 100 * 1024 * 1024);
 
   const stageZeroCfg = buildConfigFromConnectionParams({
@@ -868,6 +872,7 @@ test("buildServerLabel and buildConfigFromConnectionParams validate connection c
         maxQueriesPerMinute: 0,
         maxConcurrentQueries: 5,
         queryTimeoutMs: 30000,
+        exportTimeoutMs: 240000,
         maxExportRows: 0,
         maxExportMb: 25,
       },
@@ -880,6 +885,7 @@ test("buildServerLabel and buildConfigFromConnectionParams validate connection c
   assert.equal(pinnedCfg.maxQueriesPerMinute, 0);
   assert.equal(pinnedCfg.maxConcurrentQueries, 5);
   assert.equal(pinnedCfg.queryTimeoutMs, 30000);
+  assert.equal(pinnedCfg.exportTimeoutMs, 240000);
   assert.equal(pinnedCfg.maxExportRows, 0);
   assert.equal(pinnedCfg.maxExportBytes, 25 * 1024 * 1024);
   assert.equal(pinnedCfg.customInstructions, "Default schema is analytics.");
@@ -1107,6 +1113,7 @@ test("DB skill validation, formatting, adapter loading, and instructions builder
     },
     settings: {
       queryTimeoutMs: 15000,
+      exportTimeoutMs: 120000,
       maxPreviewRows: 100,
       maxPayloadBytes: 65536,
       maxCellBytes: 4096,
@@ -1141,12 +1148,40 @@ test("DB skill validation, formatting, adapter loading, and instructions builder
   assert.match(instructions, /compatible local pipeline/);
   assert.match(instructions, /READ ONLY transactions/);
   assert.match(instructions, /read-only \(write tools are disabled\)/);
-  assert.equal(/maxQueriesPerMinute|queries\/minute/i.test(instructions), false);
+  assert.match(instructions, /timeout: 15s, capped at 100 rows, 64 KB, 4 KB\/cell/);
+  assert.match(instructions, /timeout: 120s, max 1,000,000 rows, max 100 MB/);
+  assert.match(
+    instructions,
+    /Rate limit: 60 queries\/min shared across rate-limited tools \(run_query, export_query\); list_tables, describe_table, explain_query are unthrottled\./
+  );
   assert.equal(instructions.includes("execute_script"), false);
   assert.match(instructions, /Database-Provided Domain Guidance/);
   assert.match(instructions, /fiscal quarters/);
   assert.match(instructions, /User-Provided Connection Notes/);
   assert.match(instructions, /@example\.com/);
+
+  // Rate limit bullet is omitted when maxQueriesPerMinute is 0 (unlimited)
+  const unlimitedRateInstructions = buildServerInstructions(
+    { ...cfg, maxQueriesPerMinute: 0 },
+    null,
+    { engine: "PostgreSQL", version: "16.4" }
+  );
+  assert.equal(unlimitedRateInstructions.includes("Rate limit:"), false);
+
+  // Rate limit bullet is also omitted when no enabled tool is rate-limited
+  const unthrottledInstructions = buildServerInstructions(
+    {
+      ...cfg,
+      toolPolicies: {
+        ...cfg.toolPolicies,
+        run_query: { gate: "allow", requireReason: false, rateLimited: false },
+        export_query: { gate: "allow", requireReason: false, rateLimited: false },
+      },
+    },
+    null,
+    { engine: "PostgreSQL", version: "16.4" }
+  );
+  assert.equal(unthrottledInstructions.includes("Rate limit:"), false);
 
   const resourceMd = buildConnectionSkillResourceMarkdown(
     loaded,
@@ -1290,6 +1325,7 @@ test("setServerLogger captures server/config warnings and resets cleanly", (t) =
     },
     settings: {
       queryTimeoutMs: 15000,
+      exportTimeoutMs: 120000,
       maxPreviewRows: 100,
       maxPayloadBytes: 65536,
       maxCellBytes: 4096,
@@ -1330,6 +1366,7 @@ test("setServerLogger captures server/config warnings and resets cleanly", (t) =
     },
     settings: {
       queryTimeoutMs: 15000,
+      exportTimeoutMs: 120000,
       maxPreviewRows: 100,
       maxPayloadBytes: 65536,
       maxCellBytes: 4096,
@@ -1516,6 +1553,21 @@ test("raceWithCancelGrace force-destroys hung queries and normalizes server time
   // Triggering a late rejection after forceDestroy must not cause an unhandled rejection
   rejectLate(new Error("Connection lost after destroy"));
   await new Promise((r) => setTimeout(r, 10));
+
+  // 1b. Export timeout error references dripdbMcp.exportTimeoutMs
+  await assert.rejects(
+    () =>
+      raceWithCancelGrace({
+        fn: () => new Promise(() => {}),
+        timeoutMs: 25,
+        cancelGraceMs: 25,
+        dialect: "postgres",
+        settingName: "dripdbMcp.exportTimeoutMs",
+        requestCancel: async () => false,
+        forceDestroy: () => {},
+      }),
+    /Query timed out after 25 ms \(PostgreSQL\).*dripdbMcp\.exportTimeoutMs/i
+  );
 
   // 2. Server-side MySQL/MariaDB/PostgreSQL timeout errors normalize to actionable messages
   assert.equal(

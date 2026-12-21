@@ -45,6 +45,7 @@ function makeTestConfig(exportDir, overrides = {}) {
       execute_script: { gate: "off", requireReason: true, rateLimited: true },
     },
     queryTimeoutMs: 5000,
+    exportTimeoutMs: 120000,
     maxPreviewRows: 50,
     maxPayloadBytes: 65536,
     maxCellBytes: 4096,
@@ -844,6 +845,45 @@ test("MCP server emits progress heartbeats during slow queries and returns clean
     const descFallbackPayload = JSON.parse(descFallbackRes.content[0].text);
     assert.equal(descFallbackPayload.columns.length, 1);
     assert.equal("indexes" in descFallbackPayload, false);
+  } finally {
+    await client.close();
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("tools/list descriptions surface effective timeouts, row/byte/cell caps, and unlimited export settings", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dripdb-mcp-limits-desc-"));
+  const cfg = makeTestConfig(tmpDir, {
+    queryTimeoutMs: 10000,
+    exportTimeoutMs: 300000,
+    maxPreviewRows: 50,
+    maxPayloadBytes: 65536,
+    maxCellBytes: 4096,
+    maxExportRows: 0,
+    maxExportBytes: 0,
+    toolPolicies: {
+      list_tables: { gate: "allow", requireReason: false, rateLimited: false },
+      describe_table: { gate: "allow", requireReason: false, rateLimited: false },
+      explain_query: { gate: "allow", requireReason: false, rateLimited: false },
+      run_query: { gate: "allow", requireReason: false, rateLimited: true },
+      export_query: { gate: "allow", requireReason: false, rateLimited: true },
+      execute_write: { gate: "confirm_before", requireReason: true, rateLimited: true },
+      execute_script: { gate: "confirm_before", requireReason: true, rateLimited: true },
+    },
+  });
+  const server = createDripDbMcpServer(cfg, makeMockAdapter());
+  const client = new Client({ name: "limits-client", version: "1.0.0" }, { capabilities: {} });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  try {
+    const { tools } = await client.listTools();
+    const byName = new Map(tools.map((t) => [t.name, t.description ?? ""]));
+    assert.match(byName.get("run_query"), /timeout: 10s, capped at 50 rows, 64 KB total, 4 KB\/cell/);
+    assert.match(byName.get("export_query"), /timeout: 300s, max unlimited rows, max unlimited size/);
+    assert.match(byName.get("execute_write"), /timeout: 10s; returned rows capped at 50 rows, 4 KB\/cell/);
+    assert.match(byName.get("execute_script"), /timeout: 10s; returned rows per result set capped at 50 rows, 4 KB\/cell/);
   } finally {
     await client.close();
     await server.close();

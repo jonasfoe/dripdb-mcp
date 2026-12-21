@@ -396,15 +396,18 @@ export class MysqlAdapter implements DbAdapter {
     }
   }
 
-  private async prepareReadOnlySession(conn: mysql.PoolConnection): Promise<void> {
+  private async prepareReadOnlySession(
+    conn: mysql.PoolConnection,
+    timeoutMs = this.config.queryTimeoutMs
+  ): Promise<void> {
     await conn.query("SET SESSION transaction_read_only = 1");
     const maria = await this.detectServerFlavor(conn);
     try {
       if (maria) {
-        const seconds = Math.max(1, this.config.queryTimeoutMs / 1000);
+        const seconds = Math.max(1, timeoutMs / 1000);
         await conn.query(`SET SESSION max_statement_time = ${seconds}`);
       } else {
-        await conn.query(`SET SESSION max_execution_time = ${this.config.queryTimeoutMs}`);
+        await conn.query(`SET SESSION max_execution_time = ${timeoutMs}`);
       }
     } catch (err) {
       logServer(
@@ -442,15 +445,17 @@ export class MysqlAdapter implements DbAdapter {
   private withTimeoutAndAbort<T>(
     conn: { threadId?: number; destroy?: () => void },
     signal: AbortSignal | undefined,
-    fn: () => Promise<T>
+    fn: () => Promise<T>,
+    opts?: { timeoutMs?: number; settingName?: string }
   ): Promise<T> {
     const threadId = conn.threadId;
     return raceWithCancelGrace({
       fn,
-      timeoutMs: this.config.queryTimeoutMs,
+      timeoutMs: opts?.timeoutMs ?? this.config.queryTimeoutMs,
       cancelGraceMs: this.cancelGraceMs,
       dialect: "mysql",
       signal,
+      settingName: opts?.settingName,
       requestCancel: () => this.cancelConnection(threadId),
       forceDestroy: () => this.destroyPoolConn(conn),
     });
@@ -753,7 +758,9 @@ export class MysqlAdapter implements DbAdapter {
       : undefined;
 
     try {
-      await this.prepareReadOnlySession(conn);
+      const exportTimeoutMs =
+        this.config.exportTimeoutMs ?? this.config.queryTimeoutMs;
+      await this.prepareReadOnlySession(conn, exportTimeoutMs);
       const effectiveMaxRows = resolveEffectiveExportRowCap(
         maxRows,
         this.config.maxExportRows
@@ -761,7 +768,10 @@ export class MysqlAdapter implements DbAdapter {
       const effectiveMaxBytes =
         this.config.maxExportBytes > 0 ? this.config.maxExportBytes : Infinity;
 
-      return await this.withTimeoutAndAbort(conn, signal, () => {
+      return await this.withTimeoutAndAbort(
+        conn,
+        signal,
+        () => {
         return new Promise<ExportResult>((resolve, reject) => {
           const stream = openMysqlRowStream(conn, sql);
           let columns: Array<{ name: string; type: string }> = [];
@@ -904,7 +914,12 @@ export class MysqlAdapter implements DbAdapter {
             }
           });
         });
-      });
+      },
+        {
+          timeoutMs: exportTimeoutMs,
+          settingName: "dripdbMcp.exportTimeoutMs",
+        }
+      );
     } catch (err) {
       tainted = true;
       throw err;

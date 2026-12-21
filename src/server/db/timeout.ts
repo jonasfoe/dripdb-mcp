@@ -3,13 +3,14 @@ export type TimeoutDialect = "mysql" | "postgres";
 export function formatQueryTimeoutError(
   timeoutMs: number,
   dialect: TimeoutDialect,
-  detail?: string
+  detail?: string,
+  settingName = "dripdbMcp.queryTimeoutMs"
 ): Error {
   const engineLabel = dialect === "postgres" ? "PostgreSQL" : "MySQL/MariaDB";
   const suffix = detail?.trim() ? ` (${detail.trim()})` : "";
   return new Error(
     `Query timed out after ${timeoutMs} ms (${engineLabel})${suffix}. ` +
-      "The database query was cancelled. Narrow the query with selective WHERE filters, indexed columns, or a smaller LIMIT, inspect the plan with explain_query, or ask the user to raise dripdbMcp.queryTimeoutMs (or the connection's timeout limit) if a longer run is genuinely needed."
+      `The database query was cancelled. Narrow the query with selective WHERE filters, indexed columns, or a smaller LIMIT, inspect the plan with explain_query, or ask the user to raise ${settingName} (or the connection's timeout limit) if a longer run is genuinely needed.`
   );
 }
 
@@ -126,6 +127,7 @@ export async function raceWithCancelGrace<T>(opts: {
   cancelGraceMs: number;
   dialect: TimeoutDialect;
   signal?: AbortSignal;
+  settingName?: string;
   requestCancel: () => Promise<boolean>;
   forceDestroy: () => void;
 }): Promise<T> {
@@ -135,6 +137,7 @@ export async function raceWithCancelGrace<T>(opts: {
     cancelGraceMs,
     dialect,
     signal,
+    settingName,
     requestCancel,
     forceDestroy,
   } = opts;
@@ -206,7 +209,7 @@ export async function raceWithCancelGrace<T>(opts: {
     mainTimer = setTimeout(() => {
       if (settled) return;
       timedOut = true;
-      beginCancel(formatQueryTimeoutError(timeoutMs, dialect));
+      beginCancel(formatQueryTimeoutError(timeoutMs, dialect, undefined, settingName));
     }, Math.max(1, timeoutMs));
 
     let fnPromise: Promise<T>;
@@ -233,7 +236,7 @@ export async function raceWithCancelGrace<T>(opts: {
         settled = true;
         cleanup();
         if (timedOut) {
-          reject(formatQueryTimeoutError(timeoutMs, dialect));
+          reject(formatQueryTimeoutError(timeoutMs, dialect, undefined, settingName));
           return;
         }
         if (aborted) {
@@ -242,7 +245,7 @@ export async function raceWithCancelGrace<T>(opts: {
         }
         if (isServerQueryTimeoutError(err, dialect)) {
           const detail = err instanceof Error ? err.message : String(err);
-          reject(formatQueryTimeoutError(timeoutMs, dialect, detail));
+          reject(formatQueryTimeoutError(timeoutMs, dialect, detail, settingName));
           return;
         }
         reject(formatTransientDbError(err, dialect) ?? err);

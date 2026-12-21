@@ -69,6 +69,26 @@ test("required runtime assets, manifest fields, and .vscodeignore rules are vali
     undefined
   );
   assert.equal(
+    pkg.contributes?.configuration?.properties?.["dripdbMcp.queryTimeoutMs"]?.default,
+    15000
+  );
+  assert.equal(
+    pkg.contributes?.configuration?.properties?.["dripdbMcp.queryTimeoutMs"]?.maximum,
+    300000
+  );
+  assert.equal(
+    pkg.contributes?.configuration?.properties?.["dripdbMcp.exportTimeoutMs"]?.default,
+    120000
+  );
+  assert.equal(
+    pkg.contributes?.configuration?.properties?.["dripdbMcp.exportTimeoutMs"]?.minimum,
+    1000
+  );
+  assert.equal(
+    pkg.contributes?.configuration?.properties?.["dripdbMcp.exportTimeoutMs"]?.maximum,
+    1800000
+  );
+  assert.equal(
     pkg.contributes?.configuration?.properties?.["dripdbMcp.maxExportRows"]?.minimum,
     0
   );

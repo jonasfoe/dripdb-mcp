@@ -721,6 +721,7 @@ function renderHtml(nonce: string): string {
             lim.maxQueriesPerMinute !== undefined ||
             lim.maxConcurrentQueries !== undefined ||
             lim.queryTimeoutMs !== undefined ||
+            lim.exportTimeoutMs !== undefined ||
             lim.maxExportRows !== undefined ||
             lim.maxExportMb !== undefined;
           if (hasCustomLimits) {
@@ -736,7 +737,10 @@ function renderHtml(nonce: string): string {
               parts.push(lim.maxConcurrentQueries + " concurrent");
             }
             if (lim.queryTimeoutMs !== undefined) {
-              parts.push(lim.queryTimeoutMs + " ms timeout");
+              parts.push(lim.queryTimeoutMs + " ms query timeout");
+            }
+            if (lim.exportTimeoutMs !== undefined) {
+              parts.push(lim.exportTimeoutMs + " ms export timeout");
             }
             if (lim.maxExportRows !== undefined) {
               parts.push(
@@ -816,12 +820,20 @@ function renderHtml(nonce: string): string {
             "Maximum simultaneous database queries running on this connection (1-8)."
           );
           const timeoutField = makeNumInput(
-            "Timeout (ms)",
+            "Query timeout (ms)",
             lim.queryTimeoutMs,
             state.settings.queryTimeoutMs,
             1000,
             300000,
-            "Database query execution timeout in milliseconds (1000-300000)."
+            "Execution timeout in milliseconds for non-export queries (1000-300000)."
+          );
+          const exportTimeoutField = makeNumInput(
+            "Export timeout (ms)",
+            lim.exportTimeoutMs,
+            state.settings.exportTimeoutMs,
+            1000,
+            1800000,
+            "Execution timeout in milliseconds for export_query (1000-1800000)."
           );
           const exportRowsField = makeNumInput(
             "Max export rows",
@@ -857,6 +869,7 @@ function renderHtml(nonce: string): string {
                 maxQueriesPerMinute: parseOpt(rateField.input),
                 maxConcurrentQueries: parseOpt(concField.input),
                 queryTimeoutMs: parseOpt(timeoutField.input),
+                exportTimeoutMs: parseOpt(exportTimeoutField.input),
                 maxExportRows: parseOpt(exportRowsField.input),
                 maxExportMb: parseOpt(exportMbField.input),
               },
@@ -865,6 +878,7 @@ function renderHtml(nonce: string): string {
           rateField.input.addEventListener("change", commitLimits);
           concField.input.addEventListener("change", commitLimits);
           timeoutField.input.addEventListener("change", commitLimits);
+          exportTimeoutField.input.addEventListener("change", commitLimits);
           exportRowsField.input.addEventListener("change", commitLimits);
           exportMbField.input.addEventListener("change", commitLimits);
 
@@ -872,6 +886,7 @@ function renderHtml(nonce: string): string {
             rateField.wrap,
             concField.wrap,
             timeoutField.wrap,
+            exportTimeoutField.wrap,
             exportRowsField.wrap,
             exportMbField.wrap
           );
@@ -983,7 +998,8 @@ function renderHtml(nonce: string): string {
             : "Export max size: " + s.maxExportMb + " MB (default)";
         const summaryItems = [
           "Transport: Extension-Host HTTP (credentials isolated)",
-          "Timeout: " + s.queryTimeoutMs + " ms (default)",
+          "Query timeout: " + s.queryTimeoutMs + " ms (default)",
+          "Export timeout: " + s.exportTimeoutMs + " ms (default)",
           "Preview rows: " + s.maxPreviewRows,
           exportRowsSummary,
           exportMbSummary,

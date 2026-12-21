@@ -382,6 +382,7 @@ test("MysqlAdapter and PostgresAdapter enforce pinned server certificates pre-au
 
   const tlsTestSettings = {
     queryTimeoutMs: 15000,
+    exportTimeoutMs: 120000,
     maxPreviewRows: 100,
     maxPayloadBytes: 65536,
     maxCellBytes: 4096,

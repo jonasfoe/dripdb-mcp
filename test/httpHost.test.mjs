@@ -90,6 +90,7 @@ test("detectLoopbackProxyHazard and buildConfigFromConnectionParams validate saf
     },
     settings: {
       queryTimeoutMs: 12000,
+      exportTimeoutMs: 120000,
       maxPreviewRows: 50,
       maxPayloadBytes: 32768,
       maxCellBytes: 2048,
@@ -136,6 +137,7 @@ test("detectLoopbackProxyHazard and buildConfigFromConnectionParams validate saf
         },
         settings: {
           queryTimeoutMs: 15000,
+          exportTimeoutMs: 120000,
           maxPreviewRows: 100,
           maxPayloadBytes: 65536,
           maxCellBytes: 4096,

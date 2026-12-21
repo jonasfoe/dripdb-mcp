@@ -53,6 +53,7 @@ export type ToolPresetId =
 
 export interface ConnectionLimitsOverride {
   queryTimeoutMs?: number;
+  exportTimeoutMs?: number;
   maxConcurrentQueries?: number;
   maxQueriesPerMinute?: number;
   maxExportRows?: number;
@@ -106,6 +107,7 @@ export interface DripDbApiV1 {
 
 export interface McpRuntimeSettings {
   queryTimeoutMs: number;
+  exportTimeoutMs: number;
   maxPreviewRows: number;
   maxPayloadBytes: number;
   maxCellBytes: number;
@@ -132,6 +134,7 @@ export interface McpServerConfig {
   exportDir: string;
   toolPolicies: ConnectionToolPolicies;
   queryTimeoutMs: number;
+  exportTimeoutMs?: number;
   maxPreviewRows: number;
   maxPayloadBytes: number;
   maxCellBytes: number;

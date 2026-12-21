@@ -37,7 +37,7 @@
 2. **Add a connection once in DripDB** — Open **Explorer → DripDB Connections → `+`** (or run **DripDB: Add Database Connection**) to save a MySQL, MariaDB, or PostgreSQL connection in VS Code `SecretStorage`.
 3. **Configure exposure & gates** — Click **`DripDB MCP`** in the bottom-right status bar (or run **DripDB MCP: Configure MCP Servers**) to open the configuration panel:
    - Toggle connections on/off, choose **Scope: Workspace** (default, per folder) or **Scope: User (All)** (persists exposure and tool policies across fresh workspaces and the Agents window), pick a preset, or set each tool's **Gate Policy**, **Require Reason**, and **Rate Limited** flags per connection.
-   - Open **Limits & Context** on a connection card to override server-load limits (`maxQueriesPerMinute` with `0 = unlimited`, `maxConcurrentQueries`, `queryTimeoutMs`), toggle **Load DB-stored skill/context table on MCP init** (default `_dripdb_mcp_skill` + **Copy Example SQL**), or save **User-provided connection notes**.
+   - Open **Limits & Context** on a connection card to override server-load limits (`maxQueriesPerMinute` with `0 = unlimited`, `maxConcurrentQueries`, `queryTimeoutMs`, `exportTimeoutMs`), toggle **Load DB-stored skill/context table on MCP init** (default `_dripdb_mcp_skill` + **Copy Example SQL**), or save **User-provided connection notes**.
    - Use **Test Connection** to verify connectivity without spending LLM turns, and **Allow DripDB MCP in DripDB** if credential handoff is declined.
 4. **Use in Copilot Chat** — Open Copilot Chat → **Tools** (`Configure Tools`) and enable the `DripDB: <name>` server(s). Use **Output Log** (`DripDB MCP: Show Output Log`) or **Reset MCP Cache** if a server fails to start.
 
@@ -107,7 +107,8 @@ Each tool works standalone and integrates seamlessly when installed together (`c
 
 ## Settings
 
-- `dripdbMcp.queryTimeoutMs` (default `15000`) — Default query execution timeout in milliseconds (overridable per connection).
+- `dripdbMcp.queryTimeoutMs` (default `15000`) — Default execution timeout in milliseconds for non-export queries (`run_query`, schema/explain, writes/scripts; overridable per connection).
+- `dripdbMcp.exportTimeoutMs` (default `120000`) — Default execution timeout in milliseconds for `export_query` (overridable per connection).
 - `dripdbMcp.maxPreviewRows` (default `100`) — Max rows returned inline by `run_query`.
 - `dripdbMcp.maxPayloadBytes` (default `65536`) — Max inline UTF-8 payload bytes for `run_query`.
 - `dripdbMcp.maxCellBytes` (default `4096`) — Max UTF-8 bytes per cell in `run_query`.

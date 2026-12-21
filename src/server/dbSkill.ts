@@ -229,6 +229,27 @@ export function buildConnectionSkillResourceMarkdown(
   return sections.length > 0 ? sections.join("\n\n") : null;
 }
 
+export function formatTimeoutLabel(ms: number): string {
+  if (ms >= 1000 && ms % 1000 === 0) {
+    return `${ms / 1000}s`;
+  }
+  if (ms >= 1000 && ms % 100 === 0) {
+    return `${(ms / 1000).toFixed(1)}s`;
+  }
+  return `${ms} ms`;
+}
+
+export function formatByteBudget(bytes: number): string {
+  const formatUnit = (value: number, unit: string): string => {
+    const rounded = value >= 10 ? Math.round(value * 10) / 10 : Math.round(value * 100) / 100;
+    return `${rounded} ${unit}`;
+  };
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return formatUnit(bytes / 1024, "KB");
+  if (bytes < 1024 * 1024 * 1024) return formatUnit(bytes / (1024 * 1024), "MB");
+  return formatUnit(bytes / (1024 * 1024 * 1024), "GB");
+}
+
 export function buildServerInstructions(
   config: McpServerConfig,
   dbSkill?: LoadedDbSkill | null,
@@ -252,6 +273,18 @@ export function buildServerInstructions(
 
   const writeEnabled = config.toolPolicies.execute_write.gate !== "off";
   const scriptEnabled = config.toolPolicies.execute_script.gate !== "off";
+  const queryTimeoutLabel = formatTimeoutLabel(config.queryTimeoutMs);
+  const exportTimeoutLabel = formatTimeoutLabel(
+    config.exportTimeoutMs ?? config.queryTimeoutMs
+  );
+  const exportRowsLabel =
+    config.maxExportRows > 0
+      ? `${config.maxExportRows.toLocaleString("en-US")} rows`
+      : "unlimited rows";
+  const exportSizeLabel =
+    config.maxExportBytes > 0
+      ? formatByteBudget(config.maxExportBytes)
+      : "unlimited size";
 
   const schemaDiscoveryGuidance =
     config.dialect === "postgres"
@@ -264,11 +297,29 @@ export function buildServerInstructions(
     "",
     "Workflow & Guardrails:",
     schemaDiscoveryGuidance,
-    `2. \`run_query\` and \`export_query\` execute single SQL statements inside READ ONLY transactions (no multi-statement \`;\` chaining or temp tables). Use \`run_query\` for targeted filters, aggregations, and bounded previews (capped at ${config.maxPreviewRows} rows and ${config.maxPayloadBytes} UTF-8 bytes).`,
-    "3. Do not use `export_query` merely to bypass `run_query` preview limits; reserve it for tasks that genuinely require writing a dataset to disk or local downstream processing. `csv` is the universal default; choose `format=\"parquet\"` when already working with a compatible local pipeline (e.g., DuckDB, Polars, Arrow-capable Python/R, or DripView).",
+    `2. \`run_query\` and \`export_query\` execute single SQL statements inside READ ONLY transactions (no multi-statement \`;\` chaining or temp tables). Use \`run_query\` for targeted filters, aggregations, and bounded previews (timeout: ${queryTimeoutLabel}, capped at ${config.maxPreviewRows} rows, ${formatByteBudget(config.maxPayloadBytes)}, ${formatByteBudget(config.maxCellBytes)}/cell; non-export tools share the ${queryTimeoutLabel} timeout).`,
+    `3. Do not use \`export_query\` merely to bypass \`run_query\` preview limits; reserve it for tasks that genuinely require writing a dataset to disk or local downstream processing (timeout: ${exportTimeoutLabel}, max ${exportRowsLabel}, max ${exportSizeLabel}). \`csv\` is the universal default; choose \`format="parquet"\` when already working with a compatible local pipeline (e.g., DuckDB, Polars, Arrow-capable Python/R, or DripView).`,
   ];
 
   let nextIdx = 4;
+  if (config.maxQueriesPerMinute > 0) {
+    const throttledTools = enabledTools.filter(
+      (name) => config.toolPolicies[name].rateLimited
+    );
+    if (throttledTools.length > 0) {
+      const unthrottledTools = enabledTools.filter(
+        (name) => !config.toolPolicies[name].rateLimited
+      );
+      const unthrottledClause =
+        unthrottledTools.length > 0
+          ? `; ${unthrottledTools.join(", ")} are unthrottled`
+          : "";
+      lines.push(
+        `${nextIdx}. Rate limit: ${config.maxQueriesPerMinute} queries/min shared across rate-limited tools (${throttledTools.join(", ")})${unthrottledClause}.`
+      );
+      nextIdx += 1;
+    }
+  }
   if (hasGatedTool) {
     lines.push(
       `${nextIdx}. Gated tools pause for user confirmation or result review: prepare carefully with ungated discovery tools first (and probe complex queries with \`explain_query\` if ungated) so each gated invocation counts; do not retry declined approvals automatically with identical arguments.`

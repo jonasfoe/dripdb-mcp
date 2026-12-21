@@ -142,10 +142,17 @@ export function buildConfigFromConnectionParams(opts: {
     sslCertFingerprint256,
     exportDir: path.resolve(resolvedExportDir.trim() || ".dripdb-exports"),
     toolPolicies: sanitizeToolPolicies(policy.tools, DEFAULT_TOOL_POLICIES),
-    queryTimeoutMs: clampInt(
-      limits?.queryTimeoutMs ?? settings.queryTimeoutMs,
-      15000,
-      1000
+    queryTimeoutMs: Math.min(
+      300000,
+      clampInt(limits?.queryTimeoutMs ?? settings.queryTimeoutMs, 15000, 1000)
+    ),
+    exportTimeoutMs: Math.min(
+      1800000,
+      clampInt(
+        limits?.exportTimeoutMs ?? settings.exportTimeoutMs,
+        120000,
+        1000
+      )
     ),
     maxPreviewRows: clampInt(settings.maxPreviewRows, 100, 1),
     maxPayloadBytes: clampInt(settings.maxPayloadBytes, 65536, 4096),
