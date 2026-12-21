@@ -25,8 +25,12 @@ const {
   DEFAULT_STAGE_CHUNK_BYTES,
   DEFAULT_STAGE_RAM_THRESHOLD_BYTES,
   DEFAULT_TOOL_POLICIES,
+  CUSTOM_NOTES_MAX_BYTES,
+  DB_SKILL_MAX_BYTES,
+  DB_SKILL_MAX_ROWS,
   ELICITATION_TIMEOUT_MS,
   estimateRowBytes,
+  evaluateGuidanceHealth,
   executeWithPolicy,
   formatBeforeExecutionMessage,
   formatDbSkillRows,
@@ -37,6 +41,7 @@ const {
   formatSqlForDisplay,
   formatTransientDbError,
   groupIndexRows,
+  inspectDbSkillFromAdapter,
   isDdlSqlStatement,
   isServerQueryTimeoutError,
   isValidSkillTableName,
@@ -1786,4 +1791,155 @@ test("SharedUserMemento + SelectionStore shares User-scoped policies live across
   agentsSharedUser.dispose();
   editorSharedUser.dispose();
   freshShared.dispose();
+});
+
+test("inspectDbSkillFromAdapter returns structured status and accurate raw byte sizes", async () => {
+  const invalid = await inspectDbSkillFromAdapter(
+    { async runQuery() { throw new Error("should not run"); } },
+    "mysql",
+    "bad;table"
+  );
+  assert.equal(invalid.status, "invalid_table");
+
+  const empty = await inspectDbSkillFromAdapter(
+    {
+      async runQuery() {
+        return {
+          columns: [
+            { name: "title", type: "TEXT" },
+            { name: "content", type: "TEXT" },
+            { name: "enabled", type: "INT" },
+          ],
+          rows: [["Disabled", "Ignore me", 0]],
+        };
+      },
+    },
+    "postgres",
+    "public._dripdb_mcp_skill"
+  );
+  assert.equal(empty.status, "empty");
+  assert.equal(empty.totalRowsReturned, 1);
+  assert.equal(empty.rawBytes, 0);
+
+  const errRes = await inspectDbSkillFromAdapter(
+    { async runQuery() { throw new Error("table missing"); } },
+    "mysql",
+    "_dripdb_mcp_skill"
+  );
+  assert.equal(errRes.status, "error");
+  assert.match(errRes.error, /table missing/);
+
+  const bigContent = "a".repeat(DB_SKILL_MAX_BYTES + 200);
+  const okRes = await inspectDbSkillFromAdapter(
+    {
+      async runQuery() {
+        return {
+          columns: [
+            { name: "title", type: "TEXT" },
+            { name: "content", type: "TEXT" },
+            { name: "enabled", type: "INT" },
+          ],
+          rows: [["Schema", bigContent, 1]],
+        };
+      },
+    },
+    "mysql",
+    "_dripdb_mcp_skill"
+  );
+  assert.equal(okRes.status, "ok");
+  assert.equal(okRes.skill.rowCount, 1);
+  assert.equal(okRes.skill.truncated, true);
+  assert.ok(okRes.rawBytes > DB_SKILL_MAX_BYTES);
+
+  const limitRows = Array.from({ length: DB_SKILL_MAX_ROWS }, (_, i) => [
+    `Row ${i}`,
+    `Body ${i}`,
+    1,
+  ]);
+  const atLimitRes = await inspectDbSkillFromAdapter(
+    {
+      async runQuery() {
+        return {
+          columns: [
+            { name: "title", type: "TEXT" },
+            { name: "content", type: "TEXT" },
+            { name: "enabled", type: "INT" },
+          ],
+          rows: limitRows,
+        };
+      },
+    },
+    "postgres",
+    "_dripdb_mcp_skill"
+  );
+  assert.equal(atLimitRes.status, "ok");
+  assert.equal(atLimitRes.totalRowsReturned, DB_SKILL_MAX_ROWS);
+});
+
+test("evaluateGuidanceHealth checks frontmatter, headings, budgets, row limits, and empty state", () => {
+  const emptyReport = evaluateGuidanceHealth({
+    loadDbSkill: false,
+    dbTableName: "_dripdb_mcp_skill",
+    customInstructions: "",
+  });
+  assert.equal(emptyReport.composedMarkdown, null);
+  assert.equal(emptyReport.checks.length, 1);
+  assert.equal(emptyReport.checks[0].level, "ok");
+  assert.match(emptyReport.checks[0].message, /built-in MCP tool/i);
+
+  const cleanPull = {
+    status: "ok",
+    tableName: "_dripdb_mcp_skill",
+    totalRowsReturned: 1,
+    rawBytes: 42,
+    skill: {
+      tableName: "_dripdb_mcp_skill",
+      markdown: "### Joins\nUse account_id.\n```sql\n# comment inside code\nSELECT 1;\n```",
+      rowCount: 1,
+      truncated: false,
+    },
+  };
+  const cleanReport = evaluateGuidanceHealth({
+    loadDbSkill: true,
+    dbTableName: "_dripdb_mcp_skill",
+    dbPull: cleanPull,
+    customInstructions: "### Workspace overrides\n- Filter tenant_id = 42",
+  });
+  assert.equal(
+    cleanReport.composedMarkdown,
+    buildConnectionSkillResourceMarkdown(
+      cleanPull.skill,
+      "### Workspace overrides\n- Filter tenant_id = 42"
+    )
+  );
+  assert.ok(cleanReport.checks.every((c) => c.level === "ok"));
+
+  // YAML frontmatter inside both a DB row section and user notes + top-level headings + over-budget notes
+  const badPull = {
+    status: "ok",
+    tableName: "_dripdb_mcp_skill",
+    totalRowsReturned: DB_SKILL_MAX_ROWS,
+    rawBytes: DB_SKILL_MAX_BYTES + 10,
+    skill: {
+      tableName: "_dripdb_mcp_skill",
+      markdown: "### Row\n---\nname: db-skill\n---\n# Bad Heading\nBody",
+      rowCount: 1,
+      truncated: true,
+    },
+  };
+  const badReport = evaluateGuidanceHealth({
+    loadDbSkill: true,
+    dbTableName: "_dripdb_mcp_skill",
+    dbPull: badPull,
+    customInstructions: `---\nname: notes\n---\n## Clashing\n${"x".repeat(CUSTOM_NOTES_MAX_BYTES + 50)}`,
+  });
+  const byId = new Map(badReport.checks.map((c) => [c.id, c]));
+  assert.equal(byId.get("db_pull").level, "warn");
+  assert.match(byId.get("db_pull").message, /20-row pull limit/);
+  assert.equal(byId.get("frontmatter").level, "warn");
+  assert.match(byId.get("frontmatter").message, /DB guidance and connection notes/);
+  assert.equal(byId.get("headings").level, "warn");
+  assert.match(byId.get("headings").message, /DB guidance and connection notes/);
+  assert.equal(byId.get("db_budget").level, "warn");
+  assert.equal(byId.get("notes_budget").level, "warn");
 });

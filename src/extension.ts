@@ -7,6 +7,13 @@ import { computePolicyVersionSuffix } from "./policy";
 import { SelectionStore } from "./selectionStore";
 import { SharedUserMemento } from "./sharedUserStorage";
 import { buildConfigFromConnectionParams, setServerLogger } from "./server/config";
+import { MysqlAdapter } from "./server/db/mysqlAdapter";
+import { PostgresAdapter } from "./server/db/postgresAdapter";
+import {
+  inspectDbSkillFromAdapter,
+  sanitizeDbSkillTableName,
+  type DbSkillPullResult,
+} from "./server/dbSkill";
 import { resolveExportDirectory } from "./server/guardrails";
 import { DripDbMcpHttpHost } from "./server/httpHost";
 import { buildServerLabel, detectLoopbackProxyHazard } from "./serverDefinition";
@@ -257,6 +264,85 @@ export function activate(
   };
   notifyChangedRef = notifyChanged;
 
+  const pullDbSkillForConnection = async (
+    connectionId: string,
+    rawTableName: string
+  ): Promise<DbSkillPullResult> => {
+    const currentSettings = getRuntimeSettings();
+    const effectiveTable =
+      rawTableName.trim() ||
+      currentSettings.dbSkillTable.trim() ||
+      "_dripdb_mcp_skill";
+    if (!sanitizeDbSkillTableName(effectiveTable)) {
+      return {
+        status: "invalid_table",
+        tableName: effectiveTable,
+        skill: null,
+        error: 'Invalid table identifier (expected "table" or "schema.table").',
+      };
+    }
+
+    const api = await getDripDbApi();
+    const allConnections = api ? await api.listConnections() : [];
+    const conn = allConnections.find((c) => c.id === connectionId);
+    if (!api || !conn) {
+      return {
+        status: "error",
+        tableName: effectiveTable,
+        skill: null,
+        error: "Connection not found in DripDB.",
+      };
+    }
+
+    const handoff = await fetchCredentials(api, conn);
+    if (!handoff.ok) {
+      if (handoff.reason === "declined") {
+        blockedByTrust.add(conn.id);
+        void updateStatusBar();
+        void configPanel.refresh();
+        return {
+          status: "error",
+          tableName: effectiveTable,
+          skill: null,
+          error: `DripDB declined credential handoff for "${conn.name}". Run "DripDB MCP: Allow Credential Handoff in DripDB".`,
+        };
+      }
+      return {
+        status: "error",
+        tableName: effectiveTable,
+        skill: null,
+        error: `Timed out waiting for DripDB credentials for "${conn.name}".`,
+      };
+    }
+
+    blockedByTrust.delete(conn.id);
+    const resolvedExportDir = resolveWorkspaceExportDir(
+      currentSettings.exportDirectory,
+      warnExportDir
+    );
+    const policy = selectionStore.getPolicy(conn.id);
+    const cfg = buildConfigFromConnectionParams({
+      params: handoff.params,
+      settings: currentSettings,
+      policy,
+      resolvedExportDir,
+    });
+    const adapter =
+      cfg.dialect === "postgres"
+        ? new PostgresAdapter(cfg)
+        : new MysqlAdapter(cfg);
+    try {
+      return await inspectDbSkillFromAdapter(
+        adapter,
+        cfg.dialect,
+        effectiveTable,
+        4000
+      );
+    } finally {
+      await adapter.close().catch(() => {});
+    }
+  };
+
   configPanel = new DripDbMcpConfigPanel({
     extensionUri: context.extensionUri,
     selectionStore,
@@ -265,6 +351,7 @@ export function activate(
     getSettings: getRuntimeSettings,
     isBlockedByTrust: (id) => blockedByTrust.has(id),
     onStateChanged: notifyChanged,
+    pullDbSkill: pullDbSkillForConnection,
   });
 
   const syncEnabledHttpRoutes = async (): Promise<void> => {

@@ -35,7 +35,12 @@ export {
 export {
   buildConnectionSkillResourceMarkdown,
   buildServerInstructions,
+  CUSTOM_NOTES_MAX_BYTES,
+  DB_SKILL_MAX_BYTES,
+  DB_SKILL_MAX_ROWS,
+  evaluateGuidanceHealth,
   formatDbSkillRows,
+  inspectDbSkillFromAdapter,
   isValidSkillTableName,
   loadDbSkillFromAdapter,
   sanitizeDbSkillTableName,

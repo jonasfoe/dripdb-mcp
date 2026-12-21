@@ -4,11 +4,40 @@ import { logServer } from "./config";
 import type { DbAdapter } from "./db/adapter";
 import { truncateUtf8String } from "./guardrails";
 
+export const DB_SKILL_MAX_BYTES = 8192;
+export const CUSTOM_NOTES_MAX_BYTES = 4096;
+export const DB_SKILL_MAX_ROWS = 20;
+
 export interface LoadedDbSkill {
   tableName: string;
   markdown: string;
   rowCount: number;
   truncated: boolean;
+}
+
+export interface DbSkillPullResult {
+  status: "ok" | "empty" | "invalid_table" | "error";
+  tableName: string;
+  skill: LoadedDbSkill | null;
+  totalRowsReturned?: number;
+  rawBytes?: number;
+  error?: string;
+}
+
+export interface GuidanceHealthCheck {
+  id: string;
+  level: "ok" | "warn" | "error";
+  message: string;
+}
+
+export interface GuidancePreviewReport {
+  checks: GuidanceHealthCheck[];
+  composedMarkdown: string | null;
+  dbBytes: number;
+  notesBytes: number;
+  dbMaxBytes: number;
+  notesMaxBytes: number;
+  dbPull: DbSkillPullResult | null;
 }
 
 const SKILL_TABLE_REGEX = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$/;
@@ -169,6 +198,76 @@ export function formatDbSkillRows(
   };
 }
 
+export async function inspectDbSkillFromAdapter(
+  adapter: DbAdapter,
+  dialect: DbDialect,
+  rawTableName: string,
+  timeoutMs = 4000
+): Promise<DbSkillPullResult> {
+  const cleanTable = sanitizeDbSkillTableName(rawTableName);
+  if (!cleanTable) {
+    return {
+      status: "invalid_table",
+      tableName: rawTableName.trim(),
+      skill: null,
+      error: 'Invalid table identifier (expected "table" or "schema.table").',
+    };
+  }
+
+  try {
+    const sql = `SELECT * FROM ${quoteQualifiedTable(dialect, cleanTable)} LIMIT ${DB_SKILL_MAX_ROWS}`;
+    const result = await adapter.runQuery(
+      sql,
+      DB_SKILL_MAX_ROWS,
+      AbortSignal.timeout(timeoutMs)
+    );
+    const untrimmed = formatDbSkillRows(
+      result.columns,
+      result.rows,
+      Number.MAX_SAFE_INTEGER
+    );
+    if (!untrimmed) {
+      return {
+        status: "empty",
+        tableName: cleanTable,
+        skill: null,
+        totalRowsReturned: result.rows.length,
+        rawBytes: 0,
+      };
+    }
+    const rawBytes = Buffer.byteLength(untrimmed.markdown, "utf8");
+    const formatted = formatDbSkillRows(result.columns, result.rows);
+    if (!formatted) {
+      return {
+        status: "empty",
+        tableName: cleanTable,
+        skill: null,
+        totalRowsReturned: result.rows.length,
+        rawBytes: 0,
+      };
+    }
+    return {
+      status: "ok",
+      tableName: cleanTable,
+      skill: {
+        tableName: cleanTable,
+        markdown: formatted.markdown,
+        rowCount: formatted.rowCount,
+        truncated: rawBytes > DB_SKILL_MAX_BYTES,
+      },
+      totalRowsReturned: result.rows.length,
+      rawBytes,
+    };
+  } catch (err) {
+    return {
+      status: "error",
+      tableName: cleanTable,
+      skill: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export async function loadDbSkillFromAdapter(
   adapter: DbAdapter,
   dialect: DbDialect,
@@ -180,31 +279,234 @@ export async function loadDbSkillFromAdapter(
     return null;
   }
 
-  try {
-    const sql = `SELECT * FROM ${quoteQualifiedTable(dialect, cleanTable)} LIMIT 20`;
-    const result = await adapter.runQuery(
-      sql,
-      20,
-      AbortSignal.timeout(timeoutMs)
-    );
-    const formatted = formatDbSkillRows(result.columns, result.rows);
-    if (!formatted) {
-      return null;
-    }
-    return {
-      tableName: cleanTable,
-      markdown: formatted.markdown,
-      rowCount: formatted.rowCount,
-      truncated: formatted.truncated,
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+  const res = await inspectDbSkillFromAdapter(
+    adapter,
+    dialect,
+    cleanTable,
+    timeoutMs
+  );
+  if (res.status === "error" && res.error) {
     logServer(
       "warn",
-      `Skipping optional DB skill load from "${cleanTable}": ${msg}`
+      `Skipping optional DB skill load from "${cleanTable}": ${res.error}`
     );
-    return null;
   }
+  return res.skill;
+}
+
+const FRONTMATTER_BLOCK_RE = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/;
+
+function hasYamlFrontmatter(text: string, checkSectionBodies = false): boolean {
+  const trimmed = text.trimStart();
+  if (FRONTMATTER_BLOCK_RE.test(trimmed)) {
+    return true;
+  }
+  if (!checkSectionBodies) {
+    return false;
+  }
+  const sections = text.split(/\n\n+/);
+  for (const section of sections) {
+    const s = section.trimStart();
+    if (FRONTMATTER_BLOCK_RE.test(s)) {
+      return true;
+    }
+    const nlIdx = s.indexOf("\n");
+    if (s.startsWith("### ") && nlIdx !== -1) {
+      const body = s.slice(nlIdx + 1).trimStart();
+      if (FRONTMATTER_BLOCK_RE.test(body)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasTopLevelMarkdownHeading(text: string): boolean {
+  let inFence = false;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trimStart();
+    if (trimmed.startsWith("```")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence && /^#{1,2}\s+\S/.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function evaluateGuidanceHealth(opts: {
+  loadDbSkill: boolean;
+  dbTableName: string;
+  dbPull?: DbSkillPullResult | null;
+  customInstructions: string;
+}): GuidancePreviewReport {
+  const trimmedNotes = opts.customInstructions.trim();
+  const notesBytes = Buffer.byteLength(trimmedNotes, "utf8");
+  const dbPull = opts.loadDbSkill ? (opts.dbPull ?? null) : null;
+  const dbSkill = dbPull?.skill ?? null;
+  const dbBytes = opts.loadDbSkill
+    ? (dbPull?.rawBytes ??
+      (dbSkill ? Buffer.byteLength(dbSkill.markdown, "utf8") : 0))
+    : 0;
+  const composedMarkdown = buildConnectionSkillResourceMarkdown(
+    dbSkill,
+    trimmedNotes
+  );
+  const checks: GuidanceHealthCheck[] = [];
+
+  if (opts.loadDbSkill) {
+    if (!dbPull) {
+      checks.push({
+        id: "db_pull",
+        level: "warn",
+        message: "DB skill pull has not been tested yet.",
+      });
+    } else if (dbPull.status === "invalid_table") {
+      checks.push({
+        id: "db_pull",
+        level: "error",
+        message: `Invalid DB skill table "${opts.dbTableName}" (expected table or schema.table).`,
+      });
+    } else if (dbPull.status === "error") {
+      checks.push({
+        id: "db_pull",
+        level: "error",
+        message: `DB skill pull failed for "${dbPull.tableName}": ${dbPull.error}`,
+      });
+    } else if (dbPull.status === "empty") {
+      checks.push({
+        id: "db_pull",
+        level: "warn",
+        message: `Table "${dbPull.tableName}" returned ${dbPull.totalRowsReturned ?? 0} row(s) with 0 enabled guidance entries.`,
+      });
+    } else if (dbPull.skill) {
+      const count = dbPull.skill.rowCount;
+      const bytesLabel = dbBytes.toLocaleString("en-US");
+      if ((dbPull.totalRowsReturned ?? 0) >= DB_SKILL_MAX_ROWS) {
+        checks.push({
+          id: "db_pull",
+          level: "warn",
+          message: `Loaded ${count} section(s) from "${dbPull.tableName}" (${bytesLabel} B) — reached the ${DB_SKILL_MAX_ROWS}-row pull limit; additional rows are not loaded.`,
+        });
+      } else {
+        checks.push({
+          id: "db_pull",
+          level: "ok",
+          message: `Loaded ${count} section(s) from "${dbPull.tableName}" (${bytesLabel} B).`,
+        });
+      }
+    }
+  }
+
+  if (!dbSkill && !trimmedNotes) {
+    if (!opts.loadDbSkill) {
+      checks.push({
+        id: "empty",
+        level: "ok",
+        message:
+          "No domain guidance configured yet (built-in MCP tool, timeout, and guardrail instructions are still supplied automatically).",
+      });
+    }
+    return {
+      checks,
+      composedMarkdown,
+      dbBytes,
+      notesBytes,
+      dbMaxBytes: DB_SKILL_MAX_BYTES,
+      notesMaxBytes: CUSTOM_NOTES_MAX_BYTES,
+      dbPull,
+    };
+  }
+
+  const fmSources: string[] = [];
+  if (dbSkill && hasYamlFrontmatter(dbSkill.markdown, true)) {
+    fmSources.push("DB guidance");
+  }
+  if (trimmedNotes && hasYamlFrontmatter(trimmedNotes, false)) {
+    fmSources.push("connection notes");
+  }
+  if (fmSources.length > 0) {
+    checks.push({
+      id: "frontmatter",
+      level: "warn",
+      message: `YAML frontmatter (\`---\`) detected in ${fmSources.join(" and ")}. DripDB MCP delivers plain Markdown (not a SKILL.md file), so frontmatter is sent literally as text — remove it.`,
+    });
+  } else {
+    checks.push({
+      id: "frontmatter",
+      level: "ok",
+      message: "Plain Markdown format (no stray YAML frontmatter).",
+    });
+  }
+
+  const headingSources: string[] = [];
+  if (dbSkill && hasTopLevelMarkdownHeading(dbSkill.markdown)) {
+    headingSources.push("DB guidance");
+  }
+  if (trimmedNotes && hasTopLevelMarkdownHeading(trimmedNotes)) {
+    headingSources.push("connection notes");
+  }
+  if (headingSources.length > 0) {
+    checks.push({
+      id: "headings",
+      level: "warn",
+      message: `Top-level # or ## heading found in ${headingSources.join(" and ")}. DripDB MCP wraps each source under its own ## heading — prefer ### subheadings or bullets.`,
+    });
+  } else {
+    checks.push({
+      id: "headings",
+      level: "ok",
+      message: "Headings nest cleanly under DripDB MCP's ## wrappers.",
+    });
+  }
+
+  let overBudget = false;
+  if (dbBytes > DB_SKILL_MAX_BYTES) {
+    overBudget = true;
+    checks.push({
+      id: "db_budget",
+      level: "warn",
+      message: `DB guidance is ${dbBytes.toLocaleString("en-US")} B (exceeds ${DB_SKILL_MAX_BYTES.toLocaleString("en-US")} B cap and will be truncated).`,
+    });
+  }
+  if (notesBytes > CUSTOM_NOTES_MAX_BYTES) {
+    overBudget = true;
+    checks.push({
+      id: "notes_budget",
+      level: "warn",
+      message: `Connection notes are ${notesBytes.toLocaleString("en-US")} B (exceeds ${CUSTOM_NOTES_MAX_BYTES.toLocaleString("en-US")} B cap and will be truncated).`,
+    });
+  }
+  if (!overBudget) {
+    const parts: string[] = [];
+    if (opts.loadDbSkill && dbBytes > 0) {
+      parts.push(
+        `DB: ${dbBytes.toLocaleString("en-US")} / ${DB_SKILL_MAX_BYTES.toLocaleString("en-US")} B`
+      );
+    }
+    if (notesBytes > 0) {
+      parts.push(
+        `notes: ${notesBytes.toLocaleString("en-US")} / ${CUSTOM_NOTES_MAX_BYTES.toLocaleString("en-US")} B`
+      );
+    }
+    checks.push({
+      id: "budget",
+      level: "ok",
+      message: `Within size budgets (${parts.join(", ")}).`,
+    });
+  }
+
+  return {
+    checks,
+    composedMarkdown,
+    dbBytes,
+    notesBytes,
+    dbMaxBytes: DB_SKILL_MAX_BYTES,
+    notesMaxBytes: CUSTOM_NOTES_MAX_BYTES,
+    dbPull,
+  };
 }
 
 export function buildConnectionSkillResourceMarkdown(
@@ -214,7 +516,7 @@ export function buildConnectionSkillResourceMarkdown(
   const sections: string[] = [];
 
   if (dbSkill?.markdown) {
-    const cappedDb = capMarkdownBytes(dbSkill.markdown, 8192);
+    const cappedDb = capMarkdownBytes(dbSkill.markdown, DB_SKILL_MAX_BYTES);
     sections.push(
       `## Database-Provided Domain Guidance (from \`${dbSkill.tableName}\`)\n\n${cappedDb.text}`
     );
@@ -222,7 +524,7 @@ export function buildConnectionSkillResourceMarkdown(
 
   const trimmedCustom = customInstructions?.trim() ?? "";
   if (trimmedCustom) {
-    const cappedCustom = capMarkdownBytes(trimmedCustom, 4096);
+    const cappedCustom = capMarkdownBytes(trimmedCustom, CUSTOM_NOTES_MAX_BYTES);
     sections.push(`## User-Provided Connection Notes\n\n${cappedCustom.text}`);
   }
 
@@ -348,7 +650,7 @@ export function buildServerInstructions(
   }
 
   if (dbSkill?.markdown) {
-    const capped = capMarkdownBytes(dbSkill.markdown, 8192);
+    const capped = capMarkdownBytes(dbSkill.markdown, DB_SKILL_MAX_BYTES);
     lines.push(
       "",
       `## Database-Provided Domain Guidance (from \`${dbSkill.tableName}\`)`,
@@ -361,7 +663,7 @@ export function buildServerInstructions(
 
   const trimmedCustom = config.customInstructions?.trim() ?? "";
   if (trimmedCustom) {
-    const cappedCustom = capMarkdownBytes(trimmedCustom, 4096);
+    const cappedCustom = capMarkdownBytes(trimmedCustom, CUSTOM_NOTES_MAX_BYTES);
     lines.push(
       "",
       "## User-Provided Connection Notes",

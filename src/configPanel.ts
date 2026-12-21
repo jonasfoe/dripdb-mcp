@@ -8,7 +8,12 @@ import {
   TOOL_PRESETS,
 } from "./policy";
 import type { SelectionStore } from "./selectionStore";
-import { sanitizeDbSkillTableName } from "./server/dbSkill";
+import {
+  CUSTOM_NOTES_MAX_BYTES,
+  evaluateGuidanceHealth,
+  sanitizeDbSkillTableName,
+  type DbSkillPullResult,
+} from "./server/dbSkill";
 import type {
   ConnectionLimitsOverride,
   ConnectionMcpPolicy,
@@ -30,6 +35,10 @@ export interface DripDbMcpConfigPanelDeps {
   getSettings: () => McpRuntimeSettings;
   isBlockedByTrust: (connectionId: string) => boolean;
   onStateChanged: (connectionId?: string) => void | Promise<void>;
+  pullDbSkill?: (
+    connectionId: string,
+    tableName: string
+  ) => Promise<DbSkillPullResult>;
 }
 
 interface ConnectionViewModel {
@@ -368,6 +377,75 @@ function renderHtml(nonce: string): string {
       cursor: pointer;
       user-select: none;
     }
+    .skill-actions, .notes-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .byte-counter {
+      font-size: 0.78rem;
+      color: var(--vscode-descriptionForeground);
+      font-variant-numeric: tabular-nums;
+      margin-right: 4px;
+    }
+    .byte-counter.over-limit {
+      color: var(--vscode-editorWarning-foreground, #cca700);
+      font-weight: 600;
+    }
+    .unsaved-badge {
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--vscode-editorWarning-foreground, #cca700);
+      margin-right: 4px;
+    }
+    .guidance-preview {
+      border: 1px solid var(--vscode-panel-border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      background: var(--vscode-editor-background);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 2px;
+    }
+    .guidance-preview-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.82rem;
+      font-weight: 600;
+    }
+    .guidance-checks {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      font-size: 0.8rem;
+    }
+    .check-ok {
+      color: var(--vscode-testing-iconPassed, #2ea043);
+    }
+    .check-warn {
+      color: var(--vscode-editorWarning-foreground, #cca700);
+    }
+    .check-error {
+      color: var(--vscode-testing-iconFailed, #f14c4c);
+    }
+    .guidance-preview-code {
+      margin: 0;
+      padding: 8px 10px;
+      border-radius: 4px;
+      background: var(--vscode-textCodeBlock-background, var(--vscode-editorWidget-background));
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 0.8rem;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 260px;
+      overflow: auto;
+      border: 1px solid var(--vscode-panel-border);
+    }
     .test-status {
       font-size: 0.82rem;
       margin-left: 4px;
@@ -412,7 +490,33 @@ function renderHtml(nonce: string): string {
       const app = document.getElementById("app");
       let currentState = null;
       const testResults = new Map();
+      const skillPullResults = new Map();
+      const guidancePreviews = new Map();
+      const draftNotes = new Map();
       const openDetails = new Set();
+      const utf8Encoder = new TextEncoder();
+      const NOTES_MAX_BYTES = ${CUSTOM_NOTES_MAX_BYTES};
+
+      function getNotesPlaceholder(hasDbSkill) {
+        if (hasDbSkill) {
+          return (
+            "Appended after DB-stored guidance under ## User-Provided Connection Notes (plain Markdown, no YAML frontmatter). Example:\\n" +
+            "### Workspace addenda\\n" +
+            "- Scope queries to tenant_id = 42\\n" +
+            "- Prefer reporting.daily_sales over raw event tables"
+          );
+        }
+        return (
+          "Plain Markdown only (no YAML frontmatter). Example:\\n" +
+          "### Domain conventions\\n" +
+          "- Active rows filter: deleted_at IS NULL\\n" +
+          "- Canonical join key: account_id"
+        );
+      }
+
+      function measureUtf8Bytes(text) {
+        return utf8Encoder.encode(String(text || "").trim()).length;
+      }
 
       function clearEl(el) {
         while (el.firstChild) el.removeChild(el.firstChild);
@@ -933,6 +1037,27 @@ function renderHtml(nonce: string): string {
           skillControls.appendChild(skillInput);
           skillRow.appendChild(skillControls);
 
+          const skillActions = el("div", "skill-actions");
+          const testPullBtn = el("button", "secondary", "Test Pull");
+          testPullBtn.title =
+            "Run a read-only test query against this DB guidance table and preview the pulled Markdown.";
+          const pullState = skillPullResults.get(conn.id);
+          testPullBtn.disabled = Boolean(pullState && pullState.pending);
+          testPullBtn.addEventListener("click", () => {
+            openDetails.add(conn.id);
+            skillPullResults.set(conn.id, { pending: true });
+            guidancePreviews.set(conn.id, { pending: true });
+            render();
+            post("testDbSkillPull", {
+              connectionId: conn.id,
+              tableName: skillInput.value || state.settings.dbSkillTable,
+              customInstructions: draftNotes.has(conn.id)
+                ? draftNotes.get(conn.id)
+                : conn.policy.customInstructions || "",
+            });
+          });
+          skillActions.appendChild(testPullBtn);
+
           const copySqlBtn = el("button", "secondary", "Copy Example SQL");
           copySqlBtn.addEventListener("click", () =>
             post("copySkillSql", {
@@ -940,7 +1065,34 @@ function renderHtml(nonce: string): string {
               tableName: skillInput.value || state.settings.dbSkillTable,
             })
           );
-          skillRow.appendChild(copySqlBtn);
+          skillActions.appendChild(copySqlBtn);
+
+          if (pullState) {
+            const pullSpan = el("span", "test-status");
+            if (pullState.pending) {
+              pullSpan.className = "test-status muted";
+              pullSpan.textContent = "Pulling…";
+            } else if (pullState.result && pullState.result.status === "ok" && pullState.result.skill) {
+              pullSpan.className = "test-status test-ok";
+              const bytes = Number(pullState.result.rawBytes || 0);
+              pullSpan.textContent =
+                "OK (" +
+                pullState.result.skill.rowCount +
+                " section(s), " +
+                bytes.toLocaleString("en-US") +
+                " B)";
+            } else if (pullState.result && pullState.result.status === "empty") {
+              pullSpan.className = "test-status check-warn";
+              pullSpan.textContent = "0 enabled rows";
+            } else {
+              pullSpan.className = "test-status test-err";
+              pullSpan.textContent =
+                (pullState.result && pullState.result.error) || "Pull failed";
+            }
+            skillActions.appendChild(pullSpan);
+          }
+
+          skillRow.appendChild(skillActions);
           skillSec.appendChild(skillRow);
           body.appendChild(skillSec);
 
@@ -951,27 +1103,150 @@ function renderHtml(nonce: string): string {
             el(
               "span",
               "muted",
-              "User-provided connection notes (appended separately after any DB-stored skill in MCP instructions):"
+              "User-provided connection notes — plain Markdown (no YAML frontmatter), appended under ## User-Provided Connection Notes after any DB-stored guidance:"
             )
           );
+          const notesActions = el("div", "notes-actions");
+          const notesInitialValue = draftNotes.has(conn.id)
+            ? draftNotes.get(conn.id)
+            : conn.policy.customInstructions || "";
+
+          const byteCounter = el("span", "byte-counter");
+          const updateByteCounter = (val) => {
+            const bytes = measureUtf8Bytes(val);
+            byteCounter.textContent =
+              bytes.toLocaleString("en-US") +
+              " / " +
+              NOTES_MAX_BYTES.toLocaleString("en-US") +
+              " B";
+            byteCounter.className =
+              bytes > NOTES_MAX_BYTES
+                ? "byte-counter over-limit"
+                : "byte-counter";
+          };
+          updateByteCounter(notesInitialValue);
+          notesActions.appendChild(byteCounter);
+
+          const previewBtn = el("button", "secondary", "Preview Guidance");
+          previewBtn.title =
+            "Preview the exact composed domain guidance (DB table + draft notes) matching dripdb://<id>/skill and run standards checks.";
+          previewBtn.addEventListener("click", () => {
+            openDetails.add(conn.id);
+            guidancePreviews.set(conn.id, { pending: true });
+            render();
+            post("previewGuidance", {
+              connectionId: conn.id,
+              loadDbSkill: skillCb.checked,
+              dbSkillTable: skillInput.value || state.settings.dbSkillTable,
+              customInstructions: notesArea.value,
+            });
+          });
+          notesActions.appendChild(previewBtn);
+
+          const unsavedBadge = el("span", "unsaved-badge", "Unsaved");
+          notesActions.appendChild(unsavedBadge);
+
           const saveNotesBtn = el("button", "secondary", "Save Notes");
-          notesHeader.appendChild(saveNotesBtn);
+          const syncSaveButtonState = (val) => {
+            const savedVal = conn.policy.customInstructions || "";
+            const isDirty = val !== savedVal;
+            unsavedBadge.style.display = isDirty ? "" : "none";
+            saveNotesBtn.disabled = !isDirty;
+            saveNotesBtn.className = isDirty ? "" : "secondary";
+            saveNotesBtn.title = isDirty
+              ? "Save notes and refresh the MCP server"
+              : "No unsaved changes";
+          };
+          syncSaveButtonState(notesInitialValue);
+          notesActions.appendChild(saveNotesBtn);
+          notesHeader.appendChild(notesActions);
           notesSec.appendChild(notesHeader);
 
           const notesArea = document.createElement("textarea");
           notesArea.className = "notes-box";
-          notesArea.rows = 3;
-          notesArea.value = conn.policy.customInstructions || "";
-          notesArea.placeholder =
-            "Optional domain notes, tenant filters, preferred join keys, or soft data-use rules for this connection...";
-          const commitNotes = () =>
+          notesArea.rows = 4;
+          notesArea.value = notesInitialValue;
+          notesArea.placeholder = getNotesPlaceholder(skillCb.checked);
+          skillCb.addEventListener("change", () => {
+            notesArea.placeholder = getNotesPlaceholder(skillCb.checked);
+          });
+          notesArea.addEventListener("input", () => {
+            const savedVal = conn.policy.customInstructions || "";
+            if (notesArea.value === savedVal) {
+              draftNotes.delete(conn.id);
+            } else {
+              draftNotes.set(conn.id, notesArea.value);
+            }
+            updateByteCounter(notesArea.value);
+            syncSaveButtonState(notesArea.value);
+          });
+          const commitNotes = () => {
+            saveNotesBtn.disabled = true;
+            draftNotes.delete(conn.id);
             post("setCustomInstructions", {
               connectionId: conn.id,
               customInstructions: notesArea.value,
             });
-          notesArea.addEventListener("change", commitNotes);
+          };
           saveNotesBtn.addEventListener("click", commitNotes);
           notesSec.appendChild(notesArea);
+
+          const previewState = guidancePreviews.get(conn.id);
+          if (previewState) {
+            const previewCard = el("div", "guidance-preview");
+            const previewHeader = el("div", "guidance-preview-header");
+            previewHeader.appendChild(
+              el(
+                "span",
+                null,
+                "Composed Domain Guidance Preview (dripdb://" +
+                  encodeURIComponent(conn.id) +
+                  "/skill)"
+              )
+            );
+            const hideBtn = el("button", "secondary", "Hide");
+            hideBtn.addEventListener("click", () => {
+              guidancePreviews.delete(conn.id);
+              render();
+            });
+            previewHeader.appendChild(hideBtn);
+            previewCard.appendChild(previewHeader);
+
+            if (previewState.pending) {
+              previewCard.appendChild(
+                el("div", "muted", "Loading preview…")
+              );
+            } else if (previewState.report) {
+              const checksList = el("div", "guidance-checks");
+              for (const check of previewState.report.checks || []) {
+                const icon =
+                  check.level === "error"
+                    ? "✗"
+                    : check.level === "warn"
+                      ? "⚠"
+                      : "✓";
+                const cls =
+                  check.level === "error"
+                    ? "check-error"
+                    : check.level === "warn"
+                      ? "check-warn"
+                      : "check-ok";
+                checksList.appendChild(
+                  el("div", cls, icon + " " + check.message)
+                );
+              }
+              previewCard.appendChild(checksList);
+
+              const pre = document.createElement("pre");
+              pre.className = "guidance-preview-code";
+              pre.textContent =
+                previewState.report.composedMarkdown ||
+                "(empty — no DB guidance or user notes configured)";
+              previewCard.appendChild(pre);
+            }
+            notesSec.appendChild(previewCard);
+          }
+
           body.appendChild(notesSec);
 
           details.appendChild(body);
@@ -1030,6 +1305,24 @@ function renderHtml(nonce: string): string {
             pending: false,
             ok: Boolean(msg.ok),
             message: String(msg.message || ""),
+          });
+          render();
+        } else if (msg.type === "skillPullResult") {
+          skillPullResults.set(msg.connectionId, {
+            pending: false,
+            result: msg.result || null,
+          });
+          if (msg.report) {
+            guidancePreviews.set(msg.connectionId, {
+              pending: false,
+              report: msg.report,
+            });
+          }
+          render();
+        } else if (msg.type === "guidancePreview") {
+          guidancePreviews.set(msg.connectionId, {
+            pending: false,
+            report: msg.report || null,
           });
           render();
         }
@@ -1321,6 +1614,112 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
             message: errMsg,
           });
         }
+        break;
+      }
+
+      case "testDbSkillPull": {
+        if (typeof msg.connectionId !== "string") return;
+        const settings = this.deps.getSettings();
+        const policy = this.deps.selectionStore.getPolicy(msg.connectionId);
+        const rawTable =
+          typeof msg.tableName === "string" && msg.tableName.trim()
+            ? msg.tableName.trim()
+            : policy.dbSkillTable?.trim() ||
+              settings.dbSkillTable.trim() ||
+              "_dripdb_mcp_skill";
+        const notes =
+          typeof msg.customInstructions === "string"
+            ? msg.customInstructions
+            : policy.customInstructions || "";
+
+        let result: DbSkillPullResult;
+        if (!this.deps.pullDbSkill) {
+          result = {
+            status: "error",
+            tableName: rawTable,
+            skill: null,
+            error: "DB guidance pull testing is not available.",
+          };
+        } else {
+          try {
+            result = await this.deps.pullDbSkill(msg.connectionId, rawTable);
+          } catch (err) {
+            result = {
+              status: "error",
+              tableName: rawTable,
+              skill: null,
+              error: err instanceof Error ? err.message : String(err),
+            };
+          }
+        }
+        const report = evaluateGuidanceHealth({
+          loadDbSkill: true,
+          dbTableName: rawTable,
+          dbPull: result,
+          customInstructions: notes,
+        });
+        await this.panel?.webview.postMessage({
+          type: "skillPullResult",
+          connectionId: msg.connectionId,
+          result,
+          report,
+        });
+        break;
+      }
+
+      case "previewGuidance": {
+        if (typeof msg.connectionId !== "string") return;
+        const settings = this.deps.getSettings();
+        const policy = this.deps.selectionStore.getPolicy(msg.connectionId);
+        const loadDbSkill =
+          typeof msg.loadDbSkill === "boolean"
+            ? msg.loadDbSkill
+            : Boolean(policy.loadDbSkill);
+        const rawTable =
+          typeof msg.dbSkillTable === "string" && msg.dbSkillTable.trim()
+            ? msg.dbSkillTable.trim()
+            : policy.dbSkillTable?.trim() ||
+              settings.dbSkillTable.trim() ||
+              "_dripdb_mcp_skill";
+        const notes =
+          typeof msg.customInstructions === "string"
+            ? msg.customInstructions
+            : policy.customInstructions || "";
+
+        let dbPull: DbSkillPullResult | null = null;
+        if (loadDbSkill) {
+          if (!this.deps.pullDbSkill) {
+            dbPull = {
+              status: "error",
+              tableName: rawTable,
+              skill: null,
+              error: "DB guidance pull testing is not available.",
+            };
+          } else {
+            try {
+              dbPull = await this.deps.pullDbSkill(msg.connectionId, rawTable);
+            } catch (err) {
+              dbPull = {
+                status: "error",
+                tableName: rawTable,
+                skill: null,
+                error: err instanceof Error ? err.message : String(err),
+              };
+            }
+          }
+        }
+
+        const report = evaluateGuidanceHealth({
+          loadDbSkill,
+          dbTableName: rawTable,
+          dbPull,
+          customInstructions: notes,
+        });
+        await this.panel?.webview.postMessage({
+          type: "guidancePreview",
+          connectionId: msg.connectionId,
+          report,
+        });
         break;
       }
 
