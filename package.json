@@ -1,0 +1,210 @@
+{
+  "name": "dripdb-mcp",
+  "displayName": "DripDB MCP — MySQL, MariaDB & PostgreSQL MCP Server",
+  "description": "MySQL, MariaDB, and PostgreSQL MCP server for VS Code Copilot reusing DripDB connections (read-only by default, with per-tool confirmation gates and opt-in writes)",
+  "version": "0.1.0",
+  "publisher": "dripgrep",
+  "license": "MIT",
+  "icon": "images/icon.png",
+  "galleryBanner": {
+    "color": "#0D1322",
+    "theme": "dark"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jonasfoe/dripdb-mcp"
+  },
+  "homepage": "https://github.com/jonasfoe/dripdb-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/jonasfoe/dripdb-mcp/issues"
+  },
+  "engines": {
+    "vscode": "^1.101.0"
+  },
+  "categories": [
+    "AI",
+    "Data Science",
+    "Other"
+  ],
+  "keywords": [
+    "mcp",
+    "mysql",
+    "mariadb",
+    "postgres",
+    "postgresql",
+    "database",
+    "dripdb",
+    "dripgrep",
+    "dripview",
+    "copilot",
+    "parquet",
+    "sql"
+  ],
+  "main": "./dist/extension.js",
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "agentsWindow": {
+      "supported": true
+    }
+  },
+  "extensionDependencies": [
+    "dripgrep.dripdb"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:dripdbMcp.configure",
+    "onCommand:dripdbMcp.selectConnections",
+    "onCommand:dripdbMcp.showStatus",
+    "onCommand:dripdbMcp.addConnection",
+    "onCommand:dripdbMcp.grantDripDbTrust",
+    "onCommand:dripdbMcp.showLogs"
+  ],
+  "contributes": {
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "dripdbMcp.databases",
+        "label": "DripDB Databases"
+      }
+    ],
+    "commands": [
+      {
+        "command": "dripdbMcp.configure",
+        "title": "DripDB MCP: Configure MCP Servers",
+        "icon": "$(settings-gear)"
+      },
+      {
+        "command": "dripdbMcp.selectConnections",
+        "title": "DripDB MCP: Select Connections to Expose"
+      },
+      {
+        "command": "dripdbMcp.showStatus",
+        "title": "DripDB MCP: Show Exposed Connections"
+      },
+      {
+        "command": "dripdbMcp.addConnection",
+        "title": "DripDB MCP: Add Database Connection (via DripDB)",
+        "icon": "$(add)"
+      },
+      {
+        "command": "dripdbMcp.grantDripDbTrust",
+        "title": "DripDB MCP: Allow Credential Handoff in DripDB",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "dripdbMcp.showLogs",
+        "title": "DripDB MCP: Show Output Log",
+        "icon": "$(output)"
+      }
+    ],
+    "configuration": {
+      "title": "DripDB MCP",
+      "properties": {
+        "dripdbMcp.queryTimeoutMs": {
+          "type": "number",
+          "default": 15000,
+          "minimum": 1000,
+          "maximum": 300000,
+          "description": "Default execution timeout in milliseconds for non-export queries (run_query, schema/explain, writes/scripts) enforced via server-side statement limits and client-side query cancellation (overridable per connection)."
+        },
+        "dripdbMcp.exportTimeoutMs": {
+          "type": "number",
+          "default": 120000,
+          "minimum": 1000,
+          "maximum": 1800000,
+          "description": "Default execution timeout in milliseconds for export_query enforced via server-side statement limits and client-side query cancellation (overridable per connection)."
+        },
+        "dripdbMcp.maxPreviewRows": {
+          "type": "number",
+          "default": 100,
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "Maximum number of rows returned inline by run_query."
+        },
+        "dripdbMcp.maxPayloadBytes": {
+          "type": "number",
+          "default": 65536,
+          "minimum": 4096,
+          "description": "Maximum total UTF-8 byte budget for inline run_query responses."
+        },
+        "dripdbMcp.maxCellBytes": {
+          "type": "number",
+          "default": 4096,
+          "minimum": 256,
+          "description": "Maximum UTF-8 bytes per cell in inline run_query responses before truncation."
+        },
+        "dripdbMcp.maxExportRows": {
+          "type": "number",
+          "default": 1000000,
+          "minimum": 0,
+          "description": "Default maximum number of rows written by export_query (0 = unlimited; overridable per connection)."
+        },
+        "dripdbMcp.maxExportMb": {
+          "type": "number",
+          "default": 100,
+          "minimum": 0,
+          "description": "Default approximate raw data volume budget in megabytes (MB) for export_query across CSV, TSV, and Parquet (0 = unlimited; overridable per connection)."
+        },
+        "dripdbMcp.exportStageRamMb": {
+          "type": "number",
+          "default": 100,
+          "minimum": 0,
+          "maximum": 2048,
+          "description": "Maximum in-RAM buffer size in megabytes (MB) for review-gated export_query results before spilling to encrypted disk staging (0 = always spill to encrypted disk)."
+        },
+        "dripdbMcp.maxConcurrentQueries": {
+          "type": "number",
+          "default": 2,
+          "minimum": 1,
+          "maximum": 8,
+          "description": "Default maximum concurrent database queries per exposed connection (overridable per connection)."
+        },
+        "dripdbMcp.maxQueriesPerMinute": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0,
+          "description": "Default token-bucket rate limit (queries per minute) per exposed connection (0 = unlimited; overridable per connection)."
+        },
+        "dripdbMcp.exportDirectory": {
+          "type": "string",
+          "default": ".dripdb-exports",
+          "description": "Dedicated drop-box directory where export_query writes flat CSV, TSV, and Parquet dumps (workspace root '.' and ancestor directories are disallowed and fall back to '.dripdb-exports')."
+        },
+        "dripdbMcp.dbSkillTable": {
+          "type": "string",
+          "default": "_dripdb_mcp_skill",
+          "description": "Default table or view name queried on MCP server startup when 'Load DB skill on init' is enabled for a connection."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.config.js",
+    "watch": "node esbuild.config.js --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/core.test.mjs test/httpHost.test.mjs test/mcpProtocol.test.mjs test/packaging.test.mjs test/parquet.test.mjs test/tls.test.mjs",
+    "test:integration": "node test/run-integration.mjs all",
+    "test:integration:mysql": "node test/run-integration.mjs mysql",
+    "test:integration:mariadb": "node test/run-integration.mjs mariadb",
+    "test:integration:postgres": "node test/run-integration.mjs postgres",
+    "package": "npm run build && npx --yes @vscode/vsce package",
+    "vscode:prepublish": "node esbuild.config.js --production"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "apache-arrow": "^21.2.0",
+    "mysql2": "^3.27.0",
+    "parquet-wasm": "^0.9.0",
+    "pg": "^8.13.1",
+    "pg-query-stream": "^4.6.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/pg": "^8.11.10",
+    "@types/vscode": "^1.101.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.1.2"
+  }
+}

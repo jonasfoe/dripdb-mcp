@@ -1,0 +1,1136 @@
+import * as mysql from "mysql2/promise";
+import type {
+  ColumnDescription,
+  ExportFormat,
+  ExportResult,
+  IndexDescription,
+  McpServerConfig,
+  QueryPreviewResult,
+  ScriptResult,
+  ScriptStatementSummary,
+  ServerBackendInfo,
+  TableSummary,
+  WriteResult,
+} from "../../types";
+import { logServer } from "../config";
+import { createRowExporter } from "../exporters";
+import type { ExportColumnMeta, RowExporter } from "../exporters/types";
+import {
+  assertSingleSqlStatement,
+  estimateRowBytes,
+  isDdlSqlStatement,
+  truncateCell,
+} from "../guardrails";
+import {
+  createStagedExportHandle,
+  groupIndexRows,
+  resolveEffectiveExportRowCap,
+  type DbAdapter,
+  type ExportQueryOptions,
+} from "./adapter";
+import { raceWithCancelGrace, runWithBoundedRollback } from "./timeout";
+import { buildMysqlTlsOptions } from "./tls";
+
+function quoteMysqlIdent(ident: string): string {
+  return `\`${ident.replace(/`/g, "``")}\``;
+}
+
+const MYSQL_FIELD_TYPES: Record<number, string> = {
+  0: "DECIMAL",
+  1: "TINYINT",
+  2: "SMALLINT",
+  3: "INT",
+  4: "FLOAT",
+  5: "DOUBLE",
+  6: "NULL",
+  7: "TIMESTAMP",
+  8: "BIGINT",
+  9: "MEDIUMINT",
+  10: "DATE",
+  11: "TIME",
+  12: "DATETIME",
+  13: "YEAR",
+  14: "NEWDATE",
+  15: "VARCHAR",
+  16: "BIT",
+  245: "JSON",
+  246: "NEWDECIMAL",
+  247: "ENUM",
+  248: "SET",
+  249: "TINY_BLOB",
+  250: "MEDIUM_BLOB",
+  251: "LONG_BLOB",
+  252: "BLOB",
+  253: "VAR_STRING",
+  254: "STRING",
+  255: "GEOMETRY",
+};
+
+function hasMysqlFlag(
+  flags: number | string[] | undefined,
+  bit: number,
+  name: string
+): boolean {
+  if (typeof flags === "number") {
+    return (flags & bit) !== 0;
+  }
+  if (Array.isArray(flags)) {
+    return flags.some((f) => f.toUpperCase() === name);
+  }
+  return false;
+}
+
+function extractColumns(
+  fields: mysql.FieldPacket[] | undefined
+): Array<{ name: string; type: string }> {
+  if (!Array.isArray(fields)) return [];
+  return fields.map((f) => {
+    const code = f.columnType ?? f.type;
+    const typeName =
+      (typeof code === "number" ? MYSQL_FIELD_TYPES[code] : undefined) ??
+      "UNKNOWN";
+    return {
+      name: f.name,
+      type: f.extendedTypeName ? `${typeName}(${f.extendedTypeName})` : typeName,
+    };
+  });
+}
+
+function mapMysqlFieldToExportColumn(f: mysql.FieldPacket): ExportColumnMeta {
+  const code = f.columnType ?? f.type ?? 253;
+  const sourceType = MYSQL_FIELD_TYPES[code] ?? "UNKNOWN";
+  const unsigned = hasMysqlFlag(f.flags, 0x20, "UNSIGNED");
+  const notNull = hasMysqlFlag(f.flags, 0x01, "NOT_NULL");
+  const nullable = !notNull;
+
+  if (f.extendedFormat === "json" || f.extendedTypeName === "uuid" || f.extendedTypeName === "inet4" || f.extendedTypeName === "inet6") {
+    return { name: f.name, sourceType, logicalType: "utf8", nullable };
+  }
+
+  switch (code) {
+    case 1: // TINYINT
+    case 2: // SMALLINT
+    case 9: // MEDIUMINT
+      return { name: f.name, sourceType, logicalType: "int32", nullable };
+    case 3: // INT
+      return {
+        name: f.name,
+        sourceType,
+        logicalType: unsigned ? "int64" : "int32",
+        nullable,
+      };
+    case 8: // BIGINT
+      return {
+        name: f.name,
+        sourceType,
+        logicalType: unsigned ? "uint64" : "int64",
+        nullable,
+      };
+    case 4: // FLOAT
+    case 5: // DOUBLE
+      return { name: f.name, sourceType, logicalType: "float64", nullable };
+    case 0: // DECIMAL
+    case 246: { // NEWDECIMAL
+      const scale = typeof f.decimals === "number" ? f.decimals : 0;
+      if (scale >= 0 && scale <= 38) {
+        return {
+          name: f.name,
+          sourceType,
+          logicalType: "decimal",
+          precision: 38,
+          scale,
+          nullable,
+        };
+      }
+      return { name: f.name, sourceType, logicalType: "utf8", nullable };
+    }
+    case 10: // DATE
+    case 14: // NEWDATE
+      return { name: f.name, sourceType, logicalType: "date", nullable };
+    case 7: // TIMESTAMP
+    case 12: // DATETIME
+      return { name: f.name, sourceType, logicalType: "timestamp", nullable };
+    case 249:
+    case 250:
+    case 251:
+    case 252:
+    case 255: // BLOB / GEOMETRY
+      return {
+        name: f.name,
+        sourceType,
+        logicalType: f.charsetNr === 63 ? "binary" : "utf8",
+        nullable,
+      };
+    case 253: // VAR_STRING
+    case 254: // STRING
+      return {
+        name: f.name,
+        sourceType,
+        logicalType: f.charsetNr === 63 ? "binary" : "utf8",
+        nullable,
+      };
+    default:
+      return { name: f.name, sourceType, logicalType: "utf8", nullable };
+  }
+}
+
+function normalizeSingleMysqlStatement(
+  index: number,
+  res: unknown,
+  fields: mysql.FieldPacket[] | undefined,
+  maxPreviewRows: number,
+  maxCellBytes: number
+): ScriptStatementSummary {
+  if (Array.isArray(res)) {
+    const rawRows = res as unknown[][];
+    const sliced = rawRows.slice(0, maxPreviewRows);
+    return {
+      index,
+      affectedRows: rawRows.length,
+      columns: extractColumns(fields),
+      rows: sliced.map((r) =>
+        Array.isArray(r)
+          ? r.map((cell) => truncateCell(cell, maxCellBytes))
+          : [truncateCell(r, maxCellBytes)]
+      ),
+      rowsTruncated: rawRows.length > maxPreviewRows,
+    };
+  }
+
+  const header = (res ?? {}) as mysql.ResultSetHeader;
+  const insertId =
+    header.insertId !== undefined &&
+    header.insertId !== null &&
+    Number(header.insertId) !== 0
+      ? String(header.insertId)
+      : null;
+  return {
+    index,
+    affectedRows:
+      typeof header.affectedRows === "number" ? header.affectedRows : null,
+    insertId,
+  };
+}
+
+export function normalizeMysqlScriptResults(
+  resultOrRows: unknown,
+  fields: unknown,
+  maxPreviewRows: number,
+  maxCellBytes: number
+): ScriptStatementSummary[] {
+  if (!Array.isArray(resultOrRows)) {
+    return [
+      normalizeSingleMysqlStatement(
+        0,
+        resultOrRows,
+        Array.isArray(fields) ? (fields as mysql.FieldPacket[]) : undefined,
+        maxPreviewRows,
+        maxCellBytes
+      ),
+    ];
+  }
+
+  const isSingleRowset =
+    Array.isArray(fields) &&
+    fields.some((f) => f !== undefined && f !== null && !Array.isArray(f));
+
+  if (isSingleRowset) {
+    return [
+      normalizeSingleMysqlStatement(
+        0,
+        resultOrRows,
+        fields as mysql.FieldPacket[],
+        maxPreviewRows,
+        maxCellBytes
+      ),
+    ];
+  }
+
+  const fieldGroups = Array.isArray(fields) ? fields : [];
+  return resultOrRows.map((entry, idx) =>
+    normalizeSingleMysqlStatement(
+      idx,
+      entry,
+      Array.isArray(fieldGroups[idx])
+        ? (fieldGroups[idx] as mysql.FieldPacket[])
+        : undefined,
+      maxPreviewRows,
+      maxCellBytes
+    )
+  );
+}
+
+type MysqlQueryStream = NodeJS.ReadableStream & {
+  destroy(): void;
+  on(event: "fields", cb: (fields: mysql.FieldPacket[]) => void): unknown;
+};
+
+function openMysqlRowStream(
+  conn: mysql.PoolConnection,
+  sql: string
+): MysqlQueryStream {
+  const rawConn = (conn as unknown as {
+    connection: {
+      query: (opts: { sql: string; rowsAsArray: boolean }) => {
+        stream(streamOpts?: { highWaterMark?: number }): MysqlQueryStream;
+      };
+    };
+  }).connection;
+  return rawConn.query({ sql, rowsAsArray: true }).stream({ highWaterMark: 16 });
+}
+
+export interface MysqlAdapterOptions {
+  cancelGraceMs?: number;
+  rollbackTimeoutMs?: number;
+}
+
+export class MysqlAdapter implements DbAdapter {
+  private readonly pool: mysql.Pool;
+  private readonly cancelGraceMs: number;
+  private readonly rollbackTimeoutMs: number;
+  private isMariaDb: boolean | null = null;
+  private serverVersion: string | null = null;
+
+  constructor(
+    private readonly config: McpServerConfig,
+    options: MysqlAdapterOptions = {}
+  ) {
+    this.cancelGraceMs = options.cancelGraceMs ?? 2000;
+    this.rollbackTimeoutMs = options.rollbackTimeoutMs ?? 2000;
+    // Size pool to maxConcurrentQueries + 1 so timeout/abort KILL QUERY never deadlocks.
+    this.pool = mysql.createPool({
+      host: config.host,
+      port: config.port,
+      database: config.database,
+      user: config.user,
+      password: config.password,
+      ssl: buildMysqlTlsOptions(config.ssl, config.sslCertFingerprint256),
+      ...(config.ssl === "disable" ? { allowPublicKeyRetrieval: true } : {}),
+      connectTimeout: Math.min(10_000, config.queryTimeoutMs),
+      connectionLimit: config.maxConcurrentQueries + 1,
+      multipleStatements: false,
+      supportBigNumbers: true,
+      bigNumberStrings: true,
+      decimalNumbers: false,
+      dateStrings: true,
+      waitForConnections: true,
+    });
+    const rawPool = (this.pool as unknown as {
+      pool?: { on?: (event: string, cb: (err: unknown) => void) => void };
+      on?: (event: string, cb: (err: unknown) => void) => void;
+    });
+    const emitter = rawPool.pool?.on ? rawPool.pool : rawPool;
+    emitter.on?.("error", (err: unknown) => {
+      logServer(
+        "warn",
+        `MySQL pool error: ${err instanceof Error ? err.message : String(err)}`
+      );
+    });
+  }
+
+  private async detectServerFlavor(
+    conn: Pick<mysql.PoolConnection, "query">
+  ): Promise<boolean> {
+    if (this.isMariaDb !== null) return this.isMariaDb;
+    try {
+      const [rows] = await conn.query<mysql.RowDataPacket[]>("SELECT VERSION() AS v");
+      const version = String(rows[0]?.v ?? "").trim();
+      this.serverVersion = version || null;
+      this.isMariaDb = version.toLowerCase().includes("mariadb");
+    } catch {
+      this.isMariaDb = false;
+    }
+    return this.isMariaDb;
+  }
+
+  public async getServerInfo(
+    signal?: AbortSignal
+  ): Promise<ServerBackendInfo | null> {
+    if (this.isMariaDb !== null && this.serverVersion) {
+      return {
+        engine: this.isMariaDb ? "MariaDB" : "MySQL",
+        version: this.serverVersion,
+      };
+    }
+
+    if (signal?.aborted) return null;
+
+    let conn: mysql.PoolConnection | undefined;
+    let settled = false;
+    try {
+      conn = await new Promise<mysql.PoolConnection>((resolve, reject) => {
+        const onAbort = () => {
+          settled = true;
+          reject(new Error("Aborted"));
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        this.pool.getConnection().then(
+          (c) => {
+            signal?.removeEventListener("abort", onAbort);
+            if (settled) {
+              c.release();
+              return;
+            }
+            resolve(c);
+          },
+          (err) => {
+            signal?.removeEventListener("abort", onAbort);
+            if (!settled) reject(err);
+          }
+        );
+      });
+
+      await this.withTimeoutAndAbort(conn, signal, async () => {
+        await this.detectServerFlavor(conn!);
+      });
+
+      if (!this.serverVersion) return null;
+      return {
+        engine: this.isMariaDb ? "MariaDB" : "MySQL",
+        version: this.serverVersion,
+      };
+    } catch {
+      return null;
+    } finally {
+      conn?.release();
+    }
+  }
+
+  private async prepareReadOnlySession(
+    conn: mysql.PoolConnection,
+    timeoutMs = this.config.queryTimeoutMs
+  ): Promise<void> {
+    await conn.query("SET SESSION transaction_read_only = 1");
+    const maria = await this.detectServerFlavor(conn);
+    try {
+      if (maria) {
+        const seconds = Math.max(1, timeoutMs / 1000);
+        await conn.query(`SET SESSION max_statement_time = ${seconds}`);
+      } else {
+        await conn.query(`SET SESSION max_execution_time = ${timeoutMs}`);
+      }
+    } catch (err) {
+      logServer(
+        "warn",
+        `Could not apply server-side timeout variable; relying on client-side KILL QUERY: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    }
+    await conn.query("START TRANSACTION READ ONLY");
+  }
+
+  private async cancelConnection(threadId: number | undefined): Promise<boolean> {
+    if (!threadId) return false;
+    try {
+      await this.pool.query(`KILL QUERY ${Number(threadId)}`);
+      return true;
+    } catch (err) {
+      logServer(
+        "warn",
+        `KILL QUERY ${threadId} failed: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return false;
+    }
+  }
+
+  private destroyPoolConn(conn: { destroy?: () => void }): void {
+    try {
+      conn.destroy?.();
+    } catch {
+      // ignore destroy errors
+    }
+  }
+
+  private withTimeoutAndAbort<T>(
+    conn: { threadId?: number; destroy?: () => void },
+    signal: AbortSignal | undefined,
+    fn: () => Promise<T>,
+    opts?: { timeoutMs?: number; settingName?: string }
+  ): Promise<T> {
+    const threadId = conn.threadId;
+    return raceWithCancelGrace({
+      fn,
+      timeoutMs: opts?.timeoutMs ?? this.config.queryTimeoutMs,
+      cancelGraceMs: this.cancelGraceMs,
+      dialect: "mysql",
+      signal,
+      settingName: opts?.settingName,
+      requestCancel: () => this.cancelConnection(threadId),
+      forceDestroy: () => this.destroyPoolConn(conn),
+    });
+  }
+
+  public async listSchemas(signal?: AbortSignal): Promise<string[]> {
+    const conn = await this.pool.getConnection();
+    let tainted = false;
+    try {
+      await this.prepareReadOnlySession(conn);
+      const [rows] = await this.withTimeoutAndAbort(conn, signal, () =>
+        conn.query<mysql.RowDataPacket[]>(
+          `SELECT SCHEMA_NAME
+           FROM information_schema.SCHEMATA
+           WHERE SCHEMA_NAME NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
+           ORDER BY SCHEMA_NAME ASC`
+        )
+      );
+      return rows.map((r) => String(r.SCHEMA_NAME));
+    } catch (err) {
+      tainted = true;
+      throw err;
+    } finally {
+      await runWithBoundedRollback(
+        () => conn.query("ROLLBACK"),
+        () => this.destroyPoolConn(conn),
+        () => conn.release(),
+        tainted,
+        this.rollbackTimeoutMs
+      );
+    }
+  }
+
+  public async listTables(
+    schema?: string,
+    signal?: AbortSignal
+  ): Promise<TableSummary[]> {
+    const targetSchema = schema?.trim() || this.config.database;
+    const conn = await this.pool.getConnection();
+    let tainted = false;
+    try {
+      await this.prepareReadOnlySession(conn);
+      const [rows] = await this.withTimeoutAndAbort(conn, signal, () =>
+        conn.query<mysql.RowDataPacket[]>(
+          `SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, TABLE_ROWS
+           FROM information_schema.TABLES
+           WHERE TABLE_SCHEMA = ?
+           ORDER BY TABLE_NAME ASC`,
+          [targetSchema]
+        )
+      );
+      return rows.map((r) => ({
+        schema: String(r.TABLE_SCHEMA),
+        name: String(r.TABLE_NAME),
+        qualifiedName: `${String(r.TABLE_SCHEMA)}.${String(r.TABLE_NAME)}`,
+        tableType: String(r.TABLE_TYPE ?? "BASE TABLE"),
+        estimatedRows:
+          r.TABLE_ROWS !== null && r.TABLE_ROWS !== undefined
+            ? Number(r.TABLE_ROWS)
+            : null,
+      }));
+    } catch (err) {
+      tainted = true;
+      throw err;
+    } finally {
+      await runWithBoundedRollback(
+        () => conn.query("ROLLBACK"),
+        () => this.destroyPoolConn(conn),
+        () => conn.release(),
+        tainted,
+        this.rollbackTimeoutMs
+      );
+    }
+  }
+
+  public async describeTable(
+    table: string,
+    schema?: string,
+    signal?: AbortSignal
+  ): Promise<ColumnDescription[]> {
+    const targetSchema = schema?.trim() || this.config.database;
+    const conn = await this.pool.getConnection();
+    let tainted = false;
+    try {
+      await this.prepareReadOnlySession(conn);
+      const [rows] = await this.withTimeoutAndAbort(conn, signal, () =>
+        conn.query<mysql.RowDataPacket[]>(
+          `SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, EXTRA
+           FROM information_schema.COLUMNS
+           WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+           ORDER BY ORDINAL_POSITION ASC`,
+          [targetSchema, table]
+        )
+      );
+      if (rows.length === 0) {
+        throw new Error(
+          `Table '${table}' not found in database '${targetSchema}'.`
+        );
+      }
+      return rows.map((r) => ({
+        name: String(r.COLUMN_NAME),
+        dataType: String(r.DATA_TYPE ?? ""),
+        columnType: String(r.COLUMN_TYPE ?? ""),
+        nullable: String(r.IS_NULLABLE).toUpperCase() === "YES",
+        key: r.COLUMN_KEY ? String(r.COLUMN_KEY) : null,
+        defaultValue:
+          r.COLUMN_DEFAULT !== null && r.COLUMN_DEFAULT !== undefined
+            ? String(r.COLUMN_DEFAULT)
+            : null,
+        extra: r.EXTRA ? String(r.EXTRA) : null,
+      }));
+    } catch (err) {
+      tainted = true;
+      throw err;
+    } finally {
+      await runWithBoundedRollback(
+        () => conn.query("ROLLBACK"),
+        () => this.destroyPoolConn(conn),
+        () => conn.release(),
+        tainted,
+        this.rollbackTimeoutMs
+      );
+    }
+  }
+
+  public async listIndexes(
+    table: string,
+    schema?: string,
+    signal?: AbortSignal
+  ): Promise<IndexDescription[]> {
+    const targetSchema = schema?.trim() || this.config.database;
+    const conn = await this.pool.getConnection();
+    let tainted = false;
+    try {
+      await this.prepareReadOnlySession(conn);
+      const [rows] = await this.withTimeoutAndAbort(conn, signal, () =>
+        conn.query<mysql.RowDataPacket[]>(
+          `SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE, INDEX_TYPE, SEQ_IN_INDEX
+           FROM information_schema.STATISTICS
+           WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+           ORDER BY (INDEX_NAME = 'PRIMARY') DESC, INDEX_NAME ASC, SEQ_IN_INDEX ASC`,
+          [targetSchema, table]
+        )
+      );
+      return groupIndexRows(
+        rows.map((r) => {
+          const name = String(r.INDEX_NAME ?? "");
+          return {
+            name,
+            column:
+              r.COLUMN_NAME !== null && r.COLUMN_NAME !== undefined
+                ? String(r.COLUMN_NAME)
+                : null,
+            unique: Number(r.NON_UNIQUE) === 0,
+            primary: name === "PRIMARY",
+            type:
+              r.INDEX_TYPE !== null && r.INDEX_TYPE !== undefined
+                ? String(r.INDEX_TYPE)
+                : null,
+          };
+        })
+      );
+    } catch (err) {
+      tainted = true;
+      throw err;
+    } finally {
+      await runWithBoundedRollback(
+        () => conn.query("ROLLBACK"),
+        () => this.destroyPoolConn(conn),
+        () => conn.release(),
+        tainted,
+        this.rollbackTimeoutMs
+      );
+    }
+  }
+
+  public async explainQuery(
+    sql: string,
+    signal?: AbortSignal
+  ): Promise<QueryPreviewResult> {
+    return this.runQuery(`EXPLAIN ${sql}`, this.config.maxPreviewRows, signal);
+  }
+
+  public async runQuery(
+    sql: string,
+    maxRows: number,
+    signal?: AbortSignal
+  ): Promise<QueryPreviewResult> {
+    const conn = await this.pool.getConnection();
+    const start = performance.now();
+    let tainted = false;
+    try {
+      await this.prepareReadOnlySession(conn);
+      const effectiveMax = Math.min(maxRows, this.config.maxPreviewRows);
+
+      return await this.withTimeoutAndAbort(conn, signal, () => {
+        return new Promise<QueryPreviewResult>((resolve, reject) => {
+          const stream = openMysqlRowStream(conn, sql);
+          let columns: Array<{ name: string; type: string }> = [];
+          const rows: unknown[][] = [];
+          let usedBytes = 0;
+          let truncated = false;
+          let truncatedReason: "row_limit" | "byte_limit" | null = null;
+          let finished = false;
+
+          const done = (err?: unknown) => {
+            if (finished) return;
+            finished = true;
+            if (err) {
+              reject(err);
+              return;
+            }
+            resolve({
+              columns,
+              rows,
+              rowsReturned: rows.length,
+              truncated,
+              truncatedReason,
+              executionMs: Math.round(performance.now() - start),
+            });
+          };
+
+          stream.on("fields", (fields: mysql.FieldPacket[]) => {
+            columns = extractColumns(fields);
+          });
+
+          stream.on("data", (row: unknown[]) => {
+            if (finished) return;
+            if (rows.length >= effectiveMax) {
+              truncated = true;
+              truncatedReason = "row_limit";
+              tainted = true;
+              stream.destroy();
+              void this.cancelConnection(conn.threadId);
+              done();
+              return;
+            }
+
+            const sanitized = Array.isArray(row)
+              ? row.map((cell) => truncateCell(cell, this.config.maxCellBytes))
+              : [truncateCell(row, this.config.maxCellBytes)];
+            const rowBytes = Buffer.byteLength(JSON.stringify(sanitized), "utf8");
+            if (rows.length > 0 && usedBytes + rowBytes > this.config.maxPayloadBytes) {
+              truncated = true;
+              truncatedReason = "byte_limit";
+              tainted = true;
+              stream.destroy();
+              void this.cancelConnection(conn.threadId);
+              done();
+              return;
+            }
+
+            usedBytes += rowBytes;
+            rows.push(sanitized);
+          });
+
+          stream.on("error", (err: unknown) => {
+            if (truncated) {
+              done();
+            } else {
+              done(err);
+            }
+          });
+
+          stream.on("end", () => done());
+        });
+      });
+    } catch (err) {
+      tainted = true;
+      throw err;
+    } finally {
+      await runWithBoundedRollback(
+        () => conn.query("ROLLBACK"),
+        () => this.destroyPoolConn(conn),
+        () => conn.release(),
+        tainted,
+        this.rollbackTimeoutMs
+      );
+    }
+  }
+
+  public async exportQuery(
+    sql: string,
+    format: ExportFormat,
+    outputPath: string,
+    maxRows: number,
+    signal?: AbortSignal,
+    options?: ExportQueryOptions
+  ): Promise<ExportResult> {
+    const conn = await this.pool.getConnection();
+    const start = performance.now();
+    let exporter: RowExporter | null = null;
+    let tainted = false;
+    const exporterOpts = options
+      ? {
+          staged: options.staged,
+          overwrite: options.overwrite,
+          ramThresholdBytes: options.ramThresholdBytes,
+        }
+      : undefined;
+
+    try {
+      const exportTimeoutMs =
+        this.config.exportTimeoutMs ?? this.config.queryTimeoutMs;
+      await this.prepareReadOnlySession(conn, exportTimeoutMs);
+      const effectiveMaxRows = resolveEffectiveExportRowCap(
+        maxRows,
+        this.config.maxExportRows
+      );
+      const effectiveMaxBytes =
+        this.config.maxExportBytes > 0 ? this.config.maxExportBytes : Infinity;
+
+      return await this.withTimeoutAndAbort(
+        conn,
+        signal,
+        () => {
+        return new Promise<ExportResult>((resolve, reject) => {
+          const stream = openMysqlRowStream(conn, sql);
+          let columns: Array<{ name: string; type: string }> = [];
+          let exportColumns: ExportColumnMeta[] = [];
+          let rowCount = 0;
+          let estimatedBytes = 0;
+          let truncated = false;
+          let truncatedReason: "row_limit" | "byte_limit" | null = null;
+          const sampleRows: unknown[][] = [];
+          let finished = false;
+          let writing = false;
+          let ended = false;
+
+          const finalize = async (err?: unknown) => {
+            if (finished) return;
+            finished = true;
+            if (err) {
+              await exporter?.abort();
+              reject(err);
+              return;
+            }
+            try {
+              const activeExporter =
+                exporter ??
+                createRowExporter(
+                  format,
+                  outputPath,
+                  exportColumns,
+                  exporterOpts
+                );
+              exporter = activeExporter;
+              await activeExporter.finish();
+              if (options?.staged && options.onStaged) {
+                options.onStaged(createStagedExportHandle(activeExporter));
+              }
+              resolve({
+                filePath: outputPath,
+                fileSizeBytes: activeExporter.getFileSizeBytes?.(),
+                format,
+                columns,
+                rowCount,
+                truncated,
+                truncatedReason,
+                sampleRows,
+                executionMs: Math.round(performance.now() - start),
+              });
+            } catch (finishErr) {
+              await exporter?.abort();
+              reject(finishErr);
+            }
+          };
+
+          stream.on("fields", (fields: mysql.FieldPacket[]) => {
+            columns = extractColumns(fields);
+            exportColumns = Array.isArray(fields)
+              ? fields.map(mapMysqlFieldToExportColumn)
+              : [];
+            if (!exporter) {
+              exporter = createRowExporter(
+                format,
+                outputPath,
+                exportColumns,
+                exporterOpts
+              );
+            }
+          });
+
+          stream.on("data", (row: unknown[]) => {
+            if (finished) return;
+            stream.pause();
+            writing = true;
+
+            void (async () => {
+              try {
+                if (rowCount >= effectiveMaxRows) {
+                  truncated = true;
+                  truncatedReason = "row_limit";
+                  tainted = true;
+                  stream.destroy();
+                  void this.cancelConnection(conn.threadId);
+                  await finalize();
+                  return;
+                }
+
+                const arr = Array.isArray(row) ? row : [row];
+                const rowBytes = estimateRowBytes(arr);
+                if (estimatedBytes + rowBytes > effectiveMaxBytes) {
+                  truncated = true;
+                  truncatedReason = "byte_limit";
+                  tainted = true;
+                  stream.destroy();
+                  void this.cancelConnection(conn.threadId);
+                  await finalize();
+                  return;
+                }
+
+                if (!exporter) {
+                  exporter = createRowExporter(
+                    format,
+                    outputPath,
+                    exportColumns,
+                    exporterOpts
+                  );
+                }
+
+                estimatedBytes += rowBytes;
+                rowCount += 1;
+                if (sampleRows.length < 5) {
+                  sampleRows.push(
+                    arr.map((cell) => truncateCell(cell, this.config.maxCellBytes))
+                  );
+                }
+
+                await exporter.writeRow(arr);
+                writing = false;
+                if (ended) {
+                  await finalize();
+                } else if (!finished) {
+                  stream.resume();
+                }
+              } catch (writeErr) {
+                writing = false;
+                await finalize(writeErr);
+              }
+            })();
+          });
+
+          stream.on("error", (err: unknown) => {
+            if (truncated) {
+              void finalize();
+            } else {
+              void finalize(err);
+            }
+          });
+
+          stream.on("end", () => {
+            ended = true;
+            if (!writing) {
+              void finalize();
+            }
+          });
+        });
+      },
+        {
+          timeoutMs: exportTimeoutMs,
+          settingName: "dripdbMcp.exportTimeoutMs",
+        }
+      );
+    } catch (err) {
+      tainted = true;
+      throw err;
+    } finally {
+      await runWithBoundedRollback(
+        () => conn.query("ROLLBACK"),
+        () => this.destroyPoolConn(conn),
+        () => conn.release(),
+        tainted,
+        this.rollbackTimeoutMs
+      );
+    }
+  }
+
+  public async executeWrite(
+    sql: string,
+    dryRun: boolean,
+    signal?: AbortSignal
+  ): Promise<WriteResult> {
+    assertSingleSqlStatement(sql);
+    if (dryRun && isDdlSqlStatement(sql)) {
+      throw new Error(
+        "MySQL/MariaDB DDL statements (CREATE/ALTER/DROP/TRUNCATE/GRANT/REVOKE) implicitly commit and cannot be safely dry-run."
+      );
+    }
+
+    const conn = await this.pool.getConnection();
+    const start = performance.now();
+    let txFinished = false;
+    let tainted = false;
+
+    try {
+      await conn.query("SET SESSION transaction_read_only = 0");
+      const maria = await this.detectServerFlavor(conn);
+      try {
+        if (maria) {
+          const seconds = Math.max(1, this.config.queryTimeoutMs / 1000);
+          await conn.query(`SET SESSION max_statement_time = ${seconds}`);
+        } else {
+          await conn.query(`SET SESSION max_execution_time = ${this.config.queryTimeoutMs}`);
+        }
+      } catch (err) {
+        logServer(
+          "warn",
+          `Could not apply server-side timeout variable for write; relying on client-side KILL QUERY: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      }
+
+      await conn.query("START TRANSACTION");
+      const [resultOrRows, fields] = await this.withTimeoutAndAbort(conn, signal, () =>
+        conn.query<mysql.ResultSetHeader | mysql.RowDataPacket[]>({
+          sql,
+          rowsAsArray: true,
+        })
+      );
+
+      if (dryRun) {
+        await conn.query("ROLLBACK");
+        txFinished = true;
+      } else {
+        await conn.query("COMMIT");
+        txFinished = true;
+      }
+
+      const executionMs = Math.round(performance.now() - start);
+      if (Array.isArray(resultOrRows)) {
+        const rawRows = resultOrRows as unknown as unknown[][];
+        const cap = this.config.maxPreviewRows;
+        const sliced = rawRows.slice(0, cap);
+        const returnedRows = sliced.map((r) =>
+          Array.isArray(r)
+            ? r.map((cell) => truncateCell(cell, this.config.maxCellBytes))
+            : [truncateCell(r, this.config.maxCellBytes)]
+        );
+        return {
+          affectedRows: rawRows.length,
+          columns: extractColumns(fields),
+          returnedRows,
+          returnedRowsTruncated: rawRows.length > cap,
+          dryRun,
+          committed: !dryRun,
+          executionMs,
+        };
+      }
+
+      const header = resultOrRows as mysql.ResultSetHeader;
+      const insertId =
+        header.insertId !== undefined && header.insertId !== null && Number(header.insertId) !== 0
+          ? String(header.insertId)
+          : null;
+      return {
+        affectedRows:
+          typeof header.affectedRows === "number" ? header.affectedRows : null,
+        insertId,
+        dryRun,
+        committed: !dryRun,
+        executionMs,
+      };
+    } catch (err) {
+      tainted = true;
+      throw err;
+    } finally {
+      if (tainted || !txFinished) {
+        await runWithBoundedRollback(
+          async () => {
+            if (!txFinished) {
+              await conn.query("ROLLBACK");
+            }
+            await conn.query("SET SESSION transaction_read_only = 1");
+          },
+          () => this.destroyPoolConn(conn),
+          () => conn.release(),
+          tainted,
+          this.rollbackTimeoutMs
+        );
+      } else {
+        await conn.query("SET SESSION transaction_read_only = 1").catch(() => {});
+        conn.release();
+      }
+    }
+  }
+
+  public async executeScript(
+    sql: string,
+    signal?: AbortSignal
+  ): Promise<ScriptResult> {
+    if (!sql.trim()) {
+      throw new Error("SQL script must not be empty.");
+    }
+
+    const start = performance.now();
+    // Isolated single-use connection with multipleStatements=true so this.pool stays multipleStatements=false.
+    const conn = await mysql.createConnection({
+      host: this.config.host,
+      port: this.config.port,
+      database: this.config.database,
+      user: this.config.user,
+      password: this.config.password,
+      ssl: buildMysqlTlsOptions(this.config.ssl, this.config.sslCertFingerprint256),
+      ...(this.config.ssl === "disable" ? { allowPublicKeyRetrieval: true } : {}),
+      connectTimeout: Math.min(10_000, this.config.queryTimeoutMs),
+      multipleStatements: true,
+      supportBigNumbers: true,
+      bigNumberStrings: true,
+      decimalNumbers: false,
+      dateStrings: true,
+    });
+
+    let scriptFailed = false;
+    try {
+      await conn.query("SET SESSION transaction_read_only = 0");
+      const maria = await this.detectServerFlavor(conn);
+      try {
+        if (maria) {
+          const seconds = Math.max(1, this.config.queryTimeoutMs / 1000);
+          await conn.query(`SET SESSION max_statement_time = ${seconds}`);
+        } else {
+          await conn.query(
+            `SET SESSION max_execution_time = ${this.config.queryTimeoutMs}`
+          );
+        }
+      } catch (err) {
+        logServer(
+          "warn",
+          `Could not apply server-side timeout variable for script; relying on client-side KILL QUERY: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      }
+
+      const [resultOrRows, fields] = await this.withTimeoutAndAbort(
+        conn,
+        signal,
+        () =>
+          conn.query({
+            sql,
+            rowsAsArray: true,
+          })
+      );
+
+      const results = normalizeMysqlScriptResults(
+        resultOrRows,
+        fields,
+        this.config.maxPreviewRows,
+        this.config.maxCellBytes
+      );
+
+      return {
+        statementCount: results.length,
+        results,
+        executionMs: Math.round(performance.now() - start),
+      };
+    } catch (err) {
+      scriptFailed = true;
+      throw err;
+    } finally {
+      await runWithBoundedRollback(
+        () => conn.end(),
+        () => conn.destroy(),
+        () => {},
+        scriptFailed,
+        this.rollbackTimeoutMs
+      );
+    }
+  }
+
+  public async close(): Promise<void> {
+    await this.pool.end();
+  }
+}
+
+export { quoteMysqlIdent };
