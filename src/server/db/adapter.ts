@@ -9,7 +9,7 @@ import type {
   TableSummary,
   WriteResult,
 } from "../../types";
-import type { RowExporter } from "../exporters/types";
+import type { ExportColumnMeta, RowExporter } from "../exporters/types";
 
 export interface StagedExportHandle {
   commit(): Promise<number | undefined>;
@@ -20,6 +20,7 @@ export interface ExportQueryOptions {
   staged?: boolean;
   overwrite?: boolean;
   ramThresholdBytes?: number;
+  booleanColumns?: string[];
   onStaged?: (handle: StagedExportHandle) => void;
 }
 
@@ -97,6 +98,47 @@ export function createStagedExportHandle(
     },
     abort: () => exporter.abort(),
   };
+}
+
+export function applyBooleanColumnOverrides(
+  columns: ExportColumnMeta[],
+  booleanColumns?: readonly string[]
+): ExportColumnMeta[] {
+  if (!booleanColumns || booleanColumns.length === 0) {
+    return columns;
+  }
+  const requested: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of booleanColumns) {
+    const name = raw.trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    requested.push(name);
+  }
+  if (requested.length === 0) {
+    return columns;
+  }
+
+  const available = new Set(columns.map((c) => c.name));
+  const missing = requested.filter((name) => !available.has(name));
+  if (missing.length > 0) {
+    throw new Error(
+      `Unknown boolean_columns entry: ${missing.join(", ")}. Available columns: ${
+        columns.map((c) => c.name).join(", ") || "(none)"
+      }.`
+    );
+  }
+
+  return columns.map((col) =>
+    seen.has(col.name)
+      ? {
+          ...col,
+          logicalType: "bool" as const,
+          precision: undefined,
+          scale: undefined,
+        }
+      : col
+  );
 }
 
 export function resolveEffectiveExportRowCap(

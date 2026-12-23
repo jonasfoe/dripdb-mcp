@@ -158,14 +158,16 @@ for (const kind of ["mysql", "mariadb"]) {
           event_date DATE NOT NULL,
           created_at DATETIME NOT NULL,
           payload VARBINARY(16),
+          bit_flag BIT(1) DEFAULT NULL,
+          tiny_flag TINYINT(1) DEFAULT NULL,
           note VARCHAR(120)
         )
       `);
       await seedConn.query(`
-        INSERT INTO typed_events (id, big_id, amount, code, event_date, created_at, payload, note)
+        INSERT INTO typed_events (id, big_id, amount, code, event_date, created_at, payload, bit_flag, tiny_flag, note)
         VALUES
-          (1, 9007199254740993, 1234.56, '00123', '2026-12-03', '2026-12-03 14:15:16', X'DEADBEEF', 'first row'),
-          (2, -9007199254740993, -9876543210.99, '0000', '2025-01-15', '2025-01-15 08:30:00', NULL, NULL)
+          (1, 9007199254740993, 1234.56, '00123', '2026-12-03', '2026-12-03 14:15:16', X'DEADBEEF', b'1', 1, 'first row'),
+          (2, -9007199254740993, -9876543210.99, '0000', '2025-01-15', '2025-01-15 08:30:00', NULL, b'0', 0, NULL)
       `);
     });
 
@@ -230,7 +232,7 @@ for (const kind of ["mysql", "mariadb"]) {
 
         const pqPath = path.join(tmpDir, "events.parquet");
         const exported = await adapter.exportQuery(
-          "SELECT id, big_id, amount, code, event_date, created_at, payload, note FROM typed_events ORDER BY id",
+          "SELECT id, big_id, amount, code, event_date, created_at, payload, bit_flag, tiny_flag, note FROM typed_events ORDER BY id",
           "parquet",
           pqPath,
           100
@@ -247,19 +249,44 @@ for (const kind of ["mysql", "mariadb"]) {
           "-9876543210.99"
         );
         assert.equal(tbl.getChild("code").get(0), "00123");
+        assert.deepEqual(Array.from(tbl.getChild("payload").get(0)), [0xde, 0xad, 0xbe, 0xef]);
+        assert.equal(tbl.getChild("payload").get(1), null);
+        assert.equal(String(tbl.schema.fields.find((f) => f.name === "bit_flag").type), "Bool");
+        assert.equal(tbl.getChild("bit_flag").get(0), true);
+        assert.equal(tbl.getChild("bit_flag").get(1), false);
+        assert.equal(String(tbl.schema.fields.find((f) => f.name === "tiny_flag").type), "Int32");
+        assert.equal(tbl.getChild("tiny_flag").get(0), 1);
+        assert.equal(tbl.getChild("tiny_flag").get(1), 0);
         assert.equal(tbl.getChild("note").get(1), null);
+
+        const pqBoolPath = path.join(tmpDir, "events-bool.parquet");
+        await adapter.exportQuery(
+          "SELECT id, tiny_flag, id > 1 AS is_high FROM typed_events ORDER BY id",
+          "parquet",
+          pqBoolPath,
+          100,
+          undefined,
+          { booleanColumns: ["tiny_flag", "is_high"] }
+        );
+        const boolTbl = readParquetFile(pqBoolPath);
+        assert.equal(String(boolTbl.schema.fields.find((f) => f.name === "tiny_flag").type), "Bool");
+        assert.equal(String(boolTbl.schema.fields.find((f) => f.name === "is_high").type), "Bool");
+        assert.equal(boolTbl.getChild("tiny_flag").get(0), true);
+        assert.equal(boolTbl.getChild("tiny_flag").get(1), false);
+        assert.equal(boolTbl.getChild("is_high").get(0), false);
+        assert.equal(boolTbl.getChild("is_high").get(1), true);
 
         await assert.rejects(
           () =>
             adapter.executeWrite(
-              "INSERT INTO typed_events VALUES (1,1,1,'a','2026-01-01','2026-01-01 00:00:00',NULL,NULL); DROP TABLE typed_events",
+              "INSERT INTO typed_events VALUES (1,1,1,'a','2026-01-01','2026-01-01 00:00:00',NULL,NULL,NULL,NULL); DROP TABLE typed_events",
               false
             ),
           /Multiple SQL statements/i
         );
 
         const dryWrite = await adapter.executeWrite(
-          "INSERT INTO typed_events (id, big_id, amount, code, event_date, created_at, payload, note) VALUES (99, 1, 1.00, 'dry', '2026-01-01', '2026-01-01 00:00:00', NULL, 'dry')",
+          "INSERT INTO typed_events (id, big_id, amount, code, event_date, created_at, payload, bit_flag, tiny_flag, note) VALUES (99, 1, 1.00, 'dry', '2026-01-01', '2026-01-01 00:00:00', NULL, b'0', 0, 'dry')",
           true
         );
         assert.equal(dryWrite.dryRun, true);
@@ -268,7 +295,7 @@ for (const kind of ["mysql", "mariadb"]) {
         assert.equal(Number(afterDry.rows[0][0]), 2);
 
         const committedWrite = await adapter.executeWrite(
-          "INSERT INTO typed_events (id, big_id, amount, code, event_date, created_at, payload, note) VALUES (100, 1, 1.00, 'live', '2026-01-01', '2026-01-01 00:00:00', NULL, 'live')",
+          "INSERT INTO typed_events (id, big_id, amount, code, event_date, created_at, payload, bit_flag, tiny_flag, note) VALUES (100, 1, 1.00, 'live', '2026-01-01', '2026-01-01 00:00:00', NULL, b'1', 1, 'live')",
           false
         );
         assert.equal(committedWrite.committed, true);

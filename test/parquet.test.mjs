@@ -11,7 +11,9 @@ const rootDir = path.resolve(__dirname, "..");
 
 const require = createRequire(import.meta.url);
 const {
+  applyBooleanColumnOverrides,
   createRowExporter,
+  mapMysqlFieldToExportColumn,
   parseDateToDays,
   parseDecimalToInt128Words,
   parseTimestampToMicros,
@@ -275,6 +277,182 @@ test("WorkerParquetExporter staged mode stages until commit and removes staging 
   assert.equal(fs.existsSync(declinedPath), false);
   const leftovers = fs.readdirSync(tmpDir).filter((f) => f.includes(".enc"));
   assert.deepEqual(leftovers, []);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("mapMysqlFieldToExportColumn maps BIT(1) to bool, BIT(n>1) to binary, keeps TINYINT(1) int32, and checks characterSet", () => {
+  const bit1 = mapMysqlFieldToExportColumn({
+    name: "is_enabled",
+    columnType: 16,
+    columnLength: 1,
+    characterSet: 63,
+    flags: 0x01,
+    decimals: 0,
+  });
+  assert.equal(bit1.logicalType, "bool");
+  assert.equal(bit1.nullable, false);
+
+  const bit8 = mapMysqlFieldToExportColumn({
+    name: "mask",
+    columnType: 16,
+    columnLength: 8,
+    characterSet: 63,
+    flags: 0,
+    decimals: 0,
+  });
+  assert.equal(bit8.logicalType, "binary");
+  assert.equal(bit8.nullable, true);
+
+  const tiny1 = mapMysqlFieldToExportColumn({
+    name: "status_flag",
+    columnType: 1,
+    columnLength: 1,
+    characterSet: 63,
+    flags: 0,
+    decimals: 0,
+  });
+  assert.equal(tiny1.logicalType, "int32");
+
+  const varbinary = mapMysqlFieldToExportColumn({
+    name: "payload",
+    columnType: 253,
+    characterSet: 63,
+    flags: 0,
+    decimals: 0,
+  });
+  assert.equal(varbinary.logicalType, "binary");
+
+  const blob = mapMysqlFieldToExportColumn({
+    name: "raw_blob",
+    columnType: 252,
+    characterSet: 63,
+    flags: 0,
+    decimals: 0,
+  });
+  assert.equal(blob.logicalType, "binary");
+
+  const varchar = mapMysqlFieldToExportColumn({
+    name: "label",
+    columnType: 253,
+    characterSet: 45,
+    flags: 0,
+    decimals: 0,
+  });
+  assert.equal(varchar.logicalType, "utf8");
+});
+
+test("applyBooleanColumnOverrides overrides matching columns, deduplicates names, and rejects unknown columns", () => {
+  const cols = [
+    { name: "id", sourceType: "INT", logicalType: "int32" },
+    {
+      name: "flag",
+      sourceType: "DECIMAL",
+      logicalType: "decimal",
+      precision: 10,
+      scale: 0,
+    },
+    { name: "is_high", sourceType: "BIGINT", logicalType: "int64" },
+  ];
+
+  const overridden = applyBooleanColumnOverrides(cols, [
+    " flag ",
+    "is_high",
+    "flag",
+    "",
+  ]);
+  assert.equal(overridden[0].logicalType, "int32");
+  assert.equal(overridden[1].logicalType, "bool");
+  assert.equal(overridden[1].precision, undefined);
+  assert.equal(overridden[1].scale, undefined);
+  assert.equal(overridden[2].logicalType, "bool");
+
+  assert.throws(
+    () => applyBooleanColumnOverrides(cols, ["flag", "missing_col"]),
+    /missing_col.*Available columns: id, flag, is_high/
+  );
+});
+
+test("ParquetExporter round-trips BIT(1) buffers and strictly validates boolean values", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dripdb-mcp-pq-bool-"));
+  const validPath = path.join(tmpDir, "valid-bools.parquet");
+
+  const exporter = createRowExporter(
+    "parquet",
+    validPath,
+    [{ name: "b", sourceType: "BIT", logicalType: "bool" }],
+    { batchSize: 10 }
+  );
+  const validInputs = [
+    true,
+    false,
+    1,
+    0,
+    1n,
+    0n,
+    "1",
+    "0",
+    "true",
+    "false",
+    "t",
+    "f",
+    Buffer.from([1]),
+    Buffer.from([0]),
+    new Uint8Array([1]),
+    new Uint8Array([0]),
+    null,
+  ];
+  for (const v of validInputs) {
+    await exporter.writeRow([v]);
+  }
+  await exporter.finish();
+
+  const table = readParquetFile(validPath);
+  assert.equal(table.numRows, validInputs.length);
+  const col = table.getChild("b");
+  assert.deepEqual(
+    Array.from({ length: validInputs.length }, (_, i) => col.get(i)),
+    [
+      true,
+      false,
+      true,
+      false,
+      true,
+      false,
+      true,
+      false,
+      true,
+      false,
+      true,
+      false,
+      true,
+      false,
+      true,
+      false,
+      null,
+    ]
+  );
+
+  for (const [idx, badValue] of [
+    2,
+    -1,
+    2n,
+    "yes",
+    Buffer.from([2]),
+    Buffer.from([0, 1]),
+  ].entries()) {
+    const badPath = path.join(tmpDir, `bad-${idx}.parquet`);
+    const badExporter = createRowExporter(
+      "parquet",
+      badPath,
+      [{ name: "flag", sourceType: "TINYINT", logicalType: "bool" }],
+      { batchSize: 10 }
+    );
+    await badExporter.writeRow([badValue]);
+    await assert.rejects(() => badExporter.finish(), /cannot be exported as boolean/i);
+    await badExporter.abort();
+    assert.equal(fs.existsSync(badPath), false);
+  }
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

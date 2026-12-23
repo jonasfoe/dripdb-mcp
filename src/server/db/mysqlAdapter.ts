@@ -22,6 +22,7 @@ import {
   truncateCell,
 } from "../guardrails";
 import {
+  applyBooleanColumnOverrides,
   createStagedExportHandle,
   groupIndexRows,
   resolveEffectiveExportRowCap,
@@ -96,7 +97,13 @@ function extractColumns(
   });
 }
 
-function mapMysqlFieldToExportColumn(f: mysql.FieldPacket): ExportColumnMeta {
+function isMysqlBinaryCharset(f: mysql.FieldPacket): boolean {
+  return (f.characterSet ?? f.charsetNr) === 63;
+}
+
+export function mapMysqlFieldToExportColumn(
+  f: mysql.FieldPacket
+): ExportColumnMeta {
   const code = f.columnType ?? f.type ?? 253;
   const sourceType = MYSQL_FIELD_TYPES[code] ?? "UNKNOWN";
   const unsigned = hasMysqlFlag(f.flags, 0x20, "UNSIGNED");
@@ -150,6 +157,15 @@ function mapMysqlFieldToExportColumn(f: mysql.FieldPacket): ExportColumnMeta {
     case 7: // TIMESTAMP
     case 12: // DATETIME
       return { name: f.name, sourceType, logicalType: "timestamp", nullable };
+    case 16: { // BIT
+      const bitLength = f.columnLength ?? f.length;
+      return {
+        name: f.name,
+        sourceType,
+        logicalType: bitLength === 1 ? "bool" : "binary",
+        nullable,
+      };
+    }
     case 249:
     case 250:
     case 251:
@@ -158,7 +174,7 @@ function mapMysqlFieldToExportColumn(f: mysql.FieldPacket): ExportColumnMeta {
       return {
         name: f.name,
         sourceType,
-        logicalType: f.charsetNr === 63 ? "binary" : "utf8",
+        logicalType: isMysqlBinaryCharset(f) ? "binary" : "utf8",
         nullable,
       };
     case 253: // VAR_STRING
@@ -166,7 +182,7 @@ function mapMysqlFieldToExportColumn(f: mysql.FieldPacket): ExportColumnMeta {
       return {
         name: f.name,
         sourceType,
-        logicalType: f.charsetNr === 63 ? "binary" : "utf8",
+        logicalType: isMysqlBinaryCharset(f) ? "binary" : "utf8",
         nullable,
       };
     default:
@@ -825,17 +841,28 @@ export class MysqlAdapter implements DbAdapter {
           };
 
           stream.on("fields", (fields: mysql.FieldPacket[]) => {
-            columns = extractColumns(fields);
-            exportColumns = Array.isArray(fields)
-              ? fields.map(mapMysqlFieldToExportColumn)
-              : [];
-            if (!exporter) {
-              exporter = createRowExporter(
-                format,
-                outputPath,
-                exportColumns,
-                exporterOpts
+            try {
+              columns = extractColumns(fields);
+              const mapped = Array.isArray(fields)
+                ? fields.map(mapMysqlFieldToExportColumn)
+                : [];
+              exportColumns = applyBooleanColumnOverrides(
+                mapped,
+                format === "parquet" ? options?.booleanColumns : undefined
               );
+              if (!exporter) {
+                exporter = createRowExporter(
+                  format,
+                  outputPath,
+                  exportColumns,
+                  exporterOpts
+                );
+              }
+            } catch (fieldErr) {
+              tainted = true;
+              stream.destroy();
+              void this.cancelConnection(conn.threadId);
+              void finalize(fieldErr);
             }
           });
 
@@ -894,6 +921,9 @@ export class MysqlAdapter implements DbAdapter {
                 }
               } catch (writeErr) {
                 writing = false;
+                tainted = true;
+                stream.destroy();
+                void this.cancelConnection(conn.threadId);
                 await finalize(writeErr);
               }
             })();

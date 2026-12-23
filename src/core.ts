@@ -68,7 +68,11 @@ export {
   truncateCell,
   truncateUtf8String,
 } from "./server/guardrails";
-export { formatDelimitedRow, groupIndexRows } from "./server/db/adapter";
+export {
+  applyBooleanColumnOverrides,
+  formatDelimitedRow,
+  groupIndexRows,
+} from "./server/db/adapter";
 export {
   formatQueryTimeoutError,
   formatTransientDbError,
@@ -85,6 +89,7 @@ export {
   verifyPeerCertificatePin,
 } from "./server/db/tls";
 export {
+  mapMysqlFieldToExportColumn,
   MysqlAdapter,
   normalizeMysqlScriptResults,
 } from "./server/db/mysqlAdapter";

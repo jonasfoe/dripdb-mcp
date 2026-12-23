@@ -140,7 +140,13 @@ function makeMockAdapter() {
       };
     },
     async exportQuery(sql, format, outputPath, _maxRows, _signal, options) {
-      calls.push(`exportQuery:${format}:${outputPath}`);
+      calls.push(
+        `exportQuery:${format}:${outputPath}${
+          options?.booleanColumns?.length
+            ? `:bool=${options.booleanColumns.join(",")}`
+            : ""
+        }`
+      );
       const cols = [
         { name: "id", sourceType: "INT", logicalType: "int32" },
         { name: "code", sourceType: "VARCHAR", logicalType: "utf8" },
@@ -408,6 +414,41 @@ test("MCP protocol: hides off tools, enforces requireReason, fails closed, and h
   });
   assert.equal(traversalRes.isError, true);
   assert.match(traversalRes.content[0].text, /basename|separator|escapes/i);
+
+  // boolean_columns rejected for non-parquet exports before calling adapter
+  const callsBeforeBoolCsv = adapter.calls.length;
+  const boolCsvRes = await client.callTool({
+    name: "export_query",
+    arguments: {
+      sql: "SELECT 1 AS is_active",
+      filename: "bool_csv",
+      format: "csv",
+      boolean_columns: ["is_active"],
+      reason: "Should fail for CSV",
+    },
+  });
+  assert.equal(boolCsvRes.isError, true);
+  assert.match(boolCsvRes.content[0].text, /boolean_columns.*parquet/i);
+  assert.equal(adapter.calls.length, callsBeforeBoolCsv);
+
+  // boolean_columns forwarded to adapter and displayed in confirmation prompt for parquet exports
+  elicitationActions.push({ action: "accept", content: { approve: true } });
+  const boolPqRes = await client.callTool({
+    name: "export_query",
+    arguments: {
+      sql: "SELECT 1 AS id, '007' AS code",
+      filename: "bool_pq",
+      format: "parquet",
+      boolean_columns: [" is_active ", "is_active", "   "],
+      reason: "Export with boolean override",
+    },
+  });
+  assert.equal(boolPqRes.isError, undefined);
+  assert.match(seenMessages.at(-1), /Boolean columns: is_active/);
+  assert.equal(
+    adapter.calls.some((c) => c.endsWith(":bool=is_active")),
+    true
+  );
 
   await client.close();
   await server.close();

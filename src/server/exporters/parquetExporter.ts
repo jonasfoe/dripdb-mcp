@@ -42,16 +42,53 @@ function toArrowDataType(col: ExportColumnMeta): arrow.DataType {
   }
 }
 
+function coerceStrictBool(colName: string, raw: unknown): boolean {
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw === "number") {
+    if (raw === 0) return false;
+    if (raw === 1) return true;
+    throw new Error(
+      `Column "${colName}" cannot be exported as boolean: unexpected numeric value ${raw} (expected 0 or 1).`
+    );
+  }
+  if (typeof raw === "bigint") {
+    if (raw === 0n) return false;
+    if (raw === 1n) return true;
+    throw new Error(
+      `Column "${colName}" cannot be exported as boolean: unexpected integer value ${raw} (expected 0 or 1).`
+    );
+  }
+  if (Buffer.isBuffer(raw) || raw instanceof Uint8Array) {
+    if (raw.length === 1 && (raw[0] === 0 || raw[0] === 1)) {
+      return raw[0] === 1;
+    }
+    throw new Error(
+      `Column "${colName}" cannot be exported as boolean: unexpected binary value 0x${Buffer.from(
+        raw
+      ).toString("hex")} (expected 1-bit 0x00 or 0x01).`
+    );
+  }
+  if (typeof raw === "string") {
+    const s = raw.trim().toLowerCase();
+    if (s === "true" || s === "1" || s === "t") return true;
+    if (s === "false" || s === "0" || s === "f") return false;
+    throw new Error(
+      `Column "${colName}" cannot be exported as boolean: unexpected string value ${JSON.stringify(
+        raw
+      )} (expected true/false, 1/0, or t/f).`
+    );
+  }
+  throw new Error(
+    `Column "${colName}" cannot be exported as boolean: unsupported value of type ${typeof raw}.`
+  );
+}
+
 function coerceArrowValue(col: ExportColumnMeta, raw: unknown): unknown {
   if (raw === null || raw === undefined) return null;
 
   switch (col.logicalType) {
-    case "bool": {
-      if (typeof raw === "boolean") return raw;
-      if (typeof raw === "number" || typeof raw === "bigint") return raw !== 0 && raw !== 0n;
-      const s = String(raw).trim().toLowerCase();
-      return s === "true" || s === "1" || s === "t";
-    }
+    case "bool":
+      return coerceStrictBool(col.name, raw);
     case "int32": {
       if (typeof raw === "number") return Math.trunc(raw);
       if (typeof raw === "bigint") return Number(raw);

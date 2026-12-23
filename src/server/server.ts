@@ -604,7 +604,7 @@ export function createDripDbMcpServer(
       {
         title: "Export Query Results to Drop Directory",
         description:
-          `Stream a read-only SQL query directly into the dedicated drop directory "${config.exportDir}" as a flat file (no subdirectories) (timeout: ${exportTimeoutLabel}, max ${exportRowsLabel}, max ${exportSizeLabel}) and return only the output path, size, schema, row count, and a 5-row sample. Use only when a task genuinely calls for a local file export (not to bypass run_query row caps). If the exported file is needed elsewhere in the workspace, move or copy it from "${config.exportDir}" using your own file tools. Supports 'csv' (default), 'tsv', and 'parquet' (a good option when already working in a compatible local pipeline such as DuckDB, Polars, Arrow-capable Python/R, or DripView). Refuses to overwrite existing files by default unless overwrite=true; set write_sql=true to also save the executed SQL to <outputPath>.sql.`,
+          `Stream a read-only SQL query directly into the dedicated drop directory "${config.exportDir}" as a flat file (no subdirectories) (timeout: ${exportTimeoutLabel}, max ${exportRowsLabel}, max ${exportSizeLabel}) and return only the output path, size, schema, row count, and a 5-row sample. Use only when a task genuinely calls for a local file export (not to bypass run_query row caps). If the exported file is needed elsewhere in the workspace, move or copy it from "${config.exportDir}" using your own file tools. Supports 'csv' (default), 'tsv', and 'parquet' (a good option when already working in a compatible local pipeline such as DuckDB, Polars, Arrow-capable Python/R, or DripView). For Parquet exports, pass \`boolean_columns\` to export MySQL/MariaDB TINYINT(1) flags or computed 0/1 expressions as typed booleans. Refuses to overwrite existing files by default unless overwrite=true; set write_sql=true to also save the executed SQL to <outputPath>.sql.`,
         inputSchema: {
           sql: z.string().min(1).describe("Read-only SQL query to export."),
           filename: z
@@ -615,6 +615,13 @@ export function createDripDbMcpServer(
             .enum(["csv", "tsv", "parquet"])
             .default("csv")
             .describe("Output format: 'csv' (default), 'tsv', or 'parquet'."),
+          boolean_columns: z
+            .array(z.string().min(1))
+            .max(256)
+            .optional()
+            .describe(
+              "Optional list of output column names to export as Parquet booleans (useful for MySQL/MariaDB TINYINT(1) flags or computed 0/1 expressions; only supported when format='parquet'). Fails if a named column is missing or contains a non-boolean value."
+            ),
           overwrite: z
             .boolean()
             .default(false)
@@ -634,10 +641,35 @@ export function createDripDbMcpServer(
         },
       },
       async (
-        { sql, filename, format, overwrite, write_sql, max_rows, reason },
+        {
+          sql,
+          filename,
+          format,
+          boolean_columns,
+          overwrite,
+          write_sql,
+          max_rows,
+          reason,
+        },
         extra
       ) => {
         try {
+          const normalizedBooleanColumns: string[] = [];
+          const seenBooleanCols = new Set<string>();
+          if (Array.isArray(boolean_columns)) {
+            for (const raw of boolean_columns) {
+              const name = raw.trim();
+              if (!name || seenBooleanCols.has(name)) continue;
+              seenBooleanCols.add(name);
+              normalizedBooleanColumns.push(name);
+            }
+          }
+          if (normalizedBooleanColumns.length > 0 && format !== "parquet") {
+            return errorContent(
+              "boolean_columns is only supported when format='parquet'."
+            );
+          }
+
           const outputPath = resolveExportPath(config.exportDir, filename, format);
           const sqlFilePath = write_sql ? `${outputPath}.sql` : undefined;
           assertExportTargetAvailable(outputPath, overwrite);
@@ -653,6 +685,11 @@ export function createDripDbMcpServer(
             `Timeout: ${exportTimeoutLabel}`,
             `Max rows: ${limit > 0 ? limit : "unlimited"}`,
           ];
+          if (normalizedBooleanColumns.length > 0) {
+            detailLines.push(
+              `Boolean columns: ${normalizedBooleanColumns.join(", ")}`
+            );
+          }
           if (config.maxExportBytes > 0) {
             const maxMb = Math.round((config.maxExportBytes / (1024 * 1024)) * 10) / 10;
             detailLines.push(`Max size: ${maxMb} MB`);
@@ -697,6 +734,9 @@ export function createDripDbMcpServer(
                       staged: isReviewGated,
                       overwrite,
                       ramThresholdBytes: config.exportStageRamBytes,
+                      ...(normalizedBooleanColumns.length > 0
+                        ? { booleanColumns: normalizedBooleanColumns }
+                        : {}),
                       onStaged: (handle) => {
                         stagedHandle = handle;
                       },

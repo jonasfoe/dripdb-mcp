@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Optional `boolean_columns` parameter on `export_query` (`format="parquet"`) to export MySQL/MariaDB `TINYINT(1)` flags or computed `0`/`1` expressions as typed Parquet booleans with strict value validation.
+
+### Fixed
+- MySQL/MariaDB Parquet exports now map `BIT(1)` to Parquet `bool`, multi-bit `BIT(n)` to Parquet `binary`, and `BLOB`/`BINARY`/`VARBINARY` columns to Parquet `binary` (fixing `mysql2` `characterSet` detection where binary/bit columns were previously written as UTF-8 strings).
+
 ## [0.1.0] - 2026-12-21
 
 ### Added

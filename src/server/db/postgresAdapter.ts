@@ -22,6 +22,7 @@ import {
   truncateCell,
 } from "../guardrails";
 import {
+  applyBooleanColumnOverrides,
   createStagedExportHandle,
   groupIndexRows,
   resolveEffectiveExportRowCap,
@@ -762,7 +763,10 @@ export class PostgresAdapter implements DbAdapter {
                   name: f.name,
                   type: PG_OID_TYPE_NAMES[f.dataTypeID] ?? `OID(${f.dataTypeID})`,
                 }));
-                exportColumns = fields.map(mapPgFieldToExportColumn);
+                exportColumns = applyBooleanColumnOverrides(
+                  fields.map(mapPgFieldToExportColumn),
+                  format === "parquet" ? options?.booleanColumns : undefined
+                );
                 exporter = createRowExporter(
                   format,
                   outputPath,
@@ -826,6 +830,8 @@ export class PostgresAdapter implements DbAdapter {
                   }
                 } catch (writeErr) {
                   writing = false;
+                  tainted = true;
+                  stream.destroy();
                   await finalize(writeErr);
                 }
               })();
@@ -841,7 +847,12 @@ export class PostgresAdapter implements DbAdapter {
 
             stream.on("end", () => {
               ended = true;
-              ensureExporter();
+              try {
+                ensureExporter();
+              } catch (err) {
+                void finalize(err);
+                return;
+              }
               if (!writing) {
                 void finalize();
               }
