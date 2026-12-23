@@ -2,7 +2,7 @@
   "name": "dripdb-mcp",
   "displayName": "DripDB MCP — MySQL, MariaDB & PostgreSQL MCP Server",
   "description": "MySQL, MariaDB, and PostgreSQL MCP server for VS Code Copilot reusing DripDB connections (read-only by default, with per-tool confirmation gates and opt-in writes)",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "dripgrep",
   "license": "MIT",
   "icon": "images/icon.png",

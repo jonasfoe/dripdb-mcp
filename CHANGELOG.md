@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-23
+
 ### Added
 - Optional `boolean_columns` parameter on `export_query` (`format="parquet"`) to export MySQL/MariaDB `TINYINT(1)` flags or computed `0`/`1` expressions as typed Parquet booleans with strict value validation.
 
