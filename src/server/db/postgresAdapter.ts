@@ -17,6 +17,9 @@ import { logServer } from "../config";
 import { createRowExporter } from "../exporters";
 import type { ExportColumnMeta, RowExporter } from "../exporters/types";
 import {
+  assertDryRunSafeWriteSql,
+  assertExplainableSql,
+  assertReadOnlySql,
   assertSingleSqlStatement,
   estimateRowBytes,
   truncateCell,
@@ -541,10 +544,25 @@ export class PostgresAdapter implements DbAdapter {
     sql: string,
     signal?: AbortSignal
   ): Promise<QueryPreviewResult> {
-    return this.runQuery(`EXPLAIN ${sql}`, this.config.maxPreviewRows, signal);
+    assertExplainableSql(sql, "postgres");
+    // ANALYZE FALSE forces PostgreSQL itself to reject any injected ANALYZE option.
+    return this.runQueryInternal(
+      `EXPLAIN (ANALYZE FALSE) ${sql}`,
+      this.config.maxPreviewRows,
+      signal
+    );
   }
 
   public async runQuery(
+    sql: string,
+    maxRows: number,
+    signal?: AbortSignal
+  ): Promise<QueryPreviewResult> {
+    assertReadOnlySql(sql, "postgres");
+    return this.runQueryInternal(sql, maxRows, signal);
+  }
+
+  private async runQueryInternal(
     sql: string,
     maxRows: number,
     signal?: AbortSignal
@@ -670,6 +688,7 @@ export class PostgresAdapter implements DbAdapter {
     signal?: AbortSignal,
     options?: ExportQueryOptions
   ): Promise<ExportResult> {
+    assertReadOnlySql(sql, "postgres", { allowMeta: false });
     const client = await this.pool.connect();
     const release = this.makeGuardedRelease(client);
     const start = performance.now();
@@ -884,7 +903,10 @@ export class PostgresAdapter implements DbAdapter {
     dryRun: boolean,
     signal?: AbortSignal
   ): Promise<WriteResult> {
-    assertSingleSqlStatement(sql);
+    assertSingleSqlStatement(sql, "postgres");
+    if (dryRun) {
+      assertDryRunSafeWriteSql(sql, "postgres");
+    }
 
     const client = await this.pool.connect();
     const release = this.makeGuardedRelease(client);
@@ -895,12 +917,14 @@ export class PostgresAdapter implements DbAdapter {
     try {
       await client.query("BEGIN");
       await client.query(`SET LOCAL statement_timeout = ${this.config.queryTimeoutMs}`);
+      // Passing values: [] forces PostgreSQL's Extended Query Protocol, rejecting multi-statement strings at the wire level.
       const res = await this.withAbortHandler(
         client,
         signal,
         () =>
           client.query<unknown[]>({
             text: sql,
+            values: [],
             rowMode: "array",
           }),
         release
@@ -951,12 +975,13 @@ export class PostgresAdapter implements DbAdapter {
         await runWithBoundedRollback(
           () => client.query("ROLLBACK"),
           () => release(true),
-          () => release(false),
+          () => release(true),
           tainted,
           this.rollbackTimeoutMs
         );
       } else {
-        release(false);
+        // Destroy write-mode connections so session state (SET, TEMP TABLE, advisory locks) cannot poison read-only pool.
+        release(true);
       }
     }
   }

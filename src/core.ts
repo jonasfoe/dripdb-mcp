@@ -57,7 +57,10 @@ export {
   requestUserConfirmation,
 } from "./server/elicitation";
 export {
+  assertDryRunSafeWriteSql,
+  assertExplainableSql,
   assertExportTargetAvailable,
+  assertReadOnlySql,
   assertSingleSqlStatement,
   ConcurrencyLimiter,
   estimateRowBytes,

@@ -103,6 +103,7 @@
       "properties": {
         "dripdbMcp.queryTimeoutMs": {
           "type": "number",
+          "scope": "application",
           "default": 15000,
           "minimum": 1000,
           "maximum": 300000,
@@ -110,6 +111,7 @@
         },
         "dripdbMcp.exportTimeoutMs": {
           "type": "number",
+          "scope": "application",
           "default": 120000,
           "minimum": 1000,
           "maximum": 1800000,
@@ -117,6 +119,7 @@
         },
         "dripdbMcp.maxPreviewRows": {
           "type": "number",
+          "scope": "application",
           "default": 100,
           "minimum": 1,
           "maximum": 1000,
@@ -124,30 +127,35 @@
         },
         "dripdbMcp.maxPayloadBytes": {
           "type": "number",
+          "scope": "application",
           "default": 65536,
           "minimum": 4096,
           "description": "Maximum total UTF-8 byte budget for inline run_query responses."
         },
         "dripdbMcp.maxCellBytes": {
           "type": "number",
+          "scope": "application",
           "default": 4096,
           "minimum": 256,
           "description": "Maximum UTF-8 bytes per cell in inline run_query responses before truncation."
         },
         "dripdbMcp.maxExportRows": {
           "type": "number",
+          "scope": "application",
           "default": 1000000,
           "minimum": 0,
           "description": "Default maximum number of rows written by export_query (0 = unlimited; overridable per connection)."
         },
         "dripdbMcp.maxExportMb": {
           "type": "number",
+          "scope": "application",
           "default": 100,
           "minimum": 0,
           "description": "Default approximate raw data volume budget in megabytes (MB) for export_query across CSV, TSV, and Parquet (0 = unlimited; overridable per connection)."
         },
         "dripdbMcp.exportStageRamMb": {
           "type": "number",
+          "scope": "application",
           "default": 100,
           "minimum": 0,
           "maximum": 2048,
@@ -155,6 +163,7 @@
         },
         "dripdbMcp.maxConcurrentQueries": {
           "type": "number",
+          "scope": "application",
           "default": 2,
           "minimum": 1,
           "maximum": 8,
@@ -162,17 +171,20 @@
         },
         "dripdbMcp.maxQueriesPerMinute": {
           "type": "number",
+          "scope": "application",
           "default": 5,
           "minimum": 0,
           "description": "Default token-bucket rate limit (queries per minute) per exposed connection (0 = unlimited; overridable per connection)."
         },
         "dripdbMcp.exportDirectory": {
           "type": "string",
+          "scope": "application",
           "default": ".dripdb-exports",
           "description": "Dedicated drop-box directory where export_query writes flat CSV, TSV, and Parquet dumps (workspace root '.' and ancestor directories are disallowed and fall back to '.dripdb-exports')."
         },
         "dripdbMcp.dbSkillTable": {
           "type": "string",
+          "scope": "application",
           "default": "_dripdb_mcp_skill",
           "description": "Default table or view name queried on MCP server startup when 'Load DB skill on init' is enabled for a connection."
         }

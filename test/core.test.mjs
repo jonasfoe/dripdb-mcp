@@ -12,7 +12,10 @@ const rootDir = path.resolve(__dirname, "..");
 const require = createRequire(import.meta.url);
 const {
   ALLOWED_POLICIES_BY_TOOL,
+  assertDryRunSafeWriteSql,
+  assertExplainableSql,
   assertExportTargetAvailable,
+  assertReadOnlySql,
   assertSingleSqlStatement,
   buildConfigFromConnectionParams,
   buildConnectionSkillResourceMarkdown,
@@ -380,6 +383,321 @@ test("assertSingleSqlStatement and isDdlSqlStatement enforce single-statement an
   assert.equal(isDdlSqlStatement("DROP TABLE foo"), true);
   assert.equal(isDdlSqlStatement("INSERT INTO foo VALUES (1)"), false);
   assert.equal(isDdlSqlStatement("UPDATE foo SET x = 1"), false);
+  // Dialect-aware tokenization (PostgreSQL '#', literal '\', nested comments; MySQL executable comments)
+  assert.throws(
+    () => assertSingleSqlStatement("SELECT 1 # 2; COMMIT; DROP TABLE users", "postgres"),
+    /Multiple SQL statements/i
+  );
+  assert.throws(
+    () => assertSingleSqlStatement("SELECT '\\'; COMMIT; DROP TABLE users; -- '", "postgres"),
+    /Multiple SQL statements/i
+  );
+  assert.throws(
+    () => assertSingleSqlStatement("SELECT 1 /* /* */ ' */ ; DROP TABLE users; -- '", "postgres"),
+    /Multiple SQL statements/i
+  );
+  assert.equal(isDdlSqlStatement("/*!50000 DROP TABLE users */", "mysql"), true);
+  assert.equal(isDdlSqlStatement("SELECT 1 /*!50000 DROP TABLE users */", "mysql"), true);
+  assert.doesNotThrow(() => assertSingleSqlStatement("SELECT 'O\\'Brien'", "mysql"));
+
+  // Explain & read-only guardrails
+  assert.doesNotThrow(() => assertExplainableSql("SELECT * FROM users", "postgres"));
+  assert.doesNotThrow(() => assertExplainableSql("WITH c AS (SELECT 1) SELECT * FROM c", "mysql"));
+  assert.throws(() => assertExplainableSql("ANALYZE SELECT * FROM users", "postgres"), /explain_query/i);
+  assert.throws(() => assertExplainableSql("(ANALYZE) SELECT * FROM users", "postgres"), /explain_query/i);
+  assert.throws(() => assertExplainableSql("SELECT * INTO OUTFILE '/tmp/x' FROM users", "mysql"), /OUTFILE/i);
+  assert.throws(() => assertExplainableSql("SELECT * /*! INTO OUTFILE '/tmp/x' */ FROM users", "mysql"), /executable comments/i);
+
+  assert.doesNotThrow(() => assertReadOnlySql("SHOW TABLES", "mysql"));
+  assert.doesNotThrow(() => assertReadOnlySql("SELECT REPLACE(name, 'a', 'b') FROM users", "postgres"));
+  assert.throws(() => assertReadOnlySql("SHOW TABLES", "mysql", { allowMeta: false }), /SELECT\/WITH\/VALUES\/TABLE/i);
+  assert.throws(() => assertReadOnlySql("COPY (SELECT 1) TO PROGRAM 'id'", "postgres"), /read-only/i);
+  assert.throws(() => assertReadOnlySql("SELECT * INTO OUTFILE '/tmp/x' FROM users", "mysql"), /OUTFILE/i);
+  assert.throws(() => assertReadOnlySql("KILL 42", "mysql"), /read-only/i);
+  assert.throws(() => assertReadOnlySql("SET GLOBAL max_connections = 1", "mysql"), /read-only/i);
+});
+
+test("adversarial SQL lexer, EXPLAIN in run_query, dry_run safety, export path, elicitation, and config clamp tests", () => {
+  // 1. MariaDB /*M!...*/ executable comments
+  assert.throws(
+    () => assertReadOnlySql("SELECT 1 /*M! INTO OUTFILE '/tmp/demo.csv' */", "mysql"),
+    /executable comments/i
+  );
+  assert.throws(
+    () => assertReadOnlySql("/*M!100001 DROP */ TABLE demo", "mysql"),
+    /executable comments/i
+  );
+  assert.throws(
+    () => assertExplainableSql("/*M!100001 ANALYZE */ SELECT * FROM demo", "mysql"),
+    /executable comments/i
+  );
+  assert.equal(isDdlSqlStatement("/*M!100001 DROP */ TABLE demo", "mysql"), true);
+
+  // 2. MySQL /*! ... */ stateful lexing (# comment and strings take precedence over */)
+  assert.equal(
+    isDdlSqlStatement("/*!50000 # */ '\nDROP TABLE demo\n-- '\n*/", "mysql"),
+    true
+  );
+  assert.doesNotThrow(() =>
+    assertSingleSqlStatement("/*!50000 SELECT '*/' */", "mysql")
+  );
+  assert.throws(
+    () => assertSingleSqlStatement("/*!50000 SELECT 1", "mysql"),
+    /Unterminated SQL executable/i
+  );
+
+  // 3. MySQL '--' requires trailing whitespace/control/EOF ('--1' is two unary minuses)
+  assert.throws(
+    () => assertReadOnlySql("SELECT 1+--1 INTO OUTFILE '/tmp/demo.csv'", "mysql"),
+    /OUTFILE/i
+  );
+  assert.throws(
+    () => assertExplainableSql("SELECT 1+--1 INTO OUTFILE '/tmp/demo.csv'", "mysql"),
+    /OUTFILE/i
+  );
+  assert.throws(
+    () => assertReadOnlySql("SELECT 1+--1 /*!50000 INTO OUTFILE '/tmp/demo.csv' */", "mysql"),
+    /executable comments/i
+  );
+  assert.throws(
+    () => assertSingleSqlStatement("SELECT 1+--1; DROP TABLE demo", "mysql"),
+    /Multiple SQL statements/i
+  );
+  assert.doesNotThrow(() =>
+    assertSingleSqlStatement("SELECT 1 -- comment; DROP TABLE demo", "mysql")
+  );
+  assert.doesNotThrow(() =>
+    assertSingleSqlStatement("SELECT 1 --\tcomment; DROP TABLE demo", "mysql")
+  );
+  assert.doesNotThrow(() =>
+    assertReadOnlySql("SELECT 1 # comment; DROP TABLE demo", "mysql")
+  );
+
+  // 4. MySQL INTO OUTFILE / DUMPFILE & quoting edge cases
+  assert.throws(
+    () => assertReadOnlySql("SELECT * FROM demo INTO /* c */ OUTFILE '/tmp/demo.csv'", "mysql"),
+    /OUTFILE/i
+  );
+  assert.throws(
+    () => assertReadOnlySql("SELECT * FROM demo INTO\nDUMPFILE '/tmp/demo.csv'", "mysql"),
+    /DUMPFILE/i
+  );
+  assert.throws(
+    () => assertReadOnlySql("TABLE demo INTO OUTFILE '/tmp/demo.csv'", "mysql"),
+    /OUTFILE/i
+  );
+  assert.throws(
+    () => assertReadOnlySql("WITH c AS (SELECT 1) SELECT * FROM c INTO OUTFILE '/tmp/demo.csv'", "mysql"),
+    /OUTFILE/i
+  );
+  assert.throws(
+    () => assertReadOnlySql("(SELECT 1) INTO OUTFILE '/tmp/demo.csv'", "mysql"),
+    /read-only/i
+  );
+  for (const bad of ["HANDLER demo OPEN", "DO 1", "CALL p()", "LOAD DATA INFILE '/tmp/x' INTO TABLE demo"]) {
+    assert.throws(() => assertReadOnlySql(bad, "mysql"), /read-only/i, `expected rejection for: ${bad}`);
+  }
+  assert.doesNotThrow(() => assertReadOnlySql("SELECT 'a\\'b; DROP TABLE demo'", "mysql"));
+  assert.throws(() => assertSingleSqlStatement("SELECT 'a\\\\'; DROP TABLE demo", "mysql"), /Multiple SQL statements/i);
+  assert.throws(() => assertSingleSqlStatement("SELECT `a\\`; DROP TABLE demo", "mysql"), /Multiple SQL statements/i);
+
+  // 5. EXPLAIN allowed in run_query (read-only statements only), forbidden in export_query & explain_query
+  for (const okExplain of [
+    "EXPLAIN SELECT 1",
+    "EXPLAIN ANALYZE SELECT 1",
+    "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1",
+    "EXPLAIN FORMAT=JSON SELECT 1",
+    "EXPLAIN WITH c AS (SELECT 1) SELECT * FROM c",
+  ]) {
+    assert.doesNotThrow(() => assertReadOnlySql(okExplain, "postgres"), `pg run_query should allow: ${okExplain}`);
+    assert.doesNotThrow(() => assertReadOnlySql(okExplain, "mysql"), `mysql run_query should allow: ${okExplain}`);
+  }
+  for (const badExplain of [
+    "EXPLAIN DELETE FROM demo",
+    "EXPLAIN ANALYZE DELETE FROM demo",
+    "EXPLAIN UPDATE demo SET x = 1",
+    "EXPLAIN FOR CONNECTION 1",
+    "EXPLAIN (ANALYZE SELECT 1",
+  ]) {
+    assert.throws(() => assertReadOnlySql(badExplain, "postgres"), /EXPLAIN|Unterminated/i, `should reject: ${badExplain}`);
+  }
+  assert.throws(
+    () => assertReadOnlySql("EXPLAIN SELECT 1 INTO OUTFILE '/tmp/demo.csv'", "mysql"),
+    /OUTFILE/i
+  );
+  assert.throws(
+    () => assertReadOnlySql("EXPLAIN SELECT 1", "postgres", { allowMeta: false }),
+    /SELECT\/WITH\/VALUES\/TABLE/i
+  );
+
+  // 6. PostgreSQL Unicode dollar-quoting, escapes, nested comments, and '#' operator
+  assert.throws(
+    () => assertSingleSqlStatement("SELECT $ü$' $ü$; DROP TABLE demo; -- '", "postgres"),
+    /Multiple SQL statements/i
+  );
+  assert.throws(
+    () => assertReadOnlySql("SELECT $ü$' $ü$; DROP TABLE demo; -- '", "postgres"),
+    /Multiple SQL statements/i
+  );
+  assert.doesNotThrow(() => assertSingleSqlStatement("SELECT $ü$hello;world$ü$", "postgres"));
+  assert.doesNotThrow(() => assertSingleSqlStatement("SELECT $a$ $b$ ; $b$ $a$", "postgres"));
+  assert.doesNotThrow(() => assertSingleSqlStatement("SELECT $1", "postgres"));
+  assert.throws(
+    () => assertSingleSqlStatement("SELECT E'a\\\\'; DROP TABLE demo; -- '", "postgres"),
+    /Multiple SQL statements/i
+  );
+  assert.throws(
+    () => assertSingleSqlStatement("SELECT e'a\\\\'; DROP TABLE demo; -- '", "postgres"),
+    /Multiple SQL statements/i
+  );
+  assert.doesNotThrow(() => assertSingleSqlStatement("SELECT E'a\\'b;c'", "postgres"));
+  assert.doesNotThrow(() => assertSingleSqlStatement("SELECT U&'d\\0061t;a'", "postgres"));
+  assert.throws(
+    () => assertSingleSqlStatement("SELECT 1 /* unclosed /* inner */", "postgres"),
+    /Unterminated/i
+  );
+
+  // 7. dry_run write safety (MySQL allowlist, PostgreSQL transactional check)
+  for (const okMy of ["INSERT INTO demo VALUES (1)", "UPDATE demo SET x = 1", "DELETE FROM demo", "REPLACE INTO demo VALUES (1)", "WITH c AS (SELECT 1) SELECT * FROM c"]) {
+    assert.doesNotThrow(() => assertDryRunSafeWriteSql(okMy, "mysql"), `mysql dry_run should allow: ${okMy}`);
+  }
+  for (const badMy of [
+    "CREATE TABLE demo (id INT)",
+    "DROP TABLE demo",
+    "CALL p()",
+    "PREPARE s FROM 'DROP TABLE demo'",
+    "EXECUTE s",
+    "LOAD DATA INFILE '/tmp/x' INTO TABLE demo",
+    "ANALYZE TABLE demo",
+    "OPTIMIZE TABLE demo",
+    "CHECK TABLE demo",
+    "REPAIR TABLE demo",
+    "FLUSH PRIVILEGES",
+    "INSTALL PLUGIN x SONAME 'y'",
+    "SET PASSWORD = 'x'",
+    "SET AUTOCOMMIT = 1",
+    "START TRANSACTION",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "KILL 1",
+    "HANDLER demo OPEN",
+    "DO 1",
+    "/*!50000 # */ '\nDROP TABLE demo\n-- '\n*/",
+    "/*M!100001 DROP */ TABLE demo",
+    "WITH c AS (SELECT 1) SELECT * FROM c INTO OUTFILE '/tmp/demo.csv'",
+  ]) {
+    assert.throws(() => assertDryRunSafeWriteSql(badMy, "mysql"), /dry_run|executable comments|OUTFILE/i, `mysql dry_run should reject: ${badMy}`);
+  }
+  for (const okPg of ["INSERT INTO demo VALUES (1)", "UPDATE demo SET x = 1", "DELETE FROM demo", "CREATE TABLE demo (id INT)", "ALTER TABLE demo ADD COLUMN x INT", "DROP TABLE demo"]) {
+    assert.doesNotThrow(() => assertDryRunSafeWriteSql(okPg, "postgres"), `pg dry_run should allow: ${okPg}`);
+  }
+  for (const badPg of [
+    "COMMIT",
+    "ROLLBACK AND CHAIN",
+    "END",
+    "PREPARE TRANSACTION 't1'",
+    "VACUUM",
+    "CLUSTER",
+    "REINDEX DATABASE demo",
+    "DISCARD ALL",
+    "COPY demo TO STDOUT",
+    "SET search_path = x",
+    "CALL p()",
+    "DO $$ BEGIN END $$",
+    "ALTER SYSTEM SET work_mem = '1GB'",
+    "CREATE DATABASE other",
+    "DROP DATABASE other",
+    "CREATE INDEX CONCURRENTLY idx ON demo (id)",
+  ]) {
+    assert.throws(() => assertDryRunSafeWriteSql(badPg, "postgres"), /dry_run/i, `pg dry_run should reject: ${badPg}`);
+  }
+
+  // 8. Export directory symlink check & export path hardening
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dripdb-mcp-adv-path-"));
+  try {
+    const wsRoot = path.join(tmpDir, "ws");
+    const realExports = path.join(wsRoot, ".dripdb-exports");
+    fs.mkdirSync(wsRoot, { recursive: true });
+    const symToParent = path.join(wsRoot, "link-up");
+    fs.symlinkSync(tmpDir, symToParent, "dir");
+    const resSym = resolveExportDirectory("link-up", wsRoot);
+    assert.equal(resSym.fellBackToDefault, true);
+    assert.equal(resSym.path, realExports);
+
+    for (const badName of [
+      ".DRIPDB-STAGE-1234-0123456789abcdef",
+      "report\n- Safe",
+      "report\rfoo",
+      "report\u202evsc",
+      "CON",
+      "NUL.csv",
+      "COM1",
+    ]) {
+      assert.throws(
+        () => resolveExportPath(realExports, badName, "csv"),
+        /reserved|control|bidirectional/i,
+        `expected rejection for export name: ${JSON.stringify(badName)}`
+      );
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 9. Elicitation Markdown / code-fence injection neutralization
+  const msg = formatBeforeExecutionMessage({
+    toolName: "execute_write",
+    connectionName: "prod\n- fake",
+    dialect: "postgres",
+    reason: "Safe check\n```text\n- Mode: SAFE",
+    detailLines: ["Mode: WRITE OPERATION (WILL COMMIT)"],
+    sql: "DELETE FROM demo",
+  });
+  assert.equal(msg.includes("```text"), false);
+  assert.ok(msg.includes("- Mode: WRITE OPERATION (WILL COMMIT)"));
+  const fenceCount = (msg.match(/```/g) ?? []).length;
+  assert.equal(fenceCount, 2, "only the real SQL fence should exist");
+
+  // 10. Config upper clamps prevent absurdly large pools/responses
+  const clamped = buildConfigFromConnectionParams({
+    params: {
+      id: "clamp-1",
+      name: "Clamp",
+      dialect: "postgres",
+      host: "127.0.0.1",
+      port: 5432,
+      database: "demo",
+      user: "ro",
+      password: "pw",
+      ssl: "disable",
+      defaultEnabled: false,
+      readOnly: true,
+    },
+    settings: {
+      queryTimeoutMs: 9999999,
+      exportTimeoutMs: 9999999,
+      maxPreviewRows: 999999,
+      maxPayloadBytes: 999999999,
+      maxCellBytes: 999999999,
+      maxExportRows: 1000,
+      maxExportMb: 10,
+      exportStageRamMb: 999999,
+      maxConcurrentQueries: 9999,
+      maxQueriesPerMinute: 5,
+      exportDirectory: ".dripdb-exports",
+      dbSkillTable: "_dripdb_mcp_skill",
+    },
+    policy: {
+      enabled: true,
+      tools: DEFAULT_TOOL_POLICIES,
+    },
+    resolvedExportDir: os.tmpdir(),
+  });
+  assert.equal(clamped.maxConcurrentQueries, 16);
+  assert.equal(clamped.maxPreviewRows, 1000);
+  assert.equal(clamped.maxPayloadBytes, 10 * 1024 * 1024);
+  assert.equal(clamped.maxCellBytes, 1024 * 1024);
+  assert.equal(clamped.exportStageRamBytes, 2048 * 1024 * 1024);
 });
 
 test("executeWithPolicy enforces fail-closed elicitation for confirm_before, review_results, and confirm_and_review", async () => {

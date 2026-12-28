@@ -297,6 +297,10 @@ export function formatMarkdownTable(
   return lines.join("\n");
 }
 
+function sanitizeInlineMarkdown(text: string): string {
+  return text.replace(/[\r\n]+/g, " ").replace(/`/g, "'");
+}
+
 export function formatBeforeExecutionMessage(opts: {
   toolName: McpToolName;
   connectionName: string;
@@ -306,15 +310,17 @@ export function formatBeforeExecutionMessage(opts: {
   detailLines?: string[];
 }): string {
   const blocks: string[] = [
-    `Approve **\`${opts.toolName}\`** on **"${opts.connectionName}"** (\`${opts.dialect}\`)?`,
+    `Approve **\`${opts.toolName}\`** on **"${sanitizeInlineMarkdown(opts.connectionName)}"** (\`${opts.dialect}\`)?`,
   ];
   if (opts.reason?.trim()) {
-    blocks.push(`**Purpose:** ${truncateUtf8String(opts.reason.trim(), 280)}`);
+    blocks.push(
+      `**Purpose:** ${truncateUtf8String(sanitizeInlineMarkdown(opts.reason.trim()), 280)}`
+    );
   }
   if (opts.detailLines && opts.detailLines.length > 0) {
     blocks.push(
       opts.detailLines
-        .map((line) => `- ${truncateUtf8String(line, 240)}`)
+        .map((line) => `- ${truncateUtf8String(sanitizeInlineMarkdown(line), 240)}`)
         .join("\n")
     );
   }
@@ -335,15 +341,17 @@ export function formatResultReviewMessage(opts: {
   previewLines?: string[];
 }): string {
   const blocks: string[] = [
-    `Share **\`${opts.toolName}\`** results from **"${opts.connectionName}"** (\`${opts.dialect}\`) with the assistant?`,
+    `Share **\`${opts.toolName}\`** results from **"${sanitizeInlineMarkdown(opts.connectionName)}"** (\`${opts.dialect}\`) with the assistant?`,
   ];
   if (opts.reason?.trim()) {
-    blocks.push(`**Purpose:** ${truncateUtf8String(opts.reason.trim(), 240)}`);
+    blocks.push(
+      `**Purpose:** ${truncateUtf8String(sanitizeInlineMarkdown(opts.reason.trim()), 240)}`
+    );
   }
   if (opts.sql?.trim()) {
     blocks.push(formatSqlFence(opts.sql));
   }
-  blocks.push(`**Result:** ${truncateUtf8String(opts.summaryLine, 240)}`);
+  blocks.push(`**Result:** ${truncateUtf8String(sanitizeInlineMarkdown(opts.summaryLine), 240)}`);
 
   if (opts.previewTable) {
     blocks.push(formatMarkdownTable(opts.previewTable));

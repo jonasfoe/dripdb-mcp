@@ -16,9 +16,11 @@ import { logServer } from "../config";
 import { createRowExporter } from "../exporters";
 import type { ExportColumnMeta, RowExporter } from "../exporters/types";
 import {
+  assertDryRunSafeWriteSql,
+  assertExplainableSql,
+  assertReadOnlySql,
   assertSingleSqlStatement,
   estimateRowBytes,
-  isDdlSqlStatement,
   truncateCell,
 } from "../guardrails";
 import {
@@ -652,10 +654,20 @@ export class MysqlAdapter implements DbAdapter {
     sql: string,
     signal?: AbortSignal
   ): Promise<QueryPreviewResult> {
-    return this.runQuery(`EXPLAIN ${sql}`, this.config.maxPreviewRows, signal);
+    assertExplainableSql(sql, "mysql");
+    return this.runQueryInternal(`EXPLAIN ${sql}`, this.config.maxPreviewRows, signal);
   }
 
   public async runQuery(
+    sql: string,
+    maxRows: number,
+    signal?: AbortSignal
+  ): Promise<QueryPreviewResult> {
+    assertReadOnlySql(sql, "mysql");
+    return this.runQueryInternal(sql, maxRows, signal);
+  }
+
+  private async runQueryInternal(
     sql: string,
     maxRows: number,
     signal?: AbortSignal
@@ -761,6 +773,7 @@ export class MysqlAdapter implements DbAdapter {
     signal?: AbortSignal,
     options?: ExportQueryOptions
   ): Promise<ExportResult> {
+    assertReadOnlySql(sql, "mysql", { allowMeta: false });
     const conn = await this.pool.getConnection();
     const start = performance.now();
     let exporter: RowExporter | null = null;
@@ -969,11 +982,9 @@ export class MysqlAdapter implements DbAdapter {
     dryRun: boolean,
     signal?: AbortSignal
   ): Promise<WriteResult> {
-    assertSingleSqlStatement(sql);
-    if (dryRun && isDdlSqlStatement(sql)) {
-      throw new Error(
-        "MySQL/MariaDB DDL statements (CREATE/ALTER/DROP/TRUNCATE/GRANT/REVOKE) implicitly commit and cannot be safely dry-run."
-      );
+    assertSingleSqlStatement(sql, "mysql");
+    if (dryRun) {
+      assertDryRunSafeWriteSql(sql, "mysql");
     }
 
     const conn = await this.pool.getConnection();
@@ -1060,16 +1071,15 @@ export class MysqlAdapter implements DbAdapter {
             if (!txFinished) {
               await conn.query("ROLLBACK");
             }
-            await conn.query("SET SESSION transaction_read_only = 1");
           },
           () => this.destroyPoolConn(conn),
-          () => conn.release(),
+          () => this.destroyPoolConn(conn),
           tainted,
           this.rollbackTimeoutMs
         );
       } else {
-        await conn.query("SET SESSION transaction_read_only = 1").catch(() => {});
-        conn.release();
+        // Destroy write-mode connections so session state (USE, SET, TEMP TABLE, PREPARE, GET_LOCK, @vars) cannot poison read-only pool.
+        this.destroyPoolConn(conn);
       }
     }
   }

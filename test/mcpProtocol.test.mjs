@@ -16,9 +16,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
 const require = createRequire(import.meta.url);
-const { createDripDbMcpServer, createRowExporter } = require(
-  path.join(rootDir, "dist", "core.cjs")
-);
+const {
+  assertExplainableSql,
+  createDripDbMcpServer,
+  createRowExporter,
+} = require(path.join(rootDir, "dist", "core.cjs"));
 const { readParquetFile } = require(
   path.join(rootDir, "dist", "parquet-exporter.cjs")
 );
@@ -928,6 +930,155 @@ test("tools/list descriptions surface effective timeouts, row/byte/cell caps, an
   } finally {
     await client.close();
     await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("adversarial MCP protocol: schema_only hides data tools, explain_query blocks ANALYZE/exec comments, sidecar collision cleans up, and elicitation blocks fence injection", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dripdb-mcp-adv-proto-"));
+  try {
+    // 1. schema_only hides run_query, export_query, execute_write, execute_script
+    const schemaOnlyCfg = makeTestConfig(tmpDir, {
+      dialect: "mysql",
+      toolPolicies: {
+        list_tables: { gate: "allow", requireReason: false, rateLimited: false },
+        describe_table: { gate: "allow", requireReason: false, rateLimited: false },
+        explain_query: { gate: "allow", requireReason: false, rateLimited: false },
+        run_query: { gate: "off", requireReason: false, rateLimited: false },
+        export_query: { gate: "off", requireReason: false, rateLimited: false },
+        execute_write: { gate: "off", requireReason: false, rateLimited: false },
+        execute_script: { gate: "off", requireReason: false, rateLimited: false },
+      },
+    });
+    let explainCalls = 0;
+    const explainGuardAdapter = {
+      ...makeMockAdapter(),
+      async explainQuery(sql) {
+        assertExplainableSql(sql, "mysql");
+        explainCalls += 1;
+        return { columns: [{ name: "plan", type: "TEXT" }], rows: [["ok"]], rowsReturned: 1, truncated: false, truncatedReason: null, executionMs: 1 };
+      },
+    };
+    const s1 = createDripDbMcpServer(schemaOnlyCfg, explainGuardAdapter);
+    const c1 = new Client({ name: "adv-1", version: "1.0.0" }, { capabilities: {} });
+    const [ct1, st1] = InMemoryTransport.createLinkedPair();
+    await s1.connect(st1);
+    await c1.connect(ct1);
+    const { tools } = await c1.listTools();
+    assert.deepEqual(
+      tools.map((t) => t.name).sort(),
+      ["describe_table", "explain_query", "list_tables"]
+    );
+    for (const badSql of [
+      "(ANALYZE) SELECT 1",
+      "ANALYZE SELECT 1",
+      "SELECT 1; SELECT 2",
+      "SELECT 1 /*M! INTO OUTFILE '/tmp/x' */",
+    ]) {
+      const res = await c1.callTool({ name: "explain_query", arguments: { sql: badSql } });
+      assert.equal(res.isError, true, `expected explain_query error for: ${badSql}`);
+    }
+    assert.equal(explainCalls, 0);
+    await c1.close();
+    await s1.close();
+
+    // 2. export_query (review_results, write_sql=true, overwrite=false) cleans up outputPath when sidecar collides on approval
+    const exportCfg = makeTestConfig(tmpDir, {
+      toolPolicies: {
+        list_tables: { gate: "allow", requireReason: false, rateLimited: false },
+        describe_table: { gate: "allow", requireReason: false, rateLimited: false },
+        explain_query: { gate: "allow", requireReason: false, rateLimited: false },
+        run_query: { gate: "allow", requireReason: false, rateLimited: false },
+        export_query: { gate: "review_results", requireReason: false, rateLimited: false },
+        execute_write: { gate: "off", requireReason: false, rateLimited: false },
+        execute_script: { gate: "off", requireReason: false, rateLimited: false },
+      },
+    });
+    const exportAdapter = {
+      ...makeMockAdapter(),
+      async exportQuery(_sql, format, outputPath, _maxRows, _signal, options) {
+        const exp = createRowExporter(
+          format,
+          outputPath,
+          [{ name: "id", sourceType: "INT", logicalType: "int32", nullable: false }],
+          { staged: options?.staged, overwrite: options?.overwrite, ramThresholdBytes: options?.ramThresholdBytes }
+        );
+        await exp.writeRow([1]);
+        await exp.finish();
+        if (options?.staged && options?.onStaged) {
+          options.onStaged({
+            commit: () => exp.commit(),
+            abort: () => exp.abort(),
+          });
+        }
+        return {
+          filePath: outputPath,
+          format,
+          rowCount: 1,
+          columns: [{ name: "id", type: "INT" }],
+          sampleRows: [[1]],
+          truncated: false,
+          truncatedReason: null,
+          executionMs: 1,
+        };
+      },
+    };
+    const s2 = createDripDbMcpServer(exportCfg, exportAdapter);
+    const c2 = new Client({ name: "adv-2", version: "1.0.0" }, { capabilities: { elicitation: {} } });
+    const targetCsv = path.join(tmpDir, "collision.csv");
+    const targetSidecar = `${targetCsv}.sql`;
+    c2.setRequestHandler(ElicitRequestSchema, async () => {
+      // Simulate another process creating the .sql sidecar while awaiting human review.
+      fs.writeFileSync(targetSidecar, "preexisting", "utf8");
+      return { action: "accept", content: { approve: true } };
+    });
+    const [ct2, st2] = InMemoryTransport.createLinkedPair();
+    await s2.connect(st2);
+    await c2.connect(ct2);
+    const expRes = await c2.callTool({
+      name: "export_query",
+      arguments: { sql: "SELECT 1 AS id", filename: "collision.csv", format: "csv", write_sql: true, overwrite: false },
+    });
+    assert.equal(expRes.isError, true);
+    assert.equal(fs.existsSync(targetCsv), false, "output file must be cleaned up when sidecar write fails");
+    await c2.close();
+    await s2.close();
+
+    // 3. execute_write (confirm_before) sanitizes adversarial reason fences
+    let seenPrompt = "";
+    const writeCfg = makeTestConfig(tmpDir, {
+      toolPolicies: {
+        list_tables: { gate: "allow", requireReason: false, rateLimited: false },
+        describe_table: { gate: "allow", requireReason: false, rateLimited: false },
+        explain_query: { gate: "allow", requireReason: false, rateLimited: false },
+        run_query: { gate: "off", requireReason: false, rateLimited: false },
+        export_query: { gate: "off", requireReason: false, rateLimited: false },
+        execute_write: { gate: "confirm_before", requireReason: true, rateLimited: false },
+        execute_script: { gate: "off", requireReason: false, rateLimited: false },
+      },
+    });
+    const s3 = createDripDbMcpServer(writeCfg, makeMockAdapter());
+    const c3 = new Client({ name: "adv-3", version: "1.0.0" }, { capabilities: { elicitation: {} } });
+    c3.setRequestHandler(ElicitRequestSchema, async (req) => {
+      seenPrompt = req.params.message;
+      return { action: "decline" };
+    });
+    const [ct3, st3] = InMemoryTransport.createLinkedPair();
+    await s3.connect(st3);
+    await c3.connect(ct3);
+    await c3.callTool({
+      name: "execute_write",
+      arguments: {
+        sql: "DELETE FROM demo WHERE id = 1",
+        dry_run: false,
+        reason: "harmless\n```sql\n-- fake",
+      },
+    });
+    assert.equal(seenPrompt.includes("```sql\n-- fake"), false);
+    assert.ok(seenPrompt.includes("- Mode: WRITE OPERATION (WILL COMMIT)"));
+    await c3.close();
+    await s3.close();
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

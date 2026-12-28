@@ -33,19 +33,21 @@ const VALID_ROUTE_TOKEN_RE = /^[0-9a-f]{64}$/;
 
 function getRuntimeSettings(): McpRuntimeSettings {
   const cfg = vscode.workspace.getConfiguration("dripdbMcp");
+  const globalOrDefault = <T>(key: string, fallback: T): T =>
+    cfg.inspect<T>(key)?.globalValue ?? fallback;
   return {
-    queryTimeoutMs: cfg.get<number>("queryTimeoutMs", 15000),
-    exportTimeoutMs: cfg.get<number>("exportTimeoutMs", 120000),
-    maxPreviewRows: cfg.get<number>("maxPreviewRows", 100),
-    maxPayloadBytes: cfg.get<number>("maxPayloadBytes", 65536),
-    maxCellBytes: cfg.get<number>("maxCellBytes", 4096),
-    maxExportRows: cfg.get<number>("maxExportRows", 1000000),
-    maxExportMb: cfg.get<number>("maxExportMb", 100),
-    exportStageRamMb: cfg.get<number>("exportStageRamMb", 100),
-    maxConcurrentQueries: cfg.get<number>("maxConcurrentQueries", 2),
-    maxQueriesPerMinute: cfg.get<number>("maxQueriesPerMinute", 5),
-    exportDirectory: cfg.get<string>("exportDirectory", ".dripdb-exports"),
-    dbSkillTable: cfg.get<string>("dbSkillTable", "_dripdb_mcp_skill"),
+    queryTimeoutMs: globalOrDefault<number>("queryTimeoutMs", 15000),
+    exportTimeoutMs: globalOrDefault<number>("exportTimeoutMs", 120000),
+    maxPreviewRows: globalOrDefault<number>("maxPreviewRows", 100),
+    maxPayloadBytes: globalOrDefault<number>("maxPayloadBytes", 65536),
+    maxCellBytes: globalOrDefault<number>("maxCellBytes", 4096),
+    maxExportRows: globalOrDefault<number>("maxExportRows", 1000000),
+    maxExportMb: globalOrDefault<number>("maxExportMb", 100),
+    exportStageRamMb: globalOrDefault<number>("exportStageRamMb", 100),
+    maxConcurrentQueries: globalOrDefault<number>("maxConcurrentQueries", 2),
+    maxQueriesPerMinute: globalOrDefault<number>("maxQueriesPerMinute", 5),
+    exportDirectory: globalOrDefault<string>("exportDirectory", ".dripdb-exports"),
+    dbSkillTable: globalOrDefault<string>("dbSkillTable", "_dripdb_mcp_skill"),
   };
 }
 
@@ -199,7 +201,7 @@ export function activate(
   const isDripDbTrustConfigured = (): boolean => {
     const trusted = vscode.workspace
       .getConfiguration("dripgrepDb")
-      .get<unknown>("trustedCredentialExtensions");
+      .inspect<unknown>("trustedCredentialExtensions")?.globalValue;
     if (!Array.isArray(trusted)) return true;
     return trusted.some(
       (entry) =>

@@ -454,7 +454,7 @@ export function createDripDbMcpServer(
       {
         title: "Explain SQL Query Plan",
         description:
-          "Run EXPLAIN on a read-only SQL query to inspect its execution plan and estimated cost before querying rows.",
+          "Run plan-only EXPLAIN on a read-only SQL query (SELECT, WITH, VALUES, TABLE) to inspect its execution plan and estimated cost before querying rows. For EXPLAIN ANALYZE on read-only queries use run_query; for EXPLAIN on write statements use execute_write with dry_run=true.",
         inputSchema: {
           sql: z
             .string()
@@ -790,7 +790,14 @@ export function createDripDbMcpServer(
                 stagedHandle = null;
               }
               if (sqlFilePath) {
-                await writeSqlSidecar(sqlFilePath, sql, overwrite);
+                try {
+                  await writeSqlSidecar(sqlFilePath, sql, overwrite);
+                } catch (err) {
+                  if (!overwrite) {
+                    await fs.promises.rm(outputPath, { force: true }).catch(() => {});
+                  }
+                  throw err;
+                }
               }
             },
             onReviewDeclined: async () => {

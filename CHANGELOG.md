@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Dialect-aware SQL guardrails & wire-protocol enforcement:** Made single-statement and DDL tokenization dialect-aware (PostgreSQL `#` operator, literal `\`, nested block comments, `E'...'`, Unicode `$tag$`; MySQL `--` whitespace rule, `\'` escapes, and stateful `/*! ... */` / MariaDB `/*M! ... */` executable-comment lexing), forced PostgreSQL Extended Query Protocol (`values: []`) in `execute_write`, added `assertDryRunSafeWriteSql` (strict MySQL DML allowlist and PG non-transactional checks), and destroyed write-mode connections after `execute_write` so session state cannot poison read-only pools.
+- **Blocked `EXPLAIN ANALYZE` & side-effect read-only statements:** Added `assertExplainableSql` (with `EXPLAIN (ANALYZE FALSE)` on PostgreSQL) on `explain_query` (strictly plan-only) and `assertReadOnlySql` defense-in-depth on `run_query` (now permitting read-only `EXPLAIN [ANALYZE] SELECT/WITH/VALUES/TABLE`) and `export_query` to block `COPY ... TO PROGRAM`, `INTO OUTFILE`/`DUMPFILE`, `KILL`, `FLUSH`, `SET`, and executable comments.
+- **Application-scoped settings, export/elicitation hardening & fail-closed TLS:** Scoped all 12 runtime/security settings to `application` (reading `globalValue` only, matching DripDB trust checks), canonicalized symlinks in `resolveExportDirectory`, blocked control/BiDi/Windows-device/case-insensitive staging names in `resolveExportPath`, sanitized Markdown/code fences in elicitation prompts, added upper clamps in `buildConfigFromConnectionParams`, cleaned up data files on review-approved `.sql` sidecar failure, and rejected unrecognized `ssl` mode values.
+
 ## [0.1.1] - 2026-12-23
 
 ### Added

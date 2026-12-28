@@ -487,3 +487,8 @@ test("MysqlAdapter and PostgresAdapter enforce pinned server certificates pre-au
     await mySrv.close();
   }
 });
+
+test("TLS builders fail closed on unrecognized ssl modes", () => {
+  assert.throws(() => buildMysqlTlsOptions("unknown"), /Unsupported TLS mode/i);
+  assert.throws(() => buildPostgresTlsConfig(undefined), /Unsupported TLS mode/i);
+});

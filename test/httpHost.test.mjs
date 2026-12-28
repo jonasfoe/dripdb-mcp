@@ -633,3 +633,93 @@ test("DripDbMcpHttpHost rebinds preferredPort, preserves persisted Bearer token,
   assert.notEqual(start3.port, start2.port);
   assert.equal(start3.fallbackReason, "EADDRINUSE");
 });
+
+test("DripDbMcpHttpHost rejects adversarial Host, Origin, HTTP methods, and oversized bodies", async () => {
+  const hosts = [];
+  const host = new DripDbMcpHttpHost({
+    createAdapter: () => ({ async close() {} }),
+    maxRequestBodyBytes: 4096,
+  });
+  hosts.push(host);
+  try {
+    const { port } = await host.start();
+    const connId = "adv-conn";
+    const cfg = buildConfigFromConnectionParams({
+      params: {
+        id: connId,
+        name: "Adv",
+        dialect: "postgres",
+        host: "127.0.0.1",
+        port: 5432,
+        database: "demo",
+        user: "ro",
+        password: "pw",
+        ssl: "disable",
+        defaultEnabled: false,
+        readOnly: true,
+      },
+      settings: {
+        queryTimeoutMs: 5000,
+        exportTimeoutMs: 5000,
+        maxPreviewRows: 10,
+        maxPayloadBytes: 65536,
+        maxCellBytes: 4096,
+        maxExportRows: 100,
+        maxExportMb: 10,
+        exportStageRamMb: 10,
+        maxConcurrentQueries: 1,
+        maxQueriesPerMinute: 10,
+        exportDirectory: os.tmpdir(),
+        dbSkillTable: "_dripdb_mcp_skill",
+      },
+      policy: { enabled: true, tools: DEFAULT_TOOL_POLICIES },
+      resolvedExportDir: os.tmpdir(),
+    });
+    const route = host.registerConnection(connId, async () => cfg);
+    const authHeaders = { Authorization: `Bearer ${route.token}` };
+
+    const evilHost = await rawHttpRequest({
+      port,
+      path: `/mcp/${connId}`,
+      headers: { ...authHeaders, Host: `127.0.0.1.evil.com:${port}` },
+    });
+    assert.equal(evilHost.statusCode, 403);
+
+    const nullOrigin = await rawHttpRequest({
+      port,
+      path: `/mcp/${connId}`,
+      headers: { ...authHeaders, Origin: "null" },
+    });
+    assert.equal(nullOrigin.statusCode, 403);
+
+    const emptyOrigin = await rawHttpRequest({
+      port,
+      path: `/mcp/${connId}`,
+      headers: { ...authHeaders, Origin: "" },
+    });
+    assert.equal(emptyOrigin.statusCode, 403);
+
+    for (const method of ["PUT", "OPTIONS"]) {
+      const badMethod = await rawHttpRequest({
+        port,
+        path: `/mcp/${connId}`,
+        method,
+        headers: authHeaders,
+      });
+      assert.equal(badMethod.statusCode, 405, `expected 405 for ${method}`);
+    }
+
+    const hugeBody = await rawHttpRequest({
+      port,
+      path: `/mcp/${connId}`,
+      headers: {
+        ...authHeaders,
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ pad: "x".repeat(8192) }),
+    });
+    assert.equal(hugeBody.statusCode, 413);
+  } finally {
+    await Promise.all(hosts.map((h) => h.close().catch(() => {})));
+  }
+});

@@ -154,16 +154,15 @@ export function buildConfigFromConnectionParams(opts: {
         1000
       )
     ),
-    maxPreviewRows: clampInt(settings.maxPreviewRows, 100, 1),
-    maxPayloadBytes: clampInt(settings.maxPayloadBytes, 65536, 4096),
-    maxCellBytes: clampInt(settings.maxCellBytes, 4096, 256),
+    maxPreviewRows: Math.min(1000, clampInt(settings.maxPreviewRows, 100, 1)),
+    maxPayloadBytes: Math.min(10 * 1024 * 1024, clampInt(settings.maxPayloadBytes, 65536, 4096)),
+    maxCellBytes: Math.min(1024 * 1024, clampInt(settings.maxCellBytes, 4096, 256)),
     maxExportRows: clampInt(limits?.maxExportRows ?? settings.maxExportRows, 1000000, 0),
     maxExportBytes: maxExportMb > 0 ? maxExportMb * 1024 * 1024 : 0,
     exportStageRamBytes: exportStageRamMb * 1024 * 1024,
-    maxConcurrentQueries: clampInt(
-      limits?.maxConcurrentQueries ?? settings.maxConcurrentQueries,
-      2,
-      1
+    maxConcurrentQueries: Math.min(
+      16,
+      clampInt(limits?.maxConcurrentQueries ?? settings.maxConcurrentQueries, 2, 1)
     ),
     maxQueriesPerMinute: clampInt(
       limits?.maxQueriesPerMinute ?? settings.maxQueriesPerMinute,

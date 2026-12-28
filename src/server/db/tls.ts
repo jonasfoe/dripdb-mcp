@@ -203,11 +203,13 @@ export function buildMysqlTlsOptions(
     PINNED_MYSQL_SSL_CONFIGS.set(pinnedOptions, normalized);
     return pinnedOptions;
   }
-  // Legacy "skip-verify" backwards compatibility
-  return {
-    rejectUnauthorized: false,
-    minVersion: "TLSv1.2",
-  };
+  if (ssl === "skip-verify") {
+    return {
+      rejectUnauthorized: false,
+      minVersion: "TLSv1.2",
+    };
+  }
+  throw new Error(`Unsupported TLS mode: ${String(ssl)}`);
 }
 
 /**
@@ -488,11 +490,13 @@ export function buildPostgresTlsConfig(
       stream: () => new PinnedPostgresTlsStream(normalized),
     };
   }
-  // Legacy "skip-verify" backwards compatibility
-  return {
-    ssl: {
-      rejectUnauthorized: false,
-      minVersion: "TLSv1.2",
-    },
-  };
+  if (ssl === "skip-verify") {
+    return {
+      ssl: {
+        rejectUnauthorized: false,
+        minVersion: "TLSv1.2",
+      },
+    };
+  }
+  throw new Error(`Unsupported TLS mode: ${String(ssl)}`);
 }
