@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-29
+
 ### Security
 - **Dialect-aware SQL guardrails & wire-protocol enforcement:** Made single-statement and DDL tokenization dialect-aware (PostgreSQL `#` operator, literal `\`, nested block comments, `E'...'`, Unicode `$tag$`; MySQL `--` whitespace rule, `\'` escapes, and stateful `/*! ... */` / MariaDB `/*M! ... */` executable-comment lexing), forced PostgreSQL Extended Query Protocol (`values: []`) in `execute_write`, added `assertDryRunSafeWriteSql` (strict MySQL DML allowlist and PG non-transactional checks), and destroyed write-mode connections after `execute_write` so session state cannot poison read-only pools.
 - **Blocked `EXPLAIN ANALYZE` & side-effect read-only statements:** Added `assertExplainableSql` (with `EXPLAIN (ANALYZE FALSE)` on PostgreSQL) on `explain_query` (strictly plan-only) and `assertReadOnlySql` defense-in-depth on `run_query` (now permitting read-only `EXPLAIN [ANALYZE] SELECT/WITH/VALUES/TABLE`) and `export_query` to block `COPY ... TO PROGRAM`, `INTO OUTFILE`/`DUMPFILE`, `KILL`, `FLUSH`, `SET`, and executable comments.
