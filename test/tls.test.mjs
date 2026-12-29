@@ -22,6 +22,7 @@ const {
   DEFAULT_TOOL_POLICIES,
   MysqlAdapter,
   normalizeCertFingerprint256,
+  PinnedPostgresTlsStream,
   PostgresAdapter,
 } = require(path.join(rootDir, "dist", "core.cjs"));
 
@@ -491,4 +492,69 @@ test("MysqlAdapter and PostgresAdapter enforce pinned server certificates pre-au
 test("TLS builders fail closed on unrecognized ssl modes", () => {
   assert.throws(() => buildMysqlTlsOptions("unknown"), /Unsupported TLS mode/i);
   assert.throws(() => buildPostgresTlsConfig(undefined), /Unsupported TLS mode/i);
+});
+
+test("PinnedPostgresTlsStream fails promptly on handshake EOF and guards mid-handshake destroy", async () => {
+  const fakePin = "00".repeat(32);
+
+  // 1. Server replies 'S' then immediately closes socket before completing TLS handshake
+  const eofSrv = net.createServer((socket) => {
+    socket.once("data", () => {
+      socket.write("S");
+      socket.end();
+    });
+  });
+  await new Promise((resolve) => eofSrv.listen(0, "127.0.0.1", resolve));
+  const eofPort = eofSrv.address().port;
+
+  try {
+    const stream = new PinnedPostgresTlsStream(fakePin);
+    const err = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timed out waiting for handshake EOF error")), 2000);
+      stream.once("error", (e) => {
+        clearTimeout(timer);
+        resolve(e);
+      });
+      stream.once("connect", () => {
+        clearTimeout(timer);
+        reject(new Error("should not emit connect on handshake EOF"));
+      });
+      stream.connect(eofPort, "127.0.0.1");
+    });
+    assert.match(
+      String(err.message),
+      /closed before handshake completed|disconnected before secure TLS connection/i
+    );
+  } finally {
+    await new Promise((resolve) => eofSrv.close(resolve));
+  }
+
+  // 2. Caller destroys stream right after 'S' arrives -> never emits connect
+  let serverSocket;
+  const hangSrv = net.createServer((socket) => {
+    serverSocket = socket;
+    socket.once("data", () => {
+      socket.write("S");
+      // Intentionally stall handshake
+    });
+  });
+  await new Promise((resolve) => hangSrv.listen(0, "127.0.0.1", resolve));
+  const hangPort = hangSrv.address().port;
+
+  try {
+    const stream = new PinnedPostgresTlsStream(fakePin);
+    let connected = false;
+    stream.once("connect", () => {
+      connected = true;
+    });
+    stream.connect(hangPort, "127.0.0.1");
+    await new Promise((r) => setTimeout(r, 30));
+    stream.destroy();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(connected, false);
+    assert.equal(stream.destroyed, true);
+  } finally {
+    serverSocket?.destroy();
+    await new Promise((resolve) => hangSrv.close(resolve));
+  }
 });

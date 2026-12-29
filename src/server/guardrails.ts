@@ -1,6 +1,9 @@
 import * as fs from "fs";
 import * as path from "path";
 import type { ExportFormat } from "../types";
+import { tokenizeSql, type SqlDialect, type SqlToken } from "./sqlTokenizer";
+
+export type { SqlDialect };
 
 export class TokenBucketRateLimiter {
   private tokens: number;
@@ -370,229 +373,6 @@ export function truncateUtf8String(text: string, maxBytes: number): string {
   return `${out}${suffix}`;
 }
 
-export type SqlDialect = "mysql" | "postgres";
-
-interface SqlToken {
-  kind: "word" | "semi" | "paren" | "other";
-  value?: string;
-}
-
-interface TokenizeResult {
-  tokens: SqlToken[];
-  hasExecutableComment: boolean;
-}
-
-function tokenizeSql(
-  sql: string,
-  dialect: SqlDialect = "postgres"
-): TokenizeResult {
-  const tokens: SqlToken[] = [];
-  let hasExecutableComment = false;
-  let execCommentDepth = 0;
-  const len = sql.length;
-  let i = 0;
-
-  while (i < len) {
-    const ch = sql[i];
-    if (/\s/.test(ch)) {
-      i += 1;
-      continue;
-    }
-
-    // Close MySQL/MariaDB executable comment when encountered outside strings/line comments.
-    if (execCommentDepth > 0 && ch === "*" && sql[i + 1] === "/") {
-      execCommentDepth -= 1;
-      i += 2;
-      continue;
-    }
-
-    // Line comments:
-    // - PostgreSQL: '--' always starts a comment.
-    // - MySQL/MariaDB: '--' starts a comment only when followed by whitespace/control/EOF
-    //   ('--1' is two unary minuses, NOT a comment!), and '#' always starts a comment.
-    const isDashComment =
-      ch === "-" &&
-      sql[i + 1] === "-" &&
-      (dialect === "postgres" ||
-        i + 2 >= len ||
-        /[\s\x00-\x1f]/.test(sql[i + 2]));
-    const isHashComment = dialect === "mysql" && ch === "#";
-    if (isDashComment || isHashComment) {
-      i += isHashComment ? 1 : 2;
-      while (i < len && sql[i] !== "\n" && sql[i] !== "\r") {
-        i += 1;
-      }
-      continue;
-    }
-
-    // Block comment: /* ... */
-    if (ch === "/" && sql[i + 1] === "*") {
-      // MySQL (/*!...*/) and MariaDB (/*M!...*/ / /*m!...*/) executable comments
-      // enter normal SQL lexing where '#', '-- ', and strings take precedence over '*/'.
-      if (dialect === "mysql") {
-        const isMysqlExec = sql[i + 2] === "!";
-        const isMariaExec =
-          (sql[i + 2] === "M" || sql[i + 2] === "m") && sql[i + 3] === "!";
-        if (isMysqlExec || isMariaExec) {
-          hasExecutableComment = true;
-          execCommentDepth += 1;
-          i += isMariaExec ? 4 : 3;
-          while (i < len && /[0-9]/.test(sql[i])) {
-            i += 1;
-          }
-          continue;
-        }
-      }
-
-      if (dialect === "postgres") {
-        // PostgreSQL supports nested /* /* */ */ block comments.
-        i += 2;
-        let depth = 1;
-        while (i < len && depth > 0) {
-          if (sql[i] === "/" && sql[i + 1] === "*") {
-            depth += 1;
-            i += 2;
-          } else if (sql[i] === "*" && sql[i + 1] === "/") {
-            depth -= 1;
-            i += 2;
-          } else {
-            i += 1;
-          }
-        }
-        if (depth !== 0) {
-          throw new Error("Unterminated SQL block comment.");
-        }
-      } else {
-        i += 2;
-        let closed = false;
-        while (i < len) {
-          if (sql[i] === "*" && sql[i + 1] === "/") {
-            i += 2;
-            closed = true;
-            break;
-          }
-          i += 1;
-        }
-        if (!closed) {
-          throw new Error("Unterminated SQL block comment.");
-        }
-      }
-      continue;
-    }
-
-    // PostgreSQL escape string literals: E'...' / e'...'
-    if (
-      dialect === "postgres" &&
-      (ch === "E" || ch === "e") &&
-      sql[i + 1] === "'" &&
-      (i === 0 || !/[A-Za-z0-9_$]/.test(sql[i - 1]))
-    ) {
-      i += 2;
-      let closed = false;
-      while (i < len) {
-        if (sql[i] === "\\" && i + 1 < len) {
-          i += 2;
-          continue;
-        }
-        if (sql[i] === "'") {
-          if (sql[i + 1] === "'") {
-            i += 2;
-          } else {
-            i += 1;
-            closed = true;
-            break;
-          }
-        } else {
-          i += 1;
-        }
-      }
-      if (!closed) {
-        throw new Error("Unterminated SQL E' literal.");
-      }
-      tokens.push({ kind: "other" });
-      continue;
-    }
-
-    // PostgreSQL dollar-quoted string: $tag$...$tag$ (supports Unicode identifier tags per scan.l)
-    if (dialect === "postgres" && ch === "$") {
-      const tagMatch = /^\$(?:[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF]*)?\$/.exec(
-        sql.slice(i)
-      );
-      if (tagMatch) {
-        const tag = tagMatch[0];
-        const endIdx = sql.indexOf(tag, i + tag.length);
-        if (endIdx < 0) {
-          throw new Error(`Unterminated PostgreSQL dollar-quoted string (${tag}).`);
-        }
-        i = endIdx + tag.length;
-        tokens.push({ kind: "other" });
-        continue;
-      }
-    }
-
-    // Quoted strings / identifiers: '...', "...", `...`
-    if (ch === "'" || ch === '"' || (dialect === "mysql" && ch === "`")) {
-      const quote = ch;
-      const allowBackslash = dialect === "mysql" && quote !== "`";
-      i += 1;
-      let closed = false;
-      while (i < len) {
-        if (allowBackslash && sql[i] === "\\" && i + 1 < len) {
-          i += 2;
-          continue;
-        }
-        if (sql[i] === quote) {
-          if (sql[i + 1] === quote) {
-            i += 2;
-          } else {
-            i += 1;
-            closed = true;
-            break;
-          }
-        } else {
-          i += 1;
-        }
-      }
-      if (!closed) {
-        throw new Error(`Unterminated SQL ${quote} literal.`);
-      }
-      tokens.push({ kind: "other" });
-      continue;
-    }
-
-    if (ch === ";") {
-      tokens.push({ kind: "semi" });
-      i += 1;
-      continue;
-    }
-
-    if (ch === "(" || ch === ")") {
-      tokens.push({ kind: "paren", value: ch });
-      i += 1;
-      continue;
-    }
-
-    if (/[A-Za-z_]/.test(ch)) {
-      let end = i + 1;
-      while (end < len && /[A-Za-z0-9_$]/.test(sql[end])) {
-        end += 1;
-      }
-      tokens.push({ kind: "word", value: sql.slice(i, end).toUpperCase() });
-      i = end;
-      continue;
-    }
-
-    i += 1;
-    tokens.push({ kind: "other" });
-  }
-
-  if (execCommentDepth > 0) {
-    throw new Error("Unterminated SQL executable block comment.");
-  }
-
-  return { tokens, hasExecutableComment };
-}
-
 function assertSingleStatementTokens(tokens: SqlToken[]): SqlToken[] {
   if (tokens.length === 0) {
     throw new Error("SQL statement must not be empty.");
@@ -635,11 +415,13 @@ const EXPLAINABLE_KEYWORDS = new Set(["SELECT", "WITH", "VALUES", "TABLE"]);
 
 function assertNoMysqlFileOutput(tokens: SqlToken[]): void {
   for (let i = 0; i < tokens.length - 1; i++) {
+    const cur = tokens[i];
+    const next = tokens[i + 1];
     if (
-      tokens[i].kind === "word" &&
-      tokens[i].value === "INTO" &&
-      tokens[i + 1].kind === "word" &&
-      (tokens[i + 1].value === "OUTFILE" || tokens[i + 1].value === "DUMPFILE")
+      cur.kind === "word" &&
+      cur.value === "INTO" &&
+      next.kind === "word" &&
+      (next.value === "OUTFILE" || next.value === "DUMPFILE")
     ) {
       throw new Error(
         "SELECT ... INTO OUTFILE / DUMPFILE is not permitted in read-only queries."
@@ -670,13 +452,15 @@ export function assertReadOnlySql(
   if (allowMeta && first?.kind === "word" && first.value === "EXPLAIN") {
     let idx = 1;
     // Skip optional PostgreSQL parenthesized option list: EXPLAIN (...)
-    if (effective[idx]?.kind === "paren" && effective[idx]?.value === "(") {
+    const maybeOptParen = effective[idx];
+    if (maybeOptParen?.kind === "paren" && maybeOptParen.value === "(") {
       let depth = 1;
       idx += 1;
       while (idx < effective.length && depth > 0) {
-        if (effective[idx].kind === "paren" && effective[idx].value === "(") {
+        const cur = effective[idx];
+        if (cur.kind === "paren" && cur.value === "(") {
           depth += 1;
-        } else if (effective[idx].kind === "paren" && effective[idx].value === ")") {
+        } else if (cur.kind === "paren" && cur.value === ")") {
           depth -= 1;
         }
         idx += 1;
