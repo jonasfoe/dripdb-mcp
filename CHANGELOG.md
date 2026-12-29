@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **PostgreSQL `DATE`/`TIMESTAMP` precision & TZ offsets:** Preserved raw PostgreSQL `DATE`, `TIMESTAMP`, and `TIMESTAMPTZ` text via identity OID parsers (preventing UTC+ day shifts and sub-millisecond truncation) and parsed `±HH` and `±HH:MM:SS` timezone offsets.
 - **Export timeout/abort cleanup:** Destroyed active database streams and aborted exporters in the outer `catch` path on `export_query` timeouts or cancellations.
 - **Non-clobbering disk-spilled staging & worker `.enc` cleanup:** Opened staged `.enc` files with `O_NOFOLLOW`, published non-overwrite disk-spilled exports via `link()` + `unlink()` (refusing to clobber existing targets), and cleaned up staged `.enc` files from the main thread after terminating aborted Parquet workers.
+- **Configuration panel draft preservation:** Preserved unsaved per-connection limit and DB skill-table edits across **Test Connection**, **Test Pull**, and **Preview Guidance** refreshes in the Configuration panel.
 
 ## [0.1.2] - 2026-12-29
 

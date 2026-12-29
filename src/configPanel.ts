@@ -493,6 +493,8 @@ function renderHtml(nonce: string): string {
       const skillPullResults = new Map();
       const guidancePreviews = new Map();
       const draftNotes = new Map();
+      const draftLimits = new Map();
+      const draftSkillTable = new Map();
       const openDetails = new Set();
       const utf8Encoder = new TextEncoder();
       const NOTES_MAX_BYTES = ${CUSTOM_NOTES_MAX_BYTES};
@@ -888,7 +890,27 @@ function renderHtml(nonce: string): string {
           );
           const limitsGrid = el("div", "limits-grid");
 
-          const makeNumInput = (labelText, value, placeholder, min, max, tooltip) => {
+          const setLimitDraft = (fieldKey, rawVal, savedVal) => {
+            const savedStr =
+              savedVal === undefined || savedVal === null ? "" : String(savedVal);
+            let entry = draftLimits.get(conn.id);
+            if (rawVal === savedStr) {
+              if (entry) {
+                delete entry[fieldKey];
+                if (Object.keys(entry).length === 0) {
+                  draftLimits.delete(conn.id);
+                }
+              }
+            } else {
+              if (!entry) {
+                entry = {};
+                draftLimits.set(conn.id, entry);
+              }
+              entry[fieldKey] = rawVal;
+            }
+          };
+
+          const makeNumInput = (fieldKey, labelText, value, placeholder, min, max, tooltip) => {
             const wrap = el("label", "limit-field");
             if (tooltip) wrap.title = tooltip;
             wrap.appendChild(el("span", null, labelText));
@@ -898,14 +920,21 @@ function renderHtml(nonce: string): string {
             if (max !== undefined) input.max = String(max);
             input.placeholder = String(placeholder);
             if (tooltip) input.title = tooltip;
-            if (value !== undefined && value !== null) {
+            const entry = draftLimits.get(conn.id);
+            if (entry && Object.prototype.hasOwnProperty.call(entry, fieldKey)) {
+              input.value = entry[fieldKey];
+            } else if (value !== undefined && value !== null) {
               input.value = String(value);
             }
+            input.addEventListener("input", () => {
+              setLimitDraft(fieldKey, input.value, value);
+            });
             wrap.appendChild(input);
             return { wrap, input };
           };
 
           const rateField = makeNumInput(
+            "maxQueriesPerMinute",
             "Rate limit (req/min)",
             lim.maxQueriesPerMinute,
             state.settings.maxQueriesPerMinute === 0
@@ -916,6 +945,7 @@ function renderHtml(nonce: string): string {
             "Queries per minute allowed for rate-limited tools on this connection (0 = unlimited)."
           );
           const concField = makeNumInput(
+            "maxConcurrentQueries",
             "Max concurrent",
             lim.maxConcurrentQueries,
             state.settings.maxConcurrentQueries,
@@ -924,6 +954,7 @@ function renderHtml(nonce: string): string {
             "Maximum simultaneous database queries running on this connection (1-8)."
           );
           const timeoutField = makeNumInput(
+            "queryTimeoutMs",
             "Query timeout (ms)",
             lim.queryTimeoutMs,
             state.settings.queryTimeoutMs,
@@ -932,6 +963,7 @@ function renderHtml(nonce: string): string {
             "Execution timeout in milliseconds for non-export queries (1000-300000)."
           );
           const exportTimeoutField = makeNumInput(
+            "exportTimeoutMs",
             "Export timeout (ms)",
             lim.exportTimeoutMs,
             state.settings.exportTimeoutMs,
@@ -940,6 +972,7 @@ function renderHtml(nonce: string): string {
             "Execution timeout in milliseconds for export_query (1000-1800000)."
           );
           const exportRowsField = makeNumInput(
+            "maxExportRows",
             "Max export rows",
             lim.maxExportRows,
             state.settings.maxExportRows === 0
@@ -950,6 +983,7 @@ function renderHtml(nonce: string): string {
             "Maximum rows written by export_query (0 = unlimited). Leave blank for global default."
           );
           const exportMbField = makeNumInput(
+            "maxExportMb",
             "Max export (MB)",
             lim.maxExportMb,
             state.settings.maxExportMb === 0
@@ -967,6 +1001,7 @@ function renderHtml(nonce: string): string {
               const num = Number(raw);
               return Number.isFinite(num) ? num : undefined;
             };
+            draftLimits.delete(conn.id);
             post("setLimits", {
               connectionId: conn.id,
               limits: {
@@ -996,9 +1031,10 @@ function renderHtml(nonce: string): string {
           );
           const resetLimitsBtn = el("button", "secondary", "Reset to Defaults");
           resetLimitsBtn.disabled = !hasCustomLimits;
-          resetLimitsBtn.addEventListener("click", () =>
-            post("setLimits", { connectionId: conn.id, limits: undefined })
-          );
+          resetLimitsBtn.addEventListener("click", () => {
+            draftLimits.delete(conn.id);
+            post("setLimits", { connectionId: conn.id, limits: undefined });
+          });
           limitsGrid.appendChild(resetLimitsBtn);
           limitsSec.appendChild(limitsGrid);
           body.appendChild(limitsSec);
@@ -1020,17 +1056,29 @@ function renderHtml(nonce: string): string {
 
           const skillInput = document.createElement("input");
           skillInput.type = "text";
-          skillInput.value = conn.policy.dbSkillTable || "";
+          const savedSkillTable = conn.policy.dbSkillTable || "";
+          skillInput.value = draftSkillTable.has(conn.id)
+            ? draftSkillTable.get(conn.id)
+            : savedSkillTable;
           skillInput.placeholder = state.settings.dbSkillTable || "_dripdb_mcp_skill";
           skillInput.title = "Optional table or view override (leave blank to use global dripdbMcp.dbSkillTable)";
           skillInput.size = 24;
+          skillInput.addEventListener("input", () => {
+            if (skillInput.value === savedSkillTable) {
+              draftSkillTable.delete(conn.id);
+            } else {
+              draftSkillTable.set(conn.id, skillInput.value);
+            }
+          });
 
-          const commitSkill = () =>
+          const commitSkill = () => {
+            draftSkillTable.delete(conn.id);
             post("setDbSkill", {
               connectionId: conn.id,
               loadDbSkill: skillCb.checked,
               dbSkillTable: skillInput.value,
             });
+          };
           skillCb.addEventListener("change", commitSkill);
           skillInput.addEventListener("change", commitSkill);
 
@@ -1299,6 +1347,23 @@ function renderHtml(nonce: string): string {
         if (!msg || typeof msg !== "object") return;
         if (msg.type === "state") {
           currentState = msg.state;
+          const validIds = new Set(
+            (msg.state && Array.isArray(msg.state.connections) ? msg.state.connections : []).map(
+              (c) => c.id
+            )
+          );
+          for (const id of Array.from(draftNotes.keys())) {
+            if (!validIds.has(id)) draftNotes.delete(id);
+          }
+          for (const id of Array.from(draftLimits.keys())) {
+            if (!validIds.has(id)) draftLimits.delete(id);
+          }
+          for (const id of Array.from(draftSkillTable.keys())) {
+            if (!validIds.has(id)) draftSkillTable.delete(id);
+          }
+          for (const id of Array.from(openDetails)) {
+            if (!validIds.has(id)) openDetails.delete(id);
+          }
           render();
         } else if (msg.type === "testResult") {
           testResults.set(msg.connectionId, {
