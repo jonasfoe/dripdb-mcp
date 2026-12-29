@@ -24,6 +24,11 @@ export interface ExportQueryOptions {
   onStaged?: (handle: StagedExportHandle) => void;
 }
 
+export interface RunQueryOptions {
+  maxCellBytes?: number;
+  maxPayloadBytes?: number;
+}
+
 export interface DbAdapter {
   getServerInfo?(signal?: AbortSignal): Promise<ServerBackendInfo | null>;
   listSchemas?(signal?: AbortSignal): Promise<string[]>;
@@ -42,7 +47,8 @@ export interface DbAdapter {
   runQuery(
     sql: string,
     maxRows: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: RunQueryOptions
   ): Promise<QueryPreviewResult>;
   exportQuery(
     sql: string,

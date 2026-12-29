@@ -366,7 +366,7 @@ export class SelectionStore {
     return this.updateConnection(
       connectionId,
       defaultRequireReason,
-      true,
+      false,
       (current) => ({
         ...current,
         tools: {

@@ -517,3 +517,33 @@ test("parseTimestampToMicros handles short/second TZ offsets and StagedFileSink 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("ParquetExporter deduplicates duplicate SQL column names cleanly", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dripdb-dup-cols-"));
+  try {
+    const outPath = path.join(tmpDir, "dups.parquet");
+    const exporter = createRowExporter(
+      "parquet",
+      outPath,
+      [
+        { name: "id", sourceType: "INT4", logicalType: "int32" },
+        { name: "id", sourceType: "INT4", logicalType: "int32" },
+        { name: "id_2", sourceType: "TEXT", logicalType: "utf8" },
+      ],
+      { batchSize: 10 }
+    );
+    await exporter.writeRow([1, 2, "x"]);
+    await exporter.finish();
+
+    const table = readParquetFile(outPath);
+    assert.deepEqual(
+      table.schema.fields.map((f) => f.name),
+      ["id", "id_3", "id_2"]
+    );
+    assert.equal(table.getChildAt(0).get(0), 1);
+    assert.equal(table.getChildAt(1).get(0), 2);
+    assert.equal(table.getChildAt(2).get(0), "x");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

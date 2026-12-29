@@ -219,7 +219,11 @@ export async function inspectDbSkillFromAdapter(
     const result = await adapter.runQuery(
       sql,
       DB_SKILL_MAX_ROWS,
-      AbortSignal.timeout(timeoutMs)
+      AbortSignal.timeout(timeoutMs),
+      {
+        maxCellBytes: DB_SKILL_MAX_BYTES + 1024,
+        maxPayloadBytes: DB_SKILL_MAX_BYTES * 2,
+      }
     );
     const untrimmed = formatDbSkillRows(
       result.columns,

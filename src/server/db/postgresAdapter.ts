@@ -31,6 +31,7 @@ import {
   resolveEffectiveExportRowCap,
   type DbAdapter,
   type ExportQueryOptions,
+  type RunQueryOptions,
 } from "./adapter";
 import { raceWithCancelGrace, runWithBoundedRollback } from "./timeout";
 import { buildPostgresTlsConfig } from "./tls";
@@ -200,6 +201,8 @@ export class PostgresAdapter implements DbAdapter {
     if (signal?.aborted) return null;
 
     let client: PoolClient | undefined;
+    let release: ((destroy?: boolean) => void) | undefined;
+    let tainted = false;
     let settled = false;
     try {
       client = await new Promise<PoolClient>((resolve, reject) => {
@@ -223,18 +226,23 @@ export class PostgresAdapter implements DbAdapter {
           }
         );
       });
+      release = this.makeGuardedRelease(client);
 
-      const res = await this.withAbortHandler(client, signal, () =>
-        client!.query<{ server_version?: string }>("SHOW server_version")
+      const res = await this.withAbortHandler(
+        client,
+        signal,
+        () => client!.query<{ server_version?: string }>("SHOW server_version"),
+        release
       );
       const version = String(res.rows[0]?.server_version ?? "").trim();
       if (!version) return null;
       this.cachedInfo = { engine: "PostgreSQL", version };
       return this.cachedInfo;
     } catch {
+      tainted = true;
       return null;
     } finally {
-      client?.release();
+      release?.(tainted);
     }
   }
 
@@ -561,21 +569,27 @@ export class PostgresAdapter implements DbAdapter {
   public async runQuery(
     sql: string,
     maxRows: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: RunQueryOptions
   ): Promise<QueryPreviewResult> {
     assertReadOnlySql(sql, "postgres");
-    return this.runQueryInternal(sql, maxRows, signal);
+    return this.runQueryInternal(sql, maxRows, signal, options);
   }
 
   private async runQueryInternal(
     sql: string,
     maxRows: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: RunQueryOptions
   ): Promise<QueryPreviewResult> {
     const client = await this.pool.connect();
     const release = this.makeGuardedRelease(client);
     const start = performance.now();
     let tainted = false;
+    const effectiveMaxCellBytes =
+      options?.maxCellBytes ?? this.config.maxCellBytes;
+    const effectiveMaxPayloadBytes =
+      options?.maxPayloadBytes ?? this.config.maxPayloadBytes;
     try {
       await this.prepareReadOnlyTx(client);
       const effectiveMax = Math.min(maxRows, this.config.maxPreviewRows);
@@ -639,10 +653,10 @@ export class PostgresAdapter implements DbAdapter {
               }
 
               const sanitized = Array.isArray(row)
-                ? row.map((cell) => truncateCell(cell, this.config.maxCellBytes))
-                : [truncateCell(row, this.config.maxCellBytes)];
+                ? row.map((cell) => truncateCell(cell, effectiveMaxCellBytes))
+                : [truncateCell(row, effectiveMaxCellBytes)];
               const rowBytes = Buffer.byteLength(JSON.stringify(sanitized), "utf8");
-              if (rows.length > 0 && usedBytes + rowBytes > this.config.maxPayloadBytes) {
+              if (rows.length > 0 && usedBytes + rowBytes > effectiveMaxPayloadBytes) {
                 truncated = true;
                 truncatedReason = "byte_limit";
                 tainted = true;

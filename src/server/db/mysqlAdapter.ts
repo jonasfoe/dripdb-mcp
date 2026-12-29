@@ -30,6 +30,7 @@ import {
   resolveEffectiveExportRowCap,
   type DbAdapter,
   type ExportQueryOptions,
+  type RunQueryOptions,
 } from "./adapter";
 import { raceWithCancelGrace, runWithBoundedRollback } from "./timeout";
 import { buildMysqlTlsOptions } from "./tls";
@@ -374,6 +375,7 @@ export class MysqlAdapter implements DbAdapter {
     if (signal?.aborted) return null;
 
     let conn: mysql.PoolConnection | undefined;
+    let tainted = false;
     let settled = false;
     try {
       conn = await new Promise<mysql.PoolConnection>((resolve, reject) => {
@@ -408,9 +410,16 @@ export class MysqlAdapter implements DbAdapter {
         version: this.serverVersion,
       };
     } catch {
+      tainted = true;
       return null;
     } finally {
-      conn?.release();
+      if (conn) {
+        if (tainted) {
+          this.destroyPoolConn(conn);
+        } else {
+          conn.release();
+        }
+      }
     }
   }
 
@@ -661,20 +670,26 @@ export class MysqlAdapter implements DbAdapter {
   public async runQuery(
     sql: string,
     maxRows: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: RunQueryOptions
   ): Promise<QueryPreviewResult> {
     assertReadOnlySql(sql, "mysql");
-    return this.runQueryInternal(sql, maxRows, signal);
+    return this.runQueryInternal(sql, maxRows, signal, options);
   }
 
   private async runQueryInternal(
     sql: string,
     maxRows: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: RunQueryOptions
   ): Promise<QueryPreviewResult> {
     const conn = await this.pool.getConnection();
     const start = performance.now();
     let tainted = false;
+    const effectiveMaxCellBytes =
+      options?.maxCellBytes ?? this.config.maxCellBytes;
+    const effectiveMaxPayloadBytes =
+      options?.maxPayloadBytes ?? this.config.maxPayloadBytes;
     try {
       await this.prepareReadOnlySession(conn);
       const effectiveMax = Math.min(maxRows, this.config.maxPreviewRows);
@@ -723,10 +738,10 @@ export class MysqlAdapter implements DbAdapter {
             }
 
             const sanitized = Array.isArray(row)
-              ? row.map((cell) => truncateCell(cell, this.config.maxCellBytes))
-              : [truncateCell(row, this.config.maxCellBytes)];
+              ? row.map((cell) => truncateCell(cell, effectiveMaxCellBytes))
+              : [truncateCell(row, effectiveMaxCellBytes)];
             const rowBytes = Buffer.byteLength(JSON.stringify(sanitized), "utf8");
-            if (rows.length > 0 && usedBytes + rowBytes > this.config.maxPayloadBytes) {
+            if (rows.length > 0 && usedBytes + rowBytes > effectiveMaxPayloadBytes) {
               truncated = true;
               truncatedReason = "byte_limit";
               tainted = true;

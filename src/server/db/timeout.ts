@@ -200,7 +200,8 @@ export async function raceWithCancelGrace<T>(opts: {
     };
 
     if (signal?.aborted) {
-      onAbort();
+      settled = true;
+      reject(new Error("Query cancelled by client."));
       return;
     }
 

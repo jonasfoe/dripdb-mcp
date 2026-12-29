@@ -853,3 +853,127 @@ test("DripDbMcpHttpHost.removeConnection revokes token and invalidateConnection 
     await host.close().catch(() => {});
   }
 });
+
+test("DripDbMcpHttpHost evicts oldest idle session when maxSessionsPerRoute is reached", async () => {
+  let adapterCloses = 0;
+  const host = new DripDbMcpHttpHost({
+    maxSessionsPerRoute: 2,
+    createAdapter: () => ({
+      async getServerInfo() {
+        return { engine: "PostgreSQL", version: "16.4" };
+      },
+      async listTables() {
+        return [];
+      },
+      async describeTable() {
+        return [];
+      },
+      async explainQuery() {
+        return { columns: [], rows: [], rowsReturned: 0, truncated: false, truncatedReason: null, executionMs: 0 };
+      },
+      async runQuery() {
+        return { columns: [], rows: [], rowsReturned: 0, truncated: false, truncatedReason: null, executionMs: 0 };
+      },
+      async exportQuery() {
+        throw new Error("unused");
+      },
+      async executeWrite() {
+        throw new Error("unused");
+      },
+      async executeScript() {
+        throw new Error("unused");
+      },
+      async close() {
+        adapterCloses += 1;
+      },
+    }),
+  });
+
+  const clients = [];
+  try {
+    const { port } = await host.start();
+    const connId = "conn-cap";
+    const cfg = buildConfigFromConnectionParams({
+      params: {
+        id: connId,
+        name: "Cap Test",
+        dialect: "postgres",
+        host: "127.0.0.1",
+        port: 5432,
+        database: "app",
+        user: "u",
+        password: "p",
+        ssl: "require",
+        defaultEnabled: false,
+        readOnly: true,
+      },
+      settings: {
+        queryTimeoutMs: 5000,
+        exportTimeoutMs: 10000,
+        maxPreviewRows: 50,
+        maxPayloadBytes: 65536,
+        maxCellBytes: 4096,
+        maxExportRows: 100,
+        maxExportMb: 10,
+        exportStageRamMb: 10,
+        maxConcurrentQueries: 1,
+        maxQueriesPerMinute: 10,
+        exportDirectory: os.tmpdir(),
+        dbSkillTable: "_dripdb_mcp_skill",
+      },
+      policy: { enabled: true, tools: DEFAULT_TOOL_POLICIES },
+      resolvedExportDir: os.tmpdir(),
+    });
+    const route = host.registerConnection(connId, async () => cfg);
+
+    // Three POST-only initialized sessions (no open GET SSE stream): 3rd evicts oldest idle session.
+    for (let i = 0; i < 3; i += 1) {
+      const initRes = await rawHttpRequest({
+        port,
+        path: `/mcp/${connId}`,
+        headers: {
+          Authorization: `Bearer ${route.token}`,
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: i + 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: `cap-client-${i}`, version: "1.0.0" },
+          },
+        }),
+      });
+      assert.equal(initRes.statusCode, 200);
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    assert.equal(adapterCloses, 1, "expected oldest idle session to be evicted");
+
+    // Two active SSE clients fill the route cap; a 3rd receives 429 instead of evicting an active stream.
+    for (let i = 0; i < 2; i += 1) {
+      const transport = new StreamableHTTPClientTransport(new URL(route.url), {
+        requestInit: { headers: route.headers },
+      });
+      const client = new Client(
+        { name: `sse-client-${i}`, version: "1.0.0" },
+        { capabilities: {} }
+      );
+      await client.connect(transport);
+      clients.push(client);
+    }
+    const thirdTransport = new StreamableHTTPClientTransport(new URL(route.url), {
+      requestInit: { headers: route.headers },
+    });
+    const thirdClient = new Client(
+      { name: "sse-client-2", version: "1.0.0" },
+      { capabilities: {} }
+    );
+    await assert.rejects(() => thirdClient.connect(thirdTransport), (err) => err?.code === 429);
+  } finally {
+    await Promise.all(clients.map((c) => c.close().catch(() => {})));
+    await host.close().catch(() => {});
+  }
+});

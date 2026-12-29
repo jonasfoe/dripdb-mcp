@@ -138,6 +138,27 @@ function coerceArrowValue(col: ExportColumnMeta, raw: unknown): unknown {
   }
 }
 
+function deduplicateColumnNames(
+  columns: readonly ExportColumnMeta[]
+): string[] {
+  const reserved = new Set(columns.map((c) => c.name));
+  const used = new Set<string>();
+  return columns.map((col) => {
+    if (!used.has(col.name)) {
+      used.add(col.name);
+      return col.name;
+    }
+    let suffix = 2;
+    let candidate = `${col.name}_${suffix}`;
+    while (used.has(candidate) || reserved.has(candidate)) {
+      suffix += 1;
+      candidate = `${col.name}_${suffix}`;
+    }
+    used.add(candidate);
+    return candidate;
+  });
+}
+
 function buildArrowTableFromRows(
   schema: arrow.Schema,
   columns: ExportColumnMeta[],
@@ -166,6 +187,7 @@ function buildArrowTableFromRows(
   const vectors: Record<string, arrow.Vector> = {};
   for (let c = 0; c < columns.length; c++) {
     const colVec = builders[c].finish().toVector();
+    const fieldName = schema.fields[c].name;
     if (columns[c].logicalType === "timestamp") {
       const int64Data = colVec.data[0];
       const tsData = arrow.makeData({
@@ -175,9 +197,9 @@ function buildArrowTableFromRows(
         nullBitmap: int64Data.nullBitmap,
         data: int64Data.values,
       });
-      vectors[columns[c].name] = arrow.makeVector(tsData);
+      vectors[fieldName] = arrow.makeVector(tsData);
     } else {
-      vectors[columns[c].name] = colVec;
+      vectors[fieldName] = colVec;
     }
   }
   return new arrow.Table(schema, vectors);
@@ -207,8 +229,14 @@ export class ParquetExporter implements RowExporter {
   ) {
     this.opts = opts;
     this.batchSize = Math.max(1, opts.batchSize ?? DEFAULT_BATCH_SIZE);
+    const uniqueNames = deduplicateColumnNames(columns);
     const fields = columns.map(
-      (col) => new arrow.Field(col.name, toArrowDataType(col), col.nullable !== false)
+      (col, idx) =>
+        new arrow.Field(
+          uniqueNames[idx],
+          toArrowDataType(col),
+          col.nullable !== false
+        )
     );
     this.schema = new arrow.Schema(fields);
   }

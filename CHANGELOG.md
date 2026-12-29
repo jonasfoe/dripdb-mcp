@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **Parquet duplicate column names:** Deduplicated colliding SQL column names (`id`, `id_2`, …) in Parquet exports instead of crashing Arrow table construction.
+- **`getServerInfo` safe connection release:** Used guarded/taint-aware release in PostgreSQL and MySQL `getServerInfo` to prevent double-releasing or returning destroyed connections to the pool after timeout/abort.
+- **Already-aborted timeout handling:** Rejected pre-aborted signals immediately in `raceWithCancelGrace` without stalling or sending spurious `KILL`/`pg_cancel_backend` commands.
+- **Preset enabling & DB skill cell limits:** Stopped `applyPreset` from silently enabling unconfigured connections, passed dedicated cell/payload limits when reading DB skill tables so rows >4 KiB are not clipped, and bounded HTTP MCP sessions per route (evicting the oldest idle session or returning `429`).
 - **Disabled HTTP route revocation & session-init race:** Removed HTTP routes and revoked Bearer tokens immediately when connections are disabled, rejected disabled connections in `resolveMcpServerDefinition`, and added a per-route generation counter so in-flight session initializations cannot race policy invalidations.
 - **PostgreSQL `DATE`/`TIMESTAMP` precision & TZ offsets:** Preserved raw PostgreSQL `DATE`, `TIMESTAMP`, and `TIMESTAMPTZ` text via identity OID parsers (preventing UTC+ day shifts and sub-millisecond truncation) and parsed `±HH` and `±HH:MM:SS` timezone offsets.
 - **Export timeout/abort cleanup:** Destroyed active database streams and aborted exporters in the outer `catch` path on `export_query` timeouts or cancellations.

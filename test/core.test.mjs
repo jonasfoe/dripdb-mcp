@@ -2261,3 +2261,88 @@ test("evaluateGuidanceHealth checks frontmatter, headings, budgets, row limits, 
   assert.equal(byId.get("db_budget").level, "warn");
   assert.equal(byId.get("notes_budget").level, "warn");
 });
+
+test("Wave 3 regressions: pre-aborted signal, applyPreset fallbackEnabled=false, and DB skill cell budget", async () => {
+  // 1. Pre-aborted signal rejects immediately without calling fn/requestCancel/forceDestroy
+  const ac = new AbortController();
+  ac.abort();
+  let called = false;
+  const start = Date.now();
+  await assert.rejects(
+    () =>
+      raceWithCancelGrace({
+        fn: async () => {
+          called = true;
+          return 1;
+        },
+        timeoutMs: 5000,
+        cancelGraceMs: 2000,
+        dialect: "postgres",
+        signal: ac.signal,
+        requestCancel: async () => {
+          called = true;
+          return true;
+        },
+        forceDestroy: () => {
+          called = true;
+        },
+      }),
+    /cancelled/i
+  );
+  assert.equal(called, false);
+  assert.ok(Date.now() - start < 500, "pre-aborted signal must not stall");
+
+  // 2. applyPreset must NOT enable an unconfigured connection
+  const backing = new Map();
+  const store = new SelectionStore({
+    get: (key, fallback) => (backing.has(key) ? backing.get(key) : fallback),
+    update: async (key, value) => {
+      backing.set(key, value);
+    },
+  });
+  await store.applyPreset("unconfigured-conn", "schema_only");
+  assert.equal(store.isEnabled("unconfigured-conn"), false);
+
+  // 3. inspectDbSkillFromAdapter passes maxCellBytes >= DB_SKILL_MAX_BYTES
+  let capturedOpts;
+  const bigMarkdown = "x".repeat(6000);
+  const pull = await inspectDbSkillFromAdapter(
+    {
+      async listTables() {
+        return [];
+      },
+      async describeTable() {
+        return [];
+      },
+      async explainQuery() {
+        return { columns: [], rows: [], rowsReturned: 0, truncated: false, truncatedReason: null, executionMs: 0 };
+      },
+      async runQuery(_sql, _maxRows, _signal, opts) {
+        capturedOpts = opts;
+        return {
+          columns: [{ name: "title", type: "TEXT" }, { name: "body", type: "TEXT" }],
+          rows: [["Guide", bigMarkdown]],
+          rowsReturned: 1,
+          truncated: false,
+          truncatedReason: null,
+          executionMs: 1,
+        };
+      },
+      async exportQuery() {
+        throw new Error("unused");
+      },
+      async executeWrite() {
+        throw new Error("unused");
+      },
+      async executeScript() {
+        throw new Error("unused");
+      },
+      async close() {},
+    },
+    "postgres",
+    "_dripdb_mcp_skill"
+  );
+  assert.ok(capturedOpts?.maxCellBytes >= DB_SKILL_MAX_BYTES);
+  assert.ok(pull.rawBytes >= 6000);
+  assert.equal(pull.status, "ok");
+});

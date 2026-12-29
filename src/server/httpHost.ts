@@ -29,6 +29,7 @@ export interface DripDbMcpHttpHostOptions {
   idleSessionTtlMs?: number;
   maxRequestBodyBytes?: number;
   keepAliveMs?: number;
+  maxSessionsPerRoute?: number;
 }
 
 interface HttpSessionEntry {
@@ -128,6 +129,7 @@ export class DripDbMcpHttpHost {
   private readonly idleSessionTtlMs: number;
   private readonly maxRequestBodyBytes: number;
   private readonly keepAliveMs: number;
+  private readonly maxSessionsPerRoute: number;
 
   private readonly routes = new Map<string, HttpRouteEntry>();
   private server: http.Server | null = null;
@@ -142,6 +144,7 @@ export class DripDbMcpHttpHost {
     this.idleSessionTtlMs = options.idleSessionTtlMs ?? 24 * 60 * 60 * 1000;
     this.maxRequestBodyBytes = options.maxRequestBodyBytes ?? 2 * 1024 * 1024;
     this.keepAliveMs = options.keepAliveMs ?? 15_000;
+    this.maxSessionsPerRoute = Math.max(1, options.maxSessionsPerRoute ?? 8);
   }
 
   public get port(): number | null {
@@ -533,6 +536,28 @@ export class DripDbMcpHttpHost {
     if (method !== "POST") {
       writeJsonRpcError(res, 400, -32600, "Missing mcp-session-id header.");
       return;
+    }
+
+    if (route.sessions.size >= this.maxSessionsPerRoute) {
+      let oldestIdle: [string, HttpSessionEntry] | null = null;
+      for (const entry of route.sessions.entries()) {
+        if (entry[1].activeRequests !== 0 || entry[1].closed) continue;
+        if (!oldestIdle || entry[1].lastActivityAt < oldestIdle[1].lastActivityAt) {
+          oldestIdle = entry;
+        }
+      }
+      if (oldestIdle) {
+        await this.closeSession(route, oldestIdle[0], oldestIdle[1]);
+      }
+      if (route.sessions.size >= this.maxSessionsPerRoute) {
+        writeJsonRpcError(
+          res,
+          429,
+          -32000,
+          `Too many active MCP sessions for connection "${connectionId}".`
+        );
+        return;
+      }
     }
 
     const initGeneration = route.generation;
