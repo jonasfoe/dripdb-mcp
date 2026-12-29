@@ -1,0 +1,34 @@
+version: 2
+updates:
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      # Keep @types/vscode pinned to engines.vscode (vsce rejects @types/vscode > engines.vscode)
+      - dependency-name: "@types/vscode"
+      # Track VS Code's bundled Node major version rather than jumping to newer Node majors
+      - dependency-name: "@types/node"
+        update-types:
+          - "version-update:semver-major"
+      # Adopt TypeScript major upgrades (e.g., TS 7) deliberately across all extension repos together
+      - dependency-name: "typescript"
+        update-types:
+          - "version-update:semver-major"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+      day: "monday"
+    groups:
+      github-actions:
+        patterns:
+          - "*"

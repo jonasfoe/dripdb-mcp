@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Validate tag, package.json & CHANGELOG.md
         if: startsWith(github.ref, 'refs/tags/v')
@@ -216,7 +216,7 @@ jobs:
       contents: write
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Extract release notes from CHANGELOG.md
         shell: python
