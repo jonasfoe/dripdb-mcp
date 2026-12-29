@@ -43,6 +43,18 @@ const coreBuild = {
   minify: production,
 };
 
+/** @type {import('esbuild').BuildOptions} */
+const configPanelBuild = {
+  entryPoints: ["src/webview/configPanel.ts"],
+  bundle: true,
+  outfile: "dist/config-panel.js",
+  platform: "browser",
+  format: "iife",
+  target: "es2022",
+  sourcemap: !production,
+  minify: production,
+};
+
 function copyWasmAsset() {
   const src = path.join(
     __dirname,
@@ -58,16 +70,18 @@ function copyWasmAsset() {
 
 async function main() {
   if (watch) {
-    const [extCtx, parquetCtx, coreCtx] = await Promise.all([
+    const [extCtx, parquetCtx, coreCtx, panelCtx] = await Promise.all([
       esbuild.context(extensionBuild),
       esbuild.context(parquetExporterBuild),
       esbuild.context(coreBuild),
+      esbuild.context(configPanelBuild),
     ]);
     copyWasmAsset();
     await Promise.all([
       extCtx.watch(),
       parquetCtx.watch(),
       coreCtx.watch(),
+      panelCtx.watch(),
     ]);
     console.log("Watching for changes...");
   } else {
@@ -75,6 +89,7 @@ async function main() {
       esbuild.build(extensionBuild),
       esbuild.build(parquetExporterBuild),
       esbuild.build(coreBuild),
+      esbuild.build(configPanelBuild),
     ]);
     copyWasmAsset();
     console.log("Build complete.");

@@ -12,8 +12,10 @@ test("required runtime assets, manifest fields, and .vscodeignore rules are vali
     "images/icon.png",
     "images/icon.svg",
     "dist/extension.js",
+    "dist/config-panel.js",
     "dist/parquet-exporter.cjs",
     "dist/parquet_wasm_bg.wasm",
+    "media/configPanel.css",
   ];
   for (const relPath of expectedAssets) {
     assert.equal(
@@ -137,6 +139,9 @@ test("required runtime assets, manifest fields, and .vscodeignore rules are vali
   );
 
   assert.equal(rules.has("dist/core.cjs"), true);
+  assert.equal(rules.has("tsconfig.webview.json"), true);
+  assert.equal(rules.has("dist/config-panel.js"), false);
+  assert.equal(rules.has("media/configPanel.css"), false);
   assert.equal(rules.has("dist/parquet-exporter.cjs"), false);
   assert.equal(rules.has("dist/parquet_wasm_bg.wasm"), false);
   assert.equal(rules.has("dist/extension.js"), false);

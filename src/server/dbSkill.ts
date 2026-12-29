@@ -1,3 +1,10 @@
+import {
+  CUSTOM_NOTES_MAX_BYTES,
+  type DbSkillPullResult,
+  type GuidanceHealthCheck,
+  type GuidancePreviewReport,
+  type LoadedDbSkill,
+} from "../configPanelProtocol";
 import { ALL_TOOL_NAMES } from "../policy";
 import type { DbDialect, McpServerConfig, ServerBackendInfo } from "../types";
 import { logServer } from "./config";
@@ -5,40 +12,14 @@ import type { DbAdapter } from "./db/adapter";
 import { truncateUtf8String } from "./guardrails";
 
 export const DB_SKILL_MAX_BYTES = 8192;
-export const CUSTOM_NOTES_MAX_BYTES = 4096;
+export {
+  CUSTOM_NOTES_MAX_BYTES,
+  type DbSkillPullResult,
+  type GuidanceHealthCheck,
+  type GuidancePreviewReport,
+  type LoadedDbSkill,
+};
 export const DB_SKILL_MAX_ROWS = 20;
-
-export interface LoadedDbSkill {
-  tableName: string;
-  markdown: string;
-  rowCount: number;
-  truncated: boolean;
-}
-
-export interface DbSkillPullResult {
-  status: "ok" | "empty" | "invalid_table" | "error";
-  tableName: string;
-  skill: LoadedDbSkill | null;
-  totalRowsReturned?: number;
-  rawBytes?: number;
-  error?: string;
-}
-
-export interface GuidanceHealthCheck {
-  id: string;
-  level: "ok" | "warn" | "error";
-  message: string;
-}
-
-export interface GuidancePreviewReport {
-  checks: GuidanceHealthCheck[];
-  composedMarkdown: string | null;
-  dbBytes: number;
-  notesBytes: number;
-  dbMaxBytes: number;
-  notesMaxBytes: number;
-  dbPull: DbSkillPullResult | null;
-}
 
 const SKILL_TABLE_REGEX = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$/;
 

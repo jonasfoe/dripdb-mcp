@@ -194,7 +194,7 @@
   "scripts": {
     "build": "node esbuild.config.js",
     "watch": "node esbuild.config.js --watch",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.webview.json --noEmit",
     "test": "node --test test/core.test.mjs test/httpHost.test.mjs test/mcpProtocol.test.mjs test/packaging.test.mjs test/parquet.test.mjs test/tls.test.mjs test/configPanel.test.mjs",
     "test:integration": "node test/run-integration.mjs all",
     "test:integration:mysql": "node test/run-integration.mjs mysql",

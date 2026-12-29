@@ -97,12 +97,11 @@ function createMiniDom() {
   return { app, document, window, acquireVsCodeApi, posted };
 }
 
-test("configPanel preserves unsaved limit and DB skill-table edits across rerenders and prunes deleted connections", () => {
-  const src = fs.readFileSync(path.join(rootDir, "src/configPanel.ts"), "utf8");
-  const match = src.match(/<script nonce="\$\{nonce\}">([\s\S]*?)<\/script>/);
-  assert.ok(match, "expected inline webview script in src/configPanel.ts");
-
-  const script = match[1].replace(/\$\{CUSTOM_NOTES_MAX_BYTES\}/g, "16384");
+test("configPanel compiled webview bundle preserves unsaved limit, skill-table, and notes edits across rerenders and prunes deleted connections", () => {
+  const script = fs.readFileSync(
+    path.join(rootDir, "dist", "config-panel.js"),
+    "utf8"
+  );
   const dom = createMiniDom();
   vm.runInNewContext(script, {
     document: dom.document,
@@ -118,6 +117,9 @@ test("configPanel preserves unsaved limit and DB skill-table edits across rerend
     Boolean,
     encodeURIComponent,
   });
+
+  // Initial ready handshake
+  assert.equal(dom.posted[0]?.type, "ready");
 
   const makeState = (connections) => ({
     type: "state",
@@ -170,19 +172,28 @@ test("configPanel preserves unsaved limit and DB skill-table edits across rerend
     dom.app.findAll((el) => el.tagName === "INPUT" && el.type === "number" && el.max === "300000")[0];
   const findSkillInput = () =>
     dom.app.findAll((el) => el.tagName === "INPUT" && el.type === "text" && el.size === 24)[0];
+  const findNotesArea = () =>
+    dom.app.findAll((el) => el.tagName === "TEXTAREA")[0];
+  const findByteCounter = () =>
+    dom.app.findAll((el) => el.className.startsWith("byte-counter"))[0];
 
   const timeoutInput = findTimeoutInput();
   const skillInput = findSkillInput();
+  const notesArea = findNotesArea();
   assert.ok(timeoutInput);
   assert.ok(skillInput);
+  assert.ok(notesArea);
   assert.equal(timeoutInput.value, "15000");
   assert.equal(skillInput.value, "saved_skill");
+  assert.match(findByteCounter().textContent, /4,096 B$/);
 
   // Type unsaved edits without committing (no 'change' event yet)
   timeoutInput.value = "45000";
   timeoutInput.dispatchEvent("input");
   skillInput.value = "draft_skill_tbl";
   skillInput.dispatchEvent("input");
+  notesArea.value = "### Unsaved draft notes";
+  notesArea.dispatchEvent("input");
 
   // Re-render triggered by testResult & skillPullResult (calls clearEl(app))
   dom.window.dispatchMessage({
@@ -199,6 +210,7 @@ test("configPanel preserves unsaved limit and DB skill-table edits across rerend
 
   assert.equal(findTimeoutInput().value, "45000");
   assert.equal(findSkillInput().value, "draft_skill_tbl");
+  assert.equal(findNotesArea().value, "### Unsaved draft notes");
 
   // Committing via 'change' clears the draft and posts updated values
   findTimeoutInput().dispatchEvent("change");
@@ -215,8 +227,11 @@ test("configPanel preserves unsaved limit and DB skill-table edits across rerend
   // Removing the connection prunes drafts cleanly
   findTimeoutInput().value = "60000";
   findTimeoutInput().dispatchEvent("input");
+  findNotesArea().value = "should be pruned";
+  findNotesArea().dispatchEvent("input");
   dom.window.dispatchMessage(makeState([]));
   dom.window.dispatchMessage(makeState([conn]));
   assert.equal(findTimeoutInput().value, "15000");
   assert.equal(findSkillInput().value, "saved_skill");
+  assert.equal(findNotesArea().value, "");
 });
