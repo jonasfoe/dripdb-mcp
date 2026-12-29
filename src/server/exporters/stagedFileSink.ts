@@ -18,6 +18,7 @@ export interface StagedFileSinkOptions {
   overwrite?: boolean;
   ramThresholdBytes?: number;
   chunkBytes?: number;
+  stagePath?: string;
 }
 
 function makeChunkNonce(baseNonce: Buffer, index: number): Buffer {
@@ -134,10 +135,12 @@ export class StagedFileSink {
     );
 
     const rand = crypto.randomBytes(8).toString("hex");
-    this.stagePath = path.join(
-      path.dirname(finalPath),
-      `.dripdb-stage-${process.pid}-${rand}.enc`
-    );
+    this.stagePath =
+      opts.stagePath ??
+      path.join(
+        path.dirname(finalPath),
+        `.dripdb-stage-${process.pid}-${rand}.enc`
+      );
 
     this.writable = new Writable({
       write: (chunk, encoding, callback) => {
@@ -371,21 +374,21 @@ export class StagedFileSink {
         throw new Error("Missing ephemeral decryption key for staged file.");
       }
 
-      const stat = await fs.promises.lstat(this.stagePath);
-      if (stat.isSymbolicLink()) {
-        throw new Error(
-          "Staged export file was replaced with a symlink; aborting reveal for safety."
-        );
-      }
-      if (stat.size !== this.totalBytes || stat.size !== this.diskWriteOffset) {
-        throw new Error(
-          "Staged export file size mismatch detected; aborting reveal for safety."
-        );
-      }
-
       let rwHandle: fs.promises.FileHandle | null = null;
       try {
-        rwHandle = await fs.promises.open(this.stagePath, "r+");
+        const openFlags = fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW ?? 0);
+        rwHandle = await fs.promises.open(this.stagePath, openFlags);
+        const stat = await rwHandle.stat();
+        if (stat.isSymbolicLink() || !stat.isFile()) {
+          throw new Error(
+            "Staged export file was replaced with a symlink; aborting reveal for safety."
+          );
+        }
+        if (stat.size !== this.totalBytes || stat.size !== this.diskWriteOffset) {
+          throw new Error(
+            "Staged export file size mismatch detected; aborting reveal for safety."
+          );
+        }
         let offset = 0;
         for (let i = 0; i < this.diskChunkTags.length; i += 1) {
           const meta = this.diskChunkTags[i];
@@ -437,8 +440,29 @@ export class StagedFileSink {
         throw err;
       }
 
-      this.assertDestinationReady();
-      await renameWithWindowsRetry(this.stagePath, this.finalPath);
+      if (this.overwrite) {
+        this.assertDestinationReady();
+        await renameWithWindowsRetry(this.stagePath, this.finalPath);
+      } else {
+        this.assertDestinationReady();
+        try {
+          await fs.promises.link(this.stagePath, this.finalPath);
+          await fs.promises.unlink(this.stagePath).catch(() => {});
+        } catch (linkErr) {
+          const code = (linkErr as NodeJS.ErrnoException)?.code;
+          if (code === "EEXIST") {
+            throw new Error(
+              `Export target already exists: "${path.basename(this.finalPath)}". Pass overwrite=true to replace it.`
+            );
+          }
+          if (code === "EXDEV" || code === "ENOSYS" || code === "EPERM") {
+            this.assertDestinationReady();
+            await renameWithWindowsRetry(this.stagePath, this.finalPath);
+          } else {
+            throw linkErr;
+          }
+        }
+      }
       this.closed = true;
       return this.totalBytes;
     } catch (err) {

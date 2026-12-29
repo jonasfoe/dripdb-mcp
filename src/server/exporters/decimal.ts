@@ -125,7 +125,7 @@ export function parseTimestampToMicros(raw: unknown): bigint | null {
   if (!text) return null;
 
   const match =
-    /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$/i.exec(
+    /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}(?::?\d{2}(?::?\d{2})?)?)?$/i.exec(
       text
     );
   if (match) {
@@ -141,14 +141,15 @@ export function parseTimestampToMicros(raw: unknown): bigint | null {
     let utcMs = Date.UTC(year, month, day, hour, min, sec);
     const tz = match[8];
     if (tz && tz.toUpperCase() !== "Z") {
-      const tzMatch = /^([+-])(\d{2}):?(\d{2})$/.exec(tz);
+      const tzMatch = /^([+-])(\d{2})(?::?(\d{2})(?::?(\d{2}))?)?$/.exec(tz);
       if (tzMatch) {
         const tzSign = tzMatch[1] === "-" ? -1 : 1;
-        const offsetMin =
+        const offsetSec =
           tzSign *
-          (Number.parseInt(tzMatch[2], 10) * 60 +
-            Number.parseInt(tzMatch[3], 10));
-        utcMs -= offsetMin * 60_000;
+          (Number.parseInt(tzMatch[2], 10) * 3600 +
+            Number.parseInt(tzMatch[3] ?? "0", 10) * 60 +
+            Number.parseInt(tzMatch[4] ?? "0", 10));
+        utcMs -= offsetSec * 1000;
       }
     }
     return BigInt(utcMs) * 1000n + micros;

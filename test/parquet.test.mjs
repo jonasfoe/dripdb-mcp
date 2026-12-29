@@ -17,6 +17,8 @@ const {
   parseDateToDays,
   parseDecimalToInt128Words,
   parseTimestampToMicros,
+  StagedFileSink,
+  WorkerParquetExporter,
 } = require(path.join(rootDir, "dist", "core.cjs"));
 const { readParquetFile } = require(
   path.join(rootDir, "dist", "parquet-exporter.cjs")
@@ -455,4 +457,63 @@ test("ParquetExporter round-trips BIT(1) buffers and strictly validates boolean 
   }
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("parseTimestampToMicros handles short/second TZ offsets and StagedFileSink never clobbers when overwrite=false", async () => {
+  // DATE strings preserved without UTC+ shift
+  assert.equal(parseDateToDays("2026-01-15"), Date.UTC(2026, 0, 15) / 86_400_000);
+
+  // ±HH, ±HH:MM, ±HH:MM:SS timezone offsets
+  const baseUtc = BigInt(Date.UTC(2026, 0, 15, 12, 0, 0)) * 1000n + 123456n;
+  assert.equal(parseTimestampToMicros("2026-01-15 12:00:00.123456+00"), baseUtc);
+  assert.equal(parseTimestampToMicros("2026-01-15 07:00:00.123456-05"), baseUtc);
+  assert.equal(parseTimestampToMicros("2026-01-15 17:30:00.123456+05:30"), baseUtc);
+  assert.equal(parseTimestampToMicros("2026-01-15 14:30:15.123456+02:30:15"), baseUtc - 0n);
+
+  // Disk-spilled StagedFileSink with overwrite=false must refuse to clobber existing target
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dripdb-stage-noclobber-"));
+  try {
+    const targetPath = path.join(tmpDir, "existing.bin");
+    fs.writeFileSync(targetPath, "KEEP_ORIGINAL");
+
+    const sink = new StagedFileSink(targetPath, {
+      overwrite: false,
+      ramThresholdBytes: 4,
+      chunkBytes: 1024,
+    });
+    await new Promise((resolve, reject) => {
+      sink.writable.once("error", reject);
+      sink.writable.end(Buffer.from("NEW_PAYLOAD_DATA"), resolve);
+    });
+    await sink.finishStaging();
+    assert.equal(sink.isSpilledToDisk, true);
+    assert.equal(fs.existsSync(sink.stageFilePath), true);
+
+    await assert.rejects(() => sink.commit(), /already exists/i);
+    assert.equal(fs.readFileSync(targetPath, "utf8"), "KEEP_ORIGINAL");
+    assert.equal(fs.existsSync(sink.stageFilePath), false);
+
+    // WorkerParquetExporter staged abort cleans up its .enc file from main thread
+    const workerOut = path.join(tmpDir, "aborted.parquet");
+    const exporter = new WorkerParquetExporter(
+      workerOut,
+      [{ name: "id", sourceType: "INT4", logicalType: "int32" }],
+      { staged: true, ramThresholdBytes: 1, chunkBytes: 1024, batchSize: 1 }
+    );
+    await exporter.writeRow([1]);
+    await exporter.finish();
+    const encBefore = fs
+      .readdirSync(tmpDir)
+      .filter((f) => f.startsWith(".dripdb-stage-") && f.endsWith(".enc"));
+    assert.equal(encBefore.length, 1);
+
+    await exporter.abort();
+    const encAfter = fs
+      .readdirSync(tmpDir)
+      .filter((f) => f.startsWith(".dripdb-stage-") && f.endsWith(".enc"));
+    assert.equal(encAfter.length, 0);
+    assert.equal(fs.existsSync(workerOut), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

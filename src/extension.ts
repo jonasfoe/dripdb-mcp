@@ -253,12 +253,18 @@ export function activate(
 
   const notifyChanged = async (connectionId?: string): Promise<void> => {
     if (connectionId) {
-      await httpHost.invalidateConnection(connectionId);
       if (!selectionStore.isEnabled(connectionId)) {
+        await httpHost.removeConnection(connectionId);
         await revokeRouteToken(connectionId);
+      } else {
+        await httpHost.invalidateConnection(connectionId);
       }
     } else {
       await httpHost.invalidateAll();
+      await syncEnabledHttpRoutes().catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        log(`[warn] Failed syncing HTTP routes: ${msg}`);
+      });
     }
     changeEmitter.fire();
     void updateStatusBar();
@@ -372,12 +378,20 @@ export function activate(
     );
     if (enabledIds.size === 0 || !isDripDbTrustConfigured()) {
       await httpHost.syncConnections(new Set());
+      for (const conn of allConnections) {
+        if (!enabledIds.has(conn.id)) {
+          await revokeRouteToken(conn.id);
+        }
+      }
       return;
     }
     await ensureHttpHostStarted();
     await httpHost.syncConnections(enabledIds);
     for (const conn of allConnections) {
-      if (!enabledIds.has(conn.id)) continue;
+      if (!enabledIds.has(conn.id)) {
+        await revokeRouteToken(conn.id);
+        continue;
+      }
       const token = await getOrCreateRouteToken(conn.id);
       httpHost.registerConnection(
         conn.id,
@@ -623,6 +637,12 @@ export function activate(
           throw new Error(
             `Connection metadata for "${server.label}" is no longer available.`
           );
+        }
+
+        if (!selectionStore.isEnabled(conn.id)) {
+          await httpHost.removeConnection(conn.id);
+          await revokeRouteToken(conn.id);
+          throw new Error(`Connection "${conn.name}" is disabled in DripDB MCP.`);
         }
 
         if (!isDripDbTrustConfigured()) {

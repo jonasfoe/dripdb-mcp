@@ -49,6 +49,7 @@ interface HttpRouteEntry {
   concurrency: ConcurrencyLimiter | null;
   rateLimitPerMinute: number | null;
   maxConcurrentQueries: number | null;
+  generation: number;
   closed: boolean;
 }
 
@@ -255,6 +256,7 @@ export class DripDbMcpHttpHost {
         concurrency: null,
         rateLimitPerMinute: null,
         maxConcurrentQueries: null,
+        generation: 0,
         closed: false,
       };
       this.routes.set(connectionId, route);
@@ -277,9 +279,22 @@ export class DripDbMcpHttpHost {
     };
   }
 
+  public async removeConnection(connectionId: string): Promise<void> {
+    const route = this.routes.get(connectionId);
+    if (!route) return;
+    route.closed = true;
+    route.generation += 1;
+    this.routes.delete(connectionId);
+    const entries = [...route.sessions.entries()];
+    await Promise.all(
+      entries.map(([sid, session]) => this.closeSession(route, sid, session))
+    );
+  }
+
   public async invalidateConnection(connectionId: string): Promise<void> {
     const route = this.routes.get(connectionId);
     if (!route) return;
+    route.generation += 1;
     const entries = [...route.sessions.entries()];
     await Promise.all(
       entries.map(([sid, session]) => this.closeSession(route, sid, session))
@@ -290,6 +305,7 @@ export class DripDbMcpHttpHost {
     const allRoutes = [...this.routes.values()];
     await Promise.all(
       allRoutes.map(async (route) => {
+        route.generation += 1;
         const entries = [...route.sessions.entries()];
         await Promise.all(
           entries.map(([sid, session]) => this.closeSession(route, sid, session))
@@ -312,6 +328,7 @@ export class DripDbMcpHttpHost {
         const route = this.routes.get(id);
         if (!route) return;
         route.closed = true;
+        route.generation += 1;
         this.routes.delete(id);
         const entries = [...route.sessions.entries()];
         await Promise.all(
@@ -518,6 +535,13 @@ export class DripDbMcpHttpHost {
       return;
     }
 
+    const initGeneration = route.generation;
+    const isRouteStale = (): boolean =>
+      this.disposed ||
+      route.closed ||
+      route.generation !== initGeneration ||
+      this.routes.get(connectionId) !== route;
+
     let config: McpServerConfig;
     try {
       config = await route.loader();
@@ -528,11 +552,7 @@ export class DripDbMcpHttpHost {
       return;
     }
 
-    if (
-      this.disposed ||
-      route.closed ||
-      this.routes.get(connectionId) !== route
-    ) {
+    if (isRouteStale()) {
       writeJsonRpcError(
         res,
         503,
@@ -571,6 +591,17 @@ export class DripDbMcpHttpHost {
           )
         : null;
 
+      if (isRouteStale()) {
+        await adapter.close().catch(() => {});
+        writeJsonRpcError(
+          res,
+          503,
+          -32000,
+          "Connection route is no longer active."
+        );
+        return;
+      }
+
       const mcpServer = createDripDbMcpServer(
         config,
         adapter,
@@ -587,12 +618,7 @@ export class DripDbMcpHttpHost {
         keepAliveMs: this.keepAliveMs,
         maxRequestBodySize: this.maxRequestBodyBytes,
         onsessioninitialized: (sid) => {
-          if (
-            !sessionRecord ||
-            this.disposed ||
-            route.closed ||
-            this.routes.get(connectionId) !== route
-          ) {
+          if (!sessionRecord || isRouteStale()) {
             return;
           }
           route.sessions.set(sid, sessionRecord);
@@ -627,12 +653,7 @@ export class DripDbMcpHttpHost {
       await mcpServer.connect(transport);
       await transport.handleRequest(req, res);
 
-      if (
-        !transport.sessionId ||
-        route.closed ||
-        this.disposed ||
-        this.routes.get(connectionId) !== route
-      ) {
+      if (!transport.sessionId || isRouteStale()) {
         await this.closeSession(route, transport.sessionId, sessionRecord);
       }
     } catch (err) {

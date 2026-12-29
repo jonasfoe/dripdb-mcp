@@ -723,3 +723,133 @@ test("DripDbMcpHttpHost rejects adversarial Host, Origin, HTTP methods, and over
     await Promise.all(hosts.map((h) => h.close().catch(() => {})));
   }
 });
+
+test("DripDbMcpHttpHost.removeConnection revokes token and invalidateConnection cancels in-flight init", async () => {
+  let resolveLoader;
+  let loaderStarted;
+  const startedPromise = new Promise((r) => {
+    loaderStarted = r;
+  });
+  let adapterCloses = 0;
+
+  const host = new DripDbMcpHttpHost({
+    createAdapter: () => ({
+      async getServerInfo() {
+        return { engine: "PostgreSQL", version: "16.4" };
+      },
+      async listTables() {
+        return [];
+      },
+      async describeTable() {
+        return [];
+      },
+      async explainQuery() {
+        return { rows: [] };
+      },
+      async runQuery() {
+        return {
+          columns: [],
+          rows: [],
+          rowsReturned: 0,
+          truncated: false,
+          truncatedReason: null,
+          executionMs: 0,
+        };
+      },
+      async exportQuery() {
+        throw new Error("unused");
+      },
+      async executeWrite() {
+        throw new Error("unused");
+      },
+      async close() {
+        adapterCloses += 1;
+      },
+    }),
+  });
+
+  try {
+    const { port } = await host.start();
+    const connId = "conn-race";
+    const cfg = buildConfigFromConnectionParams({
+      params: {
+        id: connId,
+        name: "Race Test",
+        dialect: "postgres",
+        host: "127.0.0.1",
+        port: 5432,
+        database: "app",
+        user: "u",
+        password: "p",
+        ssl: "require",
+        defaultEnabled: false,
+        readOnly: true,
+      },
+      settings: {
+        queryTimeoutMs: 5000,
+        exportTimeoutMs: 10000,
+        maxPreviewRows: 50,
+        maxPayloadBytes: 65536,
+        maxCellBytes: 4096,
+        maxExportRows: 100,
+        maxExportMb: 10,
+        exportStageRamMb: 10,
+        maxConcurrentQueries: 1,
+        maxQueriesPerMinute: 10,
+        exportDirectory: os.tmpdir(),
+        dbSkillTable: "_dripdb_mcp_skill",
+      },
+      policy: { enabled: true, tools: DEFAULT_TOOL_POLICIES },
+      resolvedExportDir: os.tmpdir(),
+    });
+
+    const route = host.registerConnection(connId, async () => {
+      loaderStarted?.();
+      await new Promise((r) => {
+        resolveLoader = r;
+      });
+      return cfg;
+    });
+
+    // Start slow session init, then invalidate mid-flight -> must fail with 503.
+    const initPromise = rawHttpRequest({
+      port,
+      path: `/mcp/${connId}`,
+      headers: {
+        Authorization: `Bearer ${route.token}`,
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "race-client", version: "1.0.0" },
+        },
+      }),
+    });
+    await startedPromise;
+    await host.invalidateConnection(connId);
+    resolveLoader();
+    const raceRes = await initPromise;
+    assert.equal(raceRes.statusCode, 503);
+    assert.equal(adapterCloses, 0);
+
+    // removeConnection revokes the route immediately -> 401 on subsequent request.
+    await host.removeConnection(connId);
+    const revokedRes = await rawHttpRequest({
+      port,
+      path: `/mcp/${connId}`,
+      headers: {
+        Authorization: `Bearer ${route.token}`,
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+    });
+    assert.equal(revokedRes.statusCode, 401);
+  } finally {
+    await host.close().catch(() => {});
+  }
+});

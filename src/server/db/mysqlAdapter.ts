@@ -777,6 +777,10 @@ export class MysqlAdapter implements DbAdapter {
     const conn = await this.pool.getConnection();
     const start = performance.now();
     let exporter: RowExporter | null = null;
+    const cleanup: {
+      exporter: RowExporter | null;
+      stream: { destroy(): void } | null;
+    } = { exporter: null, stream: null };
     let tainted = false;
     const exporterOpts = options
       ? {
@@ -803,6 +807,7 @@ export class MysqlAdapter implements DbAdapter {
         () => {
         return new Promise<ExportResult>((resolve, reject) => {
           const stream = openMysqlRowStream(conn, sql);
+          cleanup.stream = stream;
           let columns: Array<{ name: string; type: string }> = [];
           let exportColumns: ExportColumnMeta[] = [];
           let rowCount = 0;
@@ -832,6 +837,7 @@ export class MysqlAdapter implements DbAdapter {
                   exporterOpts
                 );
               exporter = activeExporter;
+              cleanup.exporter = activeExporter;
               await activeExporter.finish();
               if (options?.staged && options.onStaged) {
                 options.onStaged(createStagedExportHandle(activeExporter));
@@ -870,6 +876,7 @@ export class MysqlAdapter implements DbAdapter {
                   exportColumns,
                   exporterOpts
                 );
+                cleanup.exporter = exporter;
               }
             } catch (fieldErr) {
               tainted = true;
@@ -965,6 +972,12 @@ export class MysqlAdapter implements DbAdapter {
       );
     } catch (err) {
       tainted = true;
+      try {
+        cleanup.stream?.destroy();
+      } catch {
+        /* ignore destroy error */
+      }
+      await cleanup.exporter?.abort().catch(() => {});
       throw err;
     } finally {
       await runWithBoundedRollback(

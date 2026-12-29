@@ -37,6 +37,11 @@ import { buildPostgresTlsConfig } from "./tls";
 
 // Preserve INT8 / BIGINT (OID 20) as exact string rather than lossy JS number.
 pgTypes.setTypeParser(20, (val: string) => val);
+// Preserve DATE (1082), TIMESTAMP (1114), and TIMESTAMPTZ (1184) as raw text
+// to avoid UTC+ date shifts and JS Date millisecond truncation.
+pgTypes.setTypeParser(1082, (val: string) => val);
+pgTypes.setTypeParser(1114, (val: string) => val);
+pgTypes.setTypeParser(1184, (val: string) => val);
 
 const PG_OID_TYPE_NAMES: Record<number, string> = {
   16: "BOOL",
@@ -693,6 +698,10 @@ export class PostgresAdapter implements DbAdapter {
     const release = this.makeGuardedRelease(client);
     const start = performance.now();
     let exporter: RowExporter | null = null;
+    const cleanup: {
+      exporter: RowExporter | null;
+      stream: { destroy(): void } | null;
+    } = { exporter: null, stream: null };
     let tainted = false;
     const exporterOpts = options
       ? {
@@ -720,6 +729,7 @@ export class PostgresAdapter implements DbAdapter {
           return new Promise<ExportResult>((resolve, reject) => {
             const qs = new QueryStream(sql, [], { rowMode: "array" });
             const stream = client.query(qs);
+            cleanup.stream = stream;
             let columns: Array<{ name: string; type: string }> = [];
             let exportColumns: ExportColumnMeta[] = [];
             let rowCount = 0;
@@ -749,6 +759,7 @@ export class PostgresAdapter implements DbAdapter {
                     exporterOpts
                   );
                 exporter = activeExporter;
+                cleanup.exporter = activeExporter;
                 await activeExporter.finish();
                 if (options?.staged && options.onStaged) {
                   options.onStaged(createStagedExportHandle(activeExporter));
@@ -792,6 +803,7 @@ export class PostgresAdapter implements DbAdapter {
                   exportColumns,
                   exporterOpts
                 );
+                cleanup.exporter = exporter;
               }
             };
 
@@ -886,6 +898,12 @@ export class PostgresAdapter implements DbAdapter {
       );
     } catch (err) {
       tainted = true;
+      try {
+        cleanup.stream?.destroy();
+      } catch {
+        /* ignore destroy error */
+      }
+      await cleanup.exporter?.abort().catch(() => {});
       throw err;
     } finally {
       await runWithBoundedRollback(

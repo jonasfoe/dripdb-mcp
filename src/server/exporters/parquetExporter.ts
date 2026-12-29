@@ -232,6 +232,7 @@ export class ParquetExporter implements RowExporter {
         overwrite: this.opts.overwrite,
         ramThresholdBytes: this.opts.ramThresholdBytes,
         chunkBytes: this.opts.chunkBytes,
+        stagePath: this.opts.stagePath,
       });
       fileStream = this.sink.writable;
     } else {
@@ -305,6 +306,7 @@ export class ParquetExporter implements RowExporter {
           overwrite: this.opts.overwrite,
           ramThresholdBytes: this.opts.ramThresholdBytes,
           chunkBytes: this.opts.chunkBytes,
+          stagePath: this.opts.stagePath,
         });
         this.sink = sink;
         await new Promise<void>((resolve, reject) => {

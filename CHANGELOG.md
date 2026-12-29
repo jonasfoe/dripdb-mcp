@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Disabled HTTP route revocation & session-init race:** Removed HTTP routes and revoked Bearer tokens immediately when connections are disabled, rejected disabled connections in `resolveMcpServerDefinition`, and added a per-route generation counter so in-flight session initializations cannot race policy invalidations.
+- **PostgreSQL `DATE`/`TIMESTAMP` precision & TZ offsets:** Preserved raw PostgreSQL `DATE`, `TIMESTAMP`, and `TIMESTAMPTZ` text via identity OID parsers (preventing UTC+ day shifts and sub-millisecond truncation) and parsed `±HH` and `±HH:MM:SS` timezone offsets.
+- **Export timeout/abort cleanup:** Destroyed active database streams and aborted exporters in the outer `catch` path on `export_query` timeouts or cancellations.
+- **Non-clobbering disk-spilled staging & worker `.enc` cleanup:** Opened staged `.enc` files with `O_NOFOLLOW`, published non-overwrite disk-spilled exports via `link()` + `unlink()` (refusing to clobber existing targets), and cleaned up staged `.enc` files from the main thread after terminating aborted Parquet workers.
+
 ## [0.1.2] - 2026-12-29
 
 ### Security

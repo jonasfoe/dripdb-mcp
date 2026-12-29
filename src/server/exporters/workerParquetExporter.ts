@@ -1,3 +1,4 @@
+import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import { Worker } from "worker_threads";
@@ -25,6 +26,7 @@ export class WorkerParquetExporter implements RowExporter {
   private readonly pending = new Map<number, PendingRequest>();
   private readonly chunkSize: number;
   private readonly staged: boolean;
+  private readonly stagePath: string | undefined;
 
   private buffer: unknown[][] = [];
   private nextId = 1;
@@ -41,10 +43,20 @@ export class WorkerParquetExporter implements RowExporter {
     opts?: ExporterOptions
   ) {
     this.staged = opts?.staged === true;
+    this.stagePath = this.staged
+      ? opts?.stagePath ??
+        path.join(
+          path.dirname(outputPath),
+          `.dripdb-stage-${process.pid}-${crypto.randomBytes(8).toString("hex")}.enc`
+        )
+      : undefined;
     this.chunkSize = Math.max(
       1,
       Math.min(DEFAULT_WORKER_CHUNK_SIZE, opts?.batchSize ?? DEFAULT_WORKER_CHUNK_SIZE)
     );
+    const workerOpts = this.stagePath
+      ? { ...opts, stagePath: this.stagePath }
+      : opts;
     const workerScript = path.join(__dirname, "parquet-exporter.cjs");
     this.worker = new Worker(workerScript, {
       env: {},
@@ -52,7 +64,7 @@ export class WorkerParquetExporter implements RowExporter {
         mode: "dripdb-parquet-worker",
         outputPath,
         columns,
-        opts,
+        opts: workerOpts,
       },
     });
 
@@ -178,6 +190,8 @@ export class WorkerParquetExporter implements RowExporter {
     await this.exitPromise;
     if (!this.staged) {
       await fs.promises.rm(this.outputPath, { force: true }).catch(() => {});
+    } else if (this.stagePath) {
+      await fs.promises.rm(this.stagePath, { force: true }).catch(() => {});
     }
   }
 }

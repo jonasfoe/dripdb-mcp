@@ -33,4 +33,5 @@ export interface ExporterOptions {
   overwrite?: boolean;
   ramThresholdBytes?: number;
   chunkBytes?: number;
+  stagePath?: string;
 }
