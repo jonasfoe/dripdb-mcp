@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-29
+
 ### Fixed
 - **Parquet duplicate column names:** Deduplicated colliding SQL column names (`id`, `id_2`, …) in Parquet exports instead of crashing Arrow table construction.
 - **`getServerInfo` safe connection release:** Used guarded/taint-aware release in PostgreSQL and MySQL `getServerInfo` to prevent double-releasing or returning destroyed connections to the pool after timeout/abort.
