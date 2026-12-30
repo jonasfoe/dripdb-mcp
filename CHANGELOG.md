@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-30
+
 ### Fixed
 - **Idle pool eviction, TCP keepalive & bounded session setup:** Enabled idle connection eviction (`maxIdle` / `idleTimeout`), TCP keepalive, bounded MySQL pool checkout (`acquireConnection`), and moved session setup (`prepareReadOnlySession` / `prepareReadOnlyTx` and write transaction setup) inside the timeout/abort guard so half-open sockets cannot stall MCP queries.
 
