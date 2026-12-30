@@ -184,6 +184,9 @@ export class PostgresAdapter implements DbAdapter {
       password: config.password,
       ...buildPostgresTlsConfig(config.ssl, config.sslCertFingerprint256),
       connectionTimeoutMillis: Math.min(10_000, config.queryTimeoutMs),
+      idleTimeoutMillis: 30_000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 15_000,
       max: config.maxConcurrentQueries + 1,
     });
     this.pool.on("error", (err) => {
@@ -314,19 +317,20 @@ export class PostgresAdapter implements DbAdapter {
     const release = this.makeGuardedRelease(client);
     let tainted = false;
     try {
-      await this.prepareReadOnlyTx(client);
       const res = await this.withAbortHandler(
         client,
         signal,
-        () =>
-          client.query<{ nspname: string }>(
+        async () => {
+          await this.prepareReadOnlyTx(client);
+          return client.query<{ nspname: string }>(
             `SELECT nspname
              FROM pg_namespace
              WHERE nspname NOT IN ('pg_catalog', 'information_schema')
                AND nspname NOT LIKE 'pg_toast%'
                AND nspname NOT LIKE 'pg_temp_%'
              ORDER BY nspname ASC`
-          ),
+          );
+        },
         release
       );
       return res.rows.map((r) => String(r.nspname));
@@ -353,12 +357,12 @@ export class PostgresAdapter implements DbAdapter {
     const release = this.makeGuardedRelease(client);
     let tainted = false;
     try {
-      await this.prepareReadOnlyTx(client);
       const res = await this.withAbortHandler(
         client,
         signal,
-        () =>
-          client.query<{
+        async () => {
+          await this.prepareReadOnlyTx(client);
+          return client.query<{
             table_schema: string;
             table_name: string;
             table_type: string;
@@ -386,7 +390,8 @@ export class PostgresAdapter implements DbAdapter {
                }
              ORDER BY n.nspname ASC, c.relname ASC`,
             targetSchema ? [targetSchema] : []
-          ),
+          );
+        },
         release
       );
 
@@ -421,12 +426,12 @@ export class PostgresAdapter implements DbAdapter {
     const release = this.makeGuardedRelease(client);
     let tainted = false;
     try {
-      await this.prepareReadOnlyTx(client);
       const res = await this.withAbortHandler(
         client,
         signal,
-        () =>
-          client.query<{
+        async () => {
+          await this.prepareReadOnlyTx(client);
+          return client.query<{
             column_name: string;
             data_type: string;
             udt_name: string;
@@ -454,7 +459,8 @@ export class PostgresAdapter implements DbAdapter {
              WHERE c.table_schema = $1 AND c.table_name = $2
              ORDER BY c.ordinal_position ASC`,
             [targetSchema, table]
-          ),
+          );
+        },
         release
       );
 
@@ -495,12 +501,12 @@ export class PostgresAdapter implements DbAdapter {
     const release = this.makeGuardedRelease(client);
     let tainted = false;
     try {
-      await this.prepareReadOnlyTx(client);
       const res = await this.withAbortHandler(
         client,
         signal,
-        () =>
-          client.query<{
+        async () => {
+          await this.prepareReadOnlyTx(client);
+          return client.query<{
             index_name: string;
             is_unique: boolean;
             is_primary: boolean;
@@ -526,7 +532,8 @@ export class PostgresAdapter implements DbAdapter {
                AND ord.n <= ix.indnkeyatts
              ORDER BY ix.indisprimary DESC, idx.relname ASC, ord.n ASC`,
             [targetSchema, table]
-          ),
+          );
+        },
         release
       );
 
@@ -591,13 +598,13 @@ export class PostgresAdapter implements DbAdapter {
     const effectiveMaxPayloadBytes =
       options?.maxPayloadBytes ?? this.config.maxPayloadBytes;
     try {
-      await this.prepareReadOnlyTx(client);
       const effectiveMax = Math.min(maxRows, this.config.maxPreviewRows);
 
       return await this.withAbortHandler(
         client,
         signal,
-        () => {
+        async () => {
+          await this.prepareReadOnlyTx(client);
           return new Promise<QueryPreviewResult>((resolve, reject) => {
             const qs = new QueryStream(sql, [], { rowMode: "array" });
             const stream = client.query(qs);
@@ -728,7 +735,6 @@ export class PostgresAdapter implements DbAdapter {
     try {
       const exportTimeoutMs =
         this.config.exportTimeoutMs ?? this.config.queryTimeoutMs;
-      await this.prepareReadOnlyTx(client, exportTimeoutMs);
       const effectiveMaxRows = resolveEffectiveExportRowCap(
         maxRows,
         this.config.maxExportRows
@@ -739,7 +745,8 @@ export class PostgresAdapter implements DbAdapter {
       return await this.withAbortHandler(
         client,
         signal,
-        () => {
+        async () => {
+          await this.prepareReadOnlyTx(client, exportTimeoutMs);
           return new Promise<ExportResult>((resolve, reject) => {
             const qs = new QueryStream(sql, [], { rowMode: "array" });
             const stream = client.query(qs);
@@ -947,18 +954,19 @@ export class PostgresAdapter implements DbAdapter {
     let tainted = false;
 
     try {
-      await client.query("BEGIN");
-      await client.query(`SET LOCAL statement_timeout = ${this.config.queryTimeoutMs}`);
       // Passing values: [] forces PostgreSQL's Extended Query Protocol, rejecting multi-statement strings at the wire level.
       const res = await this.withAbortHandler(
         client,
         signal,
-        () =>
-          client.query<unknown[]>({
+        async () => {
+          await client.query("BEGIN");
+          await client.query(`SET LOCAL statement_timeout = ${this.config.queryTimeoutMs}`);
+          return client.query<unknown[]>({
             text: sql,
             values: [],
             rowMode: "array",
-          }),
+          });
+        },
         release
       );
 

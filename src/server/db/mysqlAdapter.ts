@@ -327,6 +327,10 @@ export class MysqlAdapter implements DbAdapter {
       ...(config.ssl === "disable" ? { allowPublicKeyRetrieval: true } : {}),
       connectTimeout: Math.min(10_000, config.queryTimeoutMs),
       connectionLimit: config.maxConcurrentQueries + 1,
+      maxIdle: Math.max(1, Math.min(2, config.maxConcurrentQueries)),
+      idleTimeout: 30_000,
+      enableKeepAlive: true,
+      keepAliveInitialDelay: 15_000,
       multipleStatements: false,
       supportBigNumbers: true,
       bigNumberStrings: true,
@@ -488,19 +492,74 @@ export class MysqlAdapter implements DbAdapter {
     });
   }
 
+  private acquireConnection(
+    signal?: AbortSignal
+  ): Promise<mysql.PoolConnection> {
+    if (signal?.aborted) {
+      return Promise.reject(new Error("Query cancelled by client."));
+    }
+    const timeoutMs = Math.min(10_000, this.config.queryTimeoutMs);
+    return new Promise<mysql.PoolConnection>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error("Query cancelled by client."));
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(
+          new Error(
+            `Timed out after ${timeoutMs} ms acquiring MySQL/MariaDB pooled connection.`
+          )
+        );
+      }, Math.max(100, timeoutMs));
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      this.pool.getConnection().then(
+        (conn) => {
+          if (settled) {
+            try {
+              conn.release();
+            } catch {
+              this.destroyPoolConn(conn);
+            }
+            return;
+          }
+          settled = true;
+          cleanup();
+          resolve(conn);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        }
+      );
+    });
+  }
+
   public async listSchemas(signal?: AbortSignal): Promise<string[]> {
-    const conn = await this.pool.getConnection();
+    const conn = await this.acquireConnection(signal);
     let tainted = false;
     try {
-      await this.prepareReadOnlySession(conn);
-      const [rows] = await this.withTimeoutAndAbort(conn, signal, () =>
-        conn.query<mysql.RowDataPacket[]>(
+      const [rows] = await this.withTimeoutAndAbort(conn, signal, async () => {
+        await this.prepareReadOnlySession(conn);
+        return conn.query<mysql.RowDataPacket[]>(
           `SELECT SCHEMA_NAME
            FROM information_schema.SCHEMATA
            WHERE SCHEMA_NAME NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
            ORDER BY SCHEMA_NAME ASC`
-        )
-      );
+        );
+      });
       return rows.map((r) => String(r.SCHEMA_NAME));
     } catch (err) {
       tainted = true;
@@ -521,19 +580,19 @@ export class MysqlAdapter implements DbAdapter {
     signal?: AbortSignal
   ): Promise<TableSummary[]> {
     const targetSchema = schema?.trim() || this.config.database;
-    const conn = await this.pool.getConnection();
+    const conn = await this.acquireConnection(signal);
     let tainted = false;
     try {
-      await this.prepareReadOnlySession(conn);
-      const [rows] = await this.withTimeoutAndAbort(conn, signal, () =>
-        conn.query<mysql.RowDataPacket[]>(
+      const [rows] = await this.withTimeoutAndAbort(conn, signal, async () => {
+        await this.prepareReadOnlySession(conn);
+        return conn.query<mysql.RowDataPacket[]>(
           `SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, TABLE_ROWS
            FROM information_schema.TABLES
            WHERE TABLE_SCHEMA = ?
            ORDER BY TABLE_NAME ASC`,
           [targetSchema]
-        )
-      );
+        );
+      });
       return rows.map((r) => ({
         schema: String(r.TABLE_SCHEMA),
         name: String(r.TABLE_NAME),
@@ -564,19 +623,19 @@ export class MysqlAdapter implements DbAdapter {
     signal?: AbortSignal
   ): Promise<ColumnDescription[]> {
     const targetSchema = schema?.trim() || this.config.database;
-    const conn = await this.pool.getConnection();
+    const conn = await this.acquireConnection(signal);
     let tainted = false;
     try {
-      await this.prepareReadOnlySession(conn);
-      const [rows] = await this.withTimeoutAndAbort(conn, signal, () =>
-        conn.query<mysql.RowDataPacket[]>(
+      const [rows] = await this.withTimeoutAndAbort(conn, signal, async () => {
+        await this.prepareReadOnlySession(conn);
+        return conn.query<mysql.RowDataPacket[]>(
           `SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, EXTRA
            FROM information_schema.COLUMNS
            WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
            ORDER BY ORDINAL_POSITION ASC`,
           [targetSchema, table]
-        )
-      );
+        );
+      });
       if (rows.length === 0) {
         throw new Error(
           `Table '${table}' not found in database '${targetSchema}'.`
@@ -614,19 +673,19 @@ export class MysqlAdapter implements DbAdapter {
     signal?: AbortSignal
   ): Promise<IndexDescription[]> {
     const targetSchema = schema?.trim() || this.config.database;
-    const conn = await this.pool.getConnection();
+    const conn = await this.acquireConnection(signal);
     let tainted = false;
     try {
-      await this.prepareReadOnlySession(conn);
-      const [rows] = await this.withTimeoutAndAbort(conn, signal, () =>
-        conn.query<mysql.RowDataPacket[]>(
+      const [rows] = await this.withTimeoutAndAbort(conn, signal, async () => {
+        await this.prepareReadOnlySession(conn);
+        return conn.query<mysql.RowDataPacket[]>(
           `SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE, INDEX_TYPE, SEQ_IN_INDEX
            FROM information_schema.STATISTICS
            WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
            ORDER BY (INDEX_NAME = 'PRIMARY') DESC, INDEX_NAME ASC, SEQ_IN_INDEX ASC`,
           [targetSchema, table]
-        )
-      );
+        );
+      });
       return groupIndexRows(
         rows.map((r) => {
           const name = String(r.INDEX_NAME ?? "");
@@ -683,7 +742,7 @@ export class MysqlAdapter implements DbAdapter {
     signal?: AbortSignal,
     options?: RunQueryOptions
   ): Promise<QueryPreviewResult> {
-    const conn = await this.pool.getConnection();
+    const conn = await this.acquireConnection(signal);
     const start = performance.now();
     let tainted = false;
     const effectiveMaxCellBytes =
@@ -691,10 +750,10 @@ export class MysqlAdapter implements DbAdapter {
     const effectiveMaxPayloadBytes =
       options?.maxPayloadBytes ?? this.config.maxPayloadBytes;
     try {
-      await this.prepareReadOnlySession(conn);
       const effectiveMax = Math.min(maxRows, this.config.maxPreviewRows);
 
-      return await this.withTimeoutAndAbort(conn, signal, () => {
+      return await this.withTimeoutAndAbort(conn, signal, async () => {
+        await this.prepareReadOnlySession(conn);
         return new Promise<QueryPreviewResult>((resolve, reject) => {
           const stream = openMysqlRowStream(conn, sql);
           let columns: Array<{ name: string; type: string }> = [];
@@ -789,7 +848,7 @@ export class MysqlAdapter implements DbAdapter {
     options?: ExportQueryOptions
   ): Promise<ExportResult> {
     assertReadOnlySql(sql, "mysql", { allowMeta: false });
-    const conn = await this.pool.getConnection();
+    const conn = await this.acquireConnection(signal);
     const start = performance.now();
     let exporter: RowExporter | null = null;
     const cleanup: {
@@ -808,7 +867,6 @@ export class MysqlAdapter implements DbAdapter {
     try {
       const exportTimeoutMs =
         this.config.exportTimeoutMs ?? this.config.queryTimeoutMs;
-      await this.prepareReadOnlySession(conn, exportTimeoutMs);
       const effectiveMaxRows = resolveEffectiveExportRowCap(
         maxRows,
         this.config.maxExportRows
@@ -819,7 +877,8 @@ export class MysqlAdapter implements DbAdapter {
       return await this.withTimeoutAndAbort(
         conn,
         signal,
-        () => {
+        async () => {
+        await this.prepareReadOnlySession(conn, exportTimeoutMs);
         return new Promise<ExportResult>((resolve, reject) => {
           const stream = openMysqlRowStream(conn, sql);
           cleanup.stream = stream;
@@ -1015,36 +1074,40 @@ export class MysqlAdapter implements DbAdapter {
       assertDryRunSafeWriteSql(sql, "mysql");
     }
 
-    const conn = await this.pool.getConnection();
+    const conn = await this.acquireConnection(signal);
     const start = performance.now();
     let txFinished = false;
     let tainted = false;
 
     try {
-      await conn.query("SET SESSION transaction_read_only = 0");
-      const maria = await this.detectServerFlavor(conn);
-      try {
-        if (maria) {
-          const seconds = Math.max(1, this.config.queryTimeoutMs / 1000);
-          await conn.query(`SET SESSION max_statement_time = ${seconds}`);
-        } else {
-          await conn.query(`SET SESSION max_execution_time = ${this.config.queryTimeoutMs}`);
-        }
-      } catch (err) {
-        logServer(
-          "warn",
-          `Could not apply server-side timeout variable for write; relying on client-side KILL QUERY: ${
-            err instanceof Error ? err.message : String(err)
-          }`
-        );
-      }
+      const [resultOrRows, fields] = await this.withTimeoutAndAbort(
+        conn,
+        signal,
+        async () => {
+          await conn.query("SET SESSION transaction_read_only = 0");
+          const maria = await this.detectServerFlavor(conn);
+          try {
+            if (maria) {
+              const seconds = Math.max(1, this.config.queryTimeoutMs / 1000);
+              await conn.query(`SET SESSION max_statement_time = ${seconds}`);
+            } else {
+              await conn.query(`SET SESSION max_execution_time = ${this.config.queryTimeoutMs}`);
+            }
+          } catch (err) {
+            logServer(
+              "warn",
+              `Could not apply server-side timeout variable for write; relying on client-side KILL QUERY: ${
+                err instanceof Error ? err.message : String(err)
+              }`
+            );
+          }
 
-      await conn.query("START TRANSACTION");
-      const [resultOrRows, fields] = await this.withTimeoutAndAbort(conn, signal, () =>
-        conn.query<mysql.ResultSetHeader | mysql.RowDataPacket[]>({
-          sql,
-          rowsAsArray: true,
-        })
+          await conn.query("START TRANSACTION");
+          return conn.query<mysql.ResultSetHeader | mysql.RowDataPacket[]>({
+            sql,
+            rowsAsArray: true,
+          });
+        }
       );
 
       if (dryRun) {
