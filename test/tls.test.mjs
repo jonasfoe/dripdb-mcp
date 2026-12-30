@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { Duplex } from "node:stream";
 import test from "node:test";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
@@ -298,17 +299,40 @@ async function startMockMysqlStartTlsServer({ key, cert }) {
       if (rx.length < 4 + len) return;
       sock.removeAllListeners("data");
       const leftover = rx.subarray(4 + len);
-      const tlsSock = new tls.TLSSocket(sock, {
+      const tlsUnderlying =
+        leftover.length > 0
+          ? (() => {
+              const bridge = new Duplex({
+                read() {
+                  sock.resume();
+                },
+                write(data, enc, cb) {
+                  sock.write(data, enc, cb);
+                },
+                final(cb) {
+                  sock.end(cb);
+                },
+              });
+              bridge.push(leftover);
+              sock.on("data", (d) => {
+                if (!bridge.push(d)) {
+                  sock.pause();
+                }
+              });
+              sock.on("end", () => bridge.push(null));
+              sock.on("error", (err) => bridge.destroy(err));
+              sock.on("close", () => {
+                if (!bridge.destroyed) bridge.destroy();
+              });
+              return bridge;
+            })()
+          : sock;
+      const tlsSock = new tls.TLSSocket(tlsUnderlying, {
         isServer: true,
         secureContext: tls.createSecureContext({ key, cert }),
       });
       sockets.add(tlsSock);
       tlsSock.once("close", () => sockets.delete(tlsSock));
-      if (leftover.length > 0) {
-        sock.pause();
-        sock.unshift(leftover);
-        sock.resume();
-      }
       tlsSock.on("error", () => {});
       let authBuf = Buffer.alloc(0);
       let authDone = false;
