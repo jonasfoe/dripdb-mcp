@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5] - 2027-01-01
+
 ### Fixed
 - **Read-only & `dry_run` SQL guardrail bypasses:** Rejected data-modifying CTEs, CTE-prefixed DML, `EXPLAIN ANALYZE` wrapping mutating CTEs, dangerous server-side file/admin functions (`pg_read_file`, `pg_read_binary_file`, `pg_ls_dir`, `pg_stat_file`, `lo_import`, `lo_export`, `pg_terminate_backend`, `pg_cancel_backend`, `pg_reload_conf`, `pg_rotate_logfile`, `dblink*`, and MySQL `LOAD_FILE`), and PostgreSQL `SELECT ... INTO` in read-only paths (and classified `SELECT ... INTO` as DDL). Also rejected non-transactional PostgreSQL statements (`CREATE`/`DROP`/`ALTER SUBSCRIPTION`, `ALTER DATABASE`, leading `SELECT`, and side-effecting function calls like `setval`, `pg_terminate_backend`, and `lo_export`) in `dry_run` mode.
 - **Symlinked export directory escape:** Rejected `.dripdb-exports` default directories (and export roots) that are symlinks pointing to the workspace root, an ancestor, or outside the expected directory boundary instead of silently returning the symlinked target.
