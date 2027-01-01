@@ -1,5 +1,4 @@
 import * as crypto from "crypto";
-import * as path from "path";
 import * as vscode from "vscode";
 import { DripDbMcpConfigPanel } from "./configPanel";
 import { createCredentialRequest, receiveConnectionParams } from "./credentialInbox";

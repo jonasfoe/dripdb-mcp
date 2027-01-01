@@ -7,6 +7,7 @@ node_modules/**
 tsconfig.json
 tsconfig.webview.json
 esbuild.config.js
+.oxlintrc.json
 **/*.ts
 **/*.map
 dist/core.cjs

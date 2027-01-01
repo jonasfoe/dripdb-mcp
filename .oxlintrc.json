@@ -1,0 +1,21 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript"],
+  "categories": {
+    "correctness": "off",
+    "suspicious": "off",
+    "pedantic": "off",
+    "perf": "off",
+    "style": "off",
+    "restriction": "off",
+    "nursery": "off"
+  },
+  "rules": {
+    "typescript/no-floating-promises": "error",
+    "typescript/no-misused-promises": "error",
+    "no-async-promise-executor": "error",
+    "no-unreachable": "error",
+    "no-constant-binary-expression": "error"
+  },
+  "ignorePatterns": ["dist/**", "out/**", "node_modules/**", "test/**", "scripts/**"]
+}
