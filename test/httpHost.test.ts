@@ -1,24 +1,15 @@
 import assert from "node:assert/strict";
 import http from "node:http";
-import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const rootDir = path.resolve(__dirname, "..");
-
-const require = createRequire(import.meta.url);
-const {
-  buildConfigFromConnectionParams,
-  DEFAULT_TOOL_POLICIES,
-  detectLoopbackProxyHazard,
-  DripDbMcpHttpHost,
-} = require(path.join(rootDir, "dist", "core.cjs"));
+import { onTestFinished, test } from "vitest";
+import { DEFAULT_TOOL_POLICIES } from "../src/policy";
+import { buildConfigFromConnectionParams } from "../src/server/config";
+import { DripDbMcpHttpHost } from "../src/server/httpHost";
+import { detectLoopbackProxyHazard } from "../src/serverDefinition";
 
 function rawHttpRequest({ port, path: reqPath, method = "POST", headers = {}, body = "{}" }) {
   return new Promise((resolve, reject) => {
@@ -155,7 +146,7 @@ test("detectLoopbackProxyHazard and buildConfigFromConnectionParams validate saf
   );
 });
 
-test("DripDbMcpHttpHost enforces loopback security, supports SSE elicitation, and tears down adapters cleanly", async (t) => {
+test("DripDbMcpHttpHost enforces loopback security, supports SSE elicitation, and tears down adapters cleanly", async () => {
   let adapterCloses = 0;
   let queryCalls = 0;
 
@@ -203,7 +194,7 @@ test("DripDbMcpHttpHost enforces loopback security, supports SSE elicitation, an
       },
     }),
   });
-  t.after(async () => {
+  onTestFinished(async () => {
     await host.close();
   });
 
@@ -375,7 +366,7 @@ test("DripDbMcpHttpHost enforces loopback security, supports SSE elicitation, an
   await clientNoElicit.close().catch(() => {});
 });
 
-test("DripDbMcpHttpHost shares rateLimiter and concurrencyLimiter across sessions on the same connection", async (t) => {
+test("DripDbMcpHttpHost shares rateLimiter and concurrencyLimiter across sessions on the same connection", async () => {
   let inFlight = 0;
   let peakInFlight = 0;
 
@@ -417,7 +408,7 @@ test("DripDbMcpHttpHost shares rateLimiter and concurrencyLimiter across session
     }),
   });
   const clients = [];
-  t.after(async () => {
+  onTestFinished(async () => {
     await Promise.allSettled(clients.map((c) => c.close()));
     await host.close();
   });
@@ -495,7 +486,7 @@ test("DripDbMcpHttpHost shares rateLimiter and concurrencyLimiter across session
   assert.match(res3.content[0].text, /Rate limit exceeded/i);
 });
 
-test("DripDbMcpHttpHost rebinds preferredPort, preserves persisted Bearer token, and falls back on EADDRINUSE", async (t) => {
+test("DripDbMcpHttpHost rebinds preferredPort, preserves persisted Bearer token, and falls back on EADDRINUSE", async () => {
   const makeStubAdapter = () => ({
     async getServerInfo() {
       return { engine: "MySQL", version: "8.0.40" };
@@ -571,7 +562,7 @@ test("DripDbMcpHttpHost rebinds preferredPort, preserves persisted Bearer token,
 
   const hosts = [];
   const clients = [];
-  t.after(async () => {
+  onTestFinished(async () => {
     await Promise.allSettled(clients.map((c) => c.close()));
     await Promise.allSettled(hosts.map((h) => h.close()));
   });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import test from "node:test";
+import { test } from "vitest";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -138,7 +138,8 @@ test("required runtime assets, manifest fields, and .vscodeignore rules are vali
       .filter((line) => line.length > 0 && !line.startsWith("#"))
   );
 
-  assert.equal(rules.has("dist/core.cjs"), true);
+  assert.equal(rules.has("vitest.config.mts"), true);
+  assert.equal(rules.has("coverage/**"), true);
   assert.equal(rules.has("tsconfig.webview.json"), true);
   assert.equal(rules.has("dist/config-panel.js"), false);
   assert.equal(rules.has("media/configPanel.css"), false);

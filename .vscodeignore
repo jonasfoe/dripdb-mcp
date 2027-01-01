@@ -10,6 +10,7 @@ esbuild.config.js
 .oxlintrc.json
 **/*.ts
 **/*.map
-dist/core.cjs
+vitest.config.mts
+coverage/**
 assets/**
 **/*.mp4

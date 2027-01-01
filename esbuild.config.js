@@ -31,19 +31,6 @@ const parquetExporterBuild = {
 };
 
 /** @type {import('esbuild').BuildOptions} */
-const coreBuild = {
-  entryPoints: ["src/core.ts"],
-  bundle: true,
-  outfile: "dist/core.cjs",
-  platform: "node",
-  format: "cjs",
-  target: "node20",
-  external: ["pg-native"],
-  sourcemap: !production,
-  minify: production,
-};
-
-/** @type {import('esbuild').BuildOptions} */
 const configPanelBuild = {
   entryPoints: ["src/webview/configPanel.ts"],
   bundle: true,
@@ -70,17 +57,15 @@ function copyWasmAsset() {
 
 async function main() {
   if (watch) {
-    const [extCtx, parquetCtx, coreCtx, panelCtx] = await Promise.all([
+    const [extCtx, parquetCtx, panelCtx] = await Promise.all([
       esbuild.context(extensionBuild),
       esbuild.context(parquetExporterBuild),
-      esbuild.context(coreBuild),
       esbuild.context(configPanelBuild),
     ]);
     copyWasmAsset();
     await Promise.all([
       extCtx.watch(),
       parquetCtx.watch(),
-      coreCtx.watch(),
       panelCtx.watch(),
     ]);
     console.log("Watching for changes...");
@@ -88,7 +73,6 @@ async function main() {
     await Promise.all([
       esbuild.build(extensionBuild),
       esbuild.build(parquetExporterBuild),
-      esbuild.build(coreBuild),
       esbuild.build(configPanelBuild),
     ]);
     copyWasmAsset();

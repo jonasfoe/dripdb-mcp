@@ -57,7 +57,10 @@ export class WorkerParquetExporter implements RowExporter {
     const workerOpts = this.stagePath
       ? { ...opts, stagePath: this.stagePath }
       : opts;
-    const workerScript = path.join(__dirname, "parquet-exporter.cjs");
+    const localWorkerScript = path.join(__dirname, "parquet-exporter.cjs");
+    const workerScript = fs.existsSync(localWorkerScript)
+      ? localWorkerScript
+      : path.resolve(__dirname, "..", "..", "..", "dist", "parquet-exporter.cjs");
     this.worker = new Worker(workerScript, {
       env: {},
       workerData: {

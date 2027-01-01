@@ -1,25 +1,25 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { createRequire } from "node:module";
+import { test } from "vitest";
+import { applyBooleanColumnOverrides } from "../src/server/db/adapter";
+import { mapMysqlFieldToExportColumn } from "../src/server/db/mysqlAdapter";
+import { createRowExporter } from "../src/server/exporters";
+import {
+  parseDateToDays,
+  parseDecimalToInt128Words,
+  parseTimestampToMicros,
+} from "../src/server/exporters/decimal";
+import { StagedFileSink } from "../src/server/exporters/stagedFileSink";
+import { WorkerParquetExporter } from "../src/server/exporters/workerParquetExporter";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
 const require = createRequire(import.meta.url);
-const {
-  applyBooleanColumnOverrides,
-  createRowExporter,
-  mapMysqlFieldToExportColumn,
-  parseDateToDays,
-  parseDecimalToInt128Words,
-  parseTimestampToMicros,
-  StagedFileSink,
-  WorkerParquetExporter,
-} = require(path.join(rootDir, "dist", "core.cjs"));
 const { readParquetFile } = require(
   path.join(rootDir, "dist", "parquet-exporter.cjs")
 );

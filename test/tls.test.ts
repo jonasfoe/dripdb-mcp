@@ -2,30 +2,23 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { createRequire } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { Duplex } from "node:stream";
-import test from "node:test";
 import tls from "node:tls";
-import { fileURLToPath } from "node:url";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const rootDir = path.resolve(__dirname, "..");
-
-const require = createRequire(import.meta.url);
-const {
-  buildConfigFromConnectionParams,
+import { onTestFinished, test } from "vitest";
+import { DEFAULT_TOOL_POLICIES } from "../src/policy";
+import { buildConfigFromConnectionParams } from "../src/server/config";
+import { MysqlAdapter } from "../src/server/db/mysqlAdapter";
+import { PostgresAdapter } from "../src/server/db/postgresAdapter";
+import {
   buildMysqlTlsOptions,
   buildPostgresTlsConfig,
   computeCertFingerprint256,
-  DEFAULT_TOOL_POLICIES,
-  MysqlAdapter,
   normalizeCertFingerprint256,
   PinnedPostgresTlsStream,
-  PostgresAdapter,
-} = require(path.join(rootDir, "dist", "core.cjs"));
+} from "../src/server/db/tls";
 
 function generateCertFixtures(dir) {
   const run = (args) => execFileSync("openssl", args, { cwd: dir, stdio: "pipe" });
@@ -399,9 +392,9 @@ test("TLS config builders in dripdb-mcp enforce require verifyIdentity and fail 
   assert.throws(() => buildPostgresTlsConfig("pin-cert", ""), /pin-cert/i);
 });
 
-test("MysqlAdapter and PostgresAdapter enforce pinned server certificates pre-auth", async (t) => {
+test("MysqlAdapter and PostgresAdapter enforce pinned server certificates pre-auth", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dripdb-mcp-tls-test-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  onTestFinished(() => fs.rmSync(dir, { recursive: true, force: true }));
   const fx = generateCertFixtures(dir);
   const exportDir = path.join(dir, "exports");
 

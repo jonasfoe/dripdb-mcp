@@ -1,26 +1,24 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { createRequire } from "node:module";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import {
   ElicitRequestSchema,
   ProgressNotificationSchema,
 } from "@modelcontextprotocol/sdk/types.js";
+import { test } from "vitest";
+import { createRowExporter } from "../src/server/exporters";
+import { assertExplainableSql } from "../src/server/guardrails";
+import { createDripDbMcpServer } from "../src/server/server";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
 const require = createRequire(import.meta.url);
-const {
-  assertExplainableSql,
-  createDripDbMcpServer,
-  createRowExporter,
-} = require(path.join(rootDir, "dist", "core.cjs"));
 const { readParquetFile } = require(
   path.join(rootDir, "dist", "parquet-exporter.cjs")
 );

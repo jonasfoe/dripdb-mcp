@@ -1,20 +1,17 @@
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
 import * as fc from "fast-check";
-
-const require = createRequire(import.meta.url);
-const {
+import { test } from "vitest";
+import {
   assertDryRunSafeWriteSql,
   assertExplainableSql,
   assertReadOnlySql,
   assertSingleSqlStatement,
   isDdlSqlStatement,
   resolveExportDirectory,
-  tokenizeSql,
-} = require("../dist/core.cjs");
+} from "../src/server/guardrails";
+import { tokenizeSql } from "../src/server/sqlTokenizer";
 
 const RUNS = 200;
 

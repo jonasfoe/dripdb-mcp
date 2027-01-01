@@ -2,75 +2,83 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
-import { fileURLToPath } from "node:url";
-import { createRequire } from "node:module";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const rootDir = path.resolve(__dirname, "..");
-
-const require = createRequire(import.meta.url);
-const {
+import { onTestFinished, test } from "vitest";
+import {
+  createCredentialRequest,
+  receiveConnectionParams,
+} from "../src/credentialInbox";
+import {
   ALLOWED_POLICIES_BY_TOOL,
+  computePolicyVersionSuffix,
+  createDefaultToolPolicies,
+  DEFAULT_TOOL_POLICIES,
+  sanitizeToolGate,
+  sanitizeToolPolicies,
+  summarizeToolPolicies,
+  TOOL_PRESETS,
+} from "../src/policy";
+import { SelectionStore } from "../src/selectionStore";
+import { buildServerLabel } from "../src/serverDefinition";
+import {
+  buildConfigFromConnectionParams,
+  setServerLogger,
+} from "../src/server/config";
+import {
+  buildConnectionSkillResourceMarkdown,
+  buildServerInstructions,
+  CUSTOM_NOTES_MAX_BYTES,
+  DB_SKILL_MAX_BYTES,
+  DB_SKILL_MAX_ROWS,
+  evaluateGuidanceHealth,
+  formatDbSkillRows,
+  inspectDbSkillFromAdapter,
+  isValidSkillTableName,
+  loadDbSkillFromAdapter,
+  sanitizeDbSkillTableName,
+} from "../src/server/dbSkill";
+import {
+  ELICITATION_TIMEOUT_MS,
+  executeWithPolicy,
+  formatBeforeExecutionMessage,
+  formatMarkdownTable,
+  formatResultReviewMessage,
+  formatSqlForDisplay,
+} from "../src/server/elicitation";
+import {
   assertDryRunSafeWriteSql,
   assertExplainableSql,
   assertExportTargetAvailable,
   assertReadOnlySql,
   assertSingleSqlStatement,
-  buildConfigFromConnectionParams,
-  buildConnectionSkillResourceMarkdown,
-  buildServerInstructions,
-  buildServerLabel,
-  computePolicyVersionSuffix,
   ConcurrencyLimiter,
-  createCredentialRequest,
-  createDefaultToolPolicies,
-  DEFAULT_STAGE_CHUNK_BYTES,
-  DEFAULT_STAGE_RAM_THRESHOLD_BYTES,
-  DEFAULT_TOOL_POLICIES,
-  CUSTOM_NOTES_MAX_BYTES,
-  DB_SKILL_MAX_BYTES,
-  DB_SKILL_MAX_ROWS,
-  ELICITATION_TIMEOUT_MS,
   estimateRowBytes,
-  evaluateGuidanceHealth,
-  executeWithPolicy,
-  formatBeforeExecutionMessage,
-  formatDbSkillRows,
-  formatDelimitedRow,
-  formatMarkdownTable,
-  formatQueryTimeoutError,
-  formatResultReviewMessage,
-  formatSqlForDisplay,
-  formatTransientDbError,
-  groupIndexRows,
-  inspectDbSkillFromAdapter,
   isDdlSqlStatement,
-  isServerQueryTimeoutError,
-  isValidSkillTableName,
-  loadDbSkillFromAdapter,
-  normalizeMysqlScriptResults,
-  normalizePgScriptResults,
-  raceWithCancelGrace,
-  receiveConnectionParams,
   resolveExportDirectory,
   resolveExportPath,
+  TokenBucketRateLimiter,
+  truncateCell,
+} from "../src/server/guardrails";
+import { formatDelimitedRow, groupIndexRows } from "../src/server/db/adapter";
+import { normalizeMysqlScriptResults } from "../src/server/db/mysqlAdapter";
+import { normalizePgScriptResults } from "../src/server/db/postgresAdapter";
+import {
+  formatQueryTimeoutError,
+  formatTransientDbError,
+  isServerQueryTimeoutError,
+  raceWithCancelGrace,
   runWithBoundedRollback,
-  sanitizeDbSkillTableName,
-  sanitizeToolGate,
-  sanitizeToolPolicies,
-  SelectionStore,
-  setServerLogger,
+} from "../src/server/db/timeout";
+import {
+  DEFAULT_STAGE_CHUNK_BYTES,
+  DEFAULT_STAGE_RAM_THRESHOLD_BYTES,
+  StagedFileSink,
+  sweepStaleStagingFiles,
+} from "../src/server/exporters/stagedFileSink";
+import {
   SHARED_USER_POLICIES_SECRET_KEY,
   SharedUserMemento,
-  StagedFileSink,
-  summarizeToolPolicies,
-  sweepStaleStagingFiles,
-  TokenBucketRateLimiter,
-  TOOL_PRESETS,
-  truncateCell,
   USER_POLICIES_MEMENTO_KEY,
-} = require(path.join(rootDir, "dist", "core.cjs"));
+} from "../src/sharedUserStorage";
 
 test("credential inbox resolves single-use request IDs and rejects unknown IDs", async () => {
   const req = createCredentialRequest(2000);
@@ -1624,12 +1632,12 @@ test("normalizeMysqlScriptResults and normalizePgScriptResults normalize multi-s
   assert.equal(multiPg[1].rowsTruncated, true);
 });
 
-test("setServerLogger captures server/config warnings and resets cleanly", (t) => {
+test("setServerLogger captures server/config warnings and resets cleanly", () => {
   const recorded = [];
   setServerLogger((level, message) => {
     recorded.push({ level, message });
   });
-  t.after(() => {
+  onTestFinished(() => {
     setServerLogger(null);
   });
 

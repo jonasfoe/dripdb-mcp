@@ -3,18 +3,18 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { after, before, describe, it } from "node:test";
+import { afterAll, beforeAll, describe, it } from "vitest";
 import { fileURLToPath } from "node:url";
 import mysql from "mysql2/promise";
 import pg from "pg";
+import { DEFAULT_TOOL_POLICIES } from "../src/policy";
+import { MysqlAdapter } from "../src/server/db/mysqlAdapter";
+import { PostgresAdapter } from "../src/server/db/postgresAdapter";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
 const require = createRequire(import.meta.url);
-const { DEFAULT_TOOL_POLICIES, MysqlAdapter, PostgresAdapter } = require(
-  path.join(rootDir, "dist", "core.cjs")
-);
 const { readParquetFile } = require(path.join(rootDir, "dist", "parquet-exporter.cjs"));
 
 const selectedDialect = (process.env.DRIPDB_MCP_TEST_DIALECT || "all").toLowerCase();
@@ -146,7 +146,7 @@ for (const kind of ["mysql", "mariadb"]) {
     const cfg = resolveMysqlLikeConfig(kind);
     let seedConn;
 
-    before(async () => {
+    beforeAll(async () => {
       seedConn = await connectMysqlWithRetry(cfg, label);
       await seedConn.query("DROP TABLE IF EXISTS typed_events");
       await seedConn.query(`
@@ -171,7 +171,7 @@ for (const kind of ["mysql", "mariadb"]) {
       `);
     });
 
-    after(async () => {
+    afterAll(async () => {
       if (seedConn) {
         try {
           await seedConn.query("DROP TABLE IF EXISTS typed_events");
@@ -314,7 +314,7 @@ if (shouldRun("postgres")) {
     const cfg = resolvePostgresConfig();
     let seedClient;
 
-    before(async () => {
+    beforeAll(async () => {
       seedClient = await connectPostgresWithRetry(cfg);
       await seedClient.query("DROP TABLE IF EXISTS typed_events");
       await seedClient.query(`
@@ -337,7 +337,7 @@ if (shouldRun("postgres")) {
       `);
     });
 
-    after(async () => {
+    afterAll(async () => {
       if (seedClient) {
         try {
           await seedClient.query("DROP TABLE IF EXISTS typed_events");
