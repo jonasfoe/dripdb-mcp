@@ -45,11 +45,11 @@ export function tokenizeSql(
       sql[i + 1] === "-" &&
       (dialect === "postgres" ||
         i + 2 >= len ||
-        /[\s\x00-\x1f]/.test(sql[i + 2]));
+        /[ \t\n\r\v\f\x00-\x1f]/.test(sql[i + 2]));
     const isHashComment = dialect === "mysql" && ch === "#";
     if (isDashComment || isHashComment) {
       i += isHashComment ? 1 : 2;
-      while (i < len && sql[i] !== "\n" && sql[i] !== "\r") {
+      while (i < len && sql[i] !== "\n" && (dialect === "mysql" || sql[i] !== "\r")) {
         i += 1;
       }
       continue;

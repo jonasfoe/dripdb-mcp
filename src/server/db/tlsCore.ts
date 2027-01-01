@@ -74,10 +74,20 @@ export function verifyPeerCertificatePin(
 
 export function resolveServerName(host: string): string | undefined {
   const trimmed = host.trim();
-  if (!trimmed || net.isIP(trimmed) !== 0) {
+  if (!trimmed) {
     return undefined;
   }
-  return trimmed;
+  const unwrapped =
+    trimmed.startsWith("[") && trimmed.endsWith("]")
+      ? trimmed.slice(1, -1)
+      : trimmed;
+  const zoneIdx = unwrapped.indexOf("%");
+  const ipCandidate = zoneIdx >= 0 ? unwrapped.slice(0, zoneIdx) : unwrapped;
+  if (!unwrapped || net.isIP(ipCandidate) !== 0) {
+    return undefined;
+  }
+  const sniHost = unwrapped.replace(/\.+$/, "");
+  return sniHost || undefined;
 }
 
 interface MysqlBaseConnectionInternal {

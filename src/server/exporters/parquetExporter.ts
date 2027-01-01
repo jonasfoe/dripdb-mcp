@@ -220,6 +220,7 @@ export class ParquetExporter implements RowExporter {
   private committed = false;
   private aborted = false;
   private bytesWritten = 0;
+  private createdOutputFile = false;
   private readonly opts: ExporterOptions;
 
   constructor(
@@ -264,9 +265,17 @@ export class ParquetExporter implements RowExporter {
       });
       fileStream = this.sink.writable;
     } else {
-      fileStream = fs.createWriteStream(this.outputPath, {
+      const ws = fs.createWriteStream(this.outputPath, {
         flags: this.opts.overwrite ? "w" : "wx",
       });
+      ws.once("open", () => {
+        if (this.aborted) {
+          void fs.promises.rm(this.outputPath, { force: true }).catch(() => {});
+        } else {
+          this.createdOutputFile = true;
+        }
+      });
+      fileStream = ws;
     }
     this.fileStream = fileStream;
     const webDest = Writable.toWeb(fileStream) as WritableStream<Uint8Array>;
@@ -349,6 +358,7 @@ export class ParquetExporter implements RowExporter {
         await fs.promises.writeFile(this.outputPath, parquetBytes, {
           flag: this.opts.overwrite ? "w" : "wx",
         });
+        this.createdOutputFile = true;
       }
       return;
     }
@@ -396,7 +406,9 @@ export class ParquetExporter implements RowExporter {
       await this.sink.abort();
       return;
     }
-    await fs.promises.rm(this.outputPath, { force: true }).catch(() => {});
+    if (this.createdOutputFile) {
+      await fs.promises.rm(this.outputPath, { force: true }).catch(() => {});
+    }
   }
 }
 

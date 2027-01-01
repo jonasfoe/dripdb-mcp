@@ -112,25 +112,6 @@ export function resolveExportDirectory(
     ? path.resolve(workspaceRoot, ".dripdb-exports")
     : path.resolve(".dripdb-exports");
 
-  const trimmed = configuredDir.trim();
-  if (!trimmed) {
-    return { path: defaultPath, fellBackToDefault: false };
-  }
-  if (!workspaceRoot && trimmed === ".") {
-    return {
-      path: defaultPath,
-      fellBackToDefault: true,
-      reason:
-        'Export directory "." is disallowed; using default ".dripdb-exports" drop directory.',
-    };
-  }
-
-  const candidate = path.isAbsolute(trimmed)
-    ? path.resolve(trimmed)
-    : workspaceRoot
-      ? path.resolve(workspaceRoot, trimmed)
-      : path.resolve(trimmed);
-
   // Resolve symlinks on existing directories (or closest existing ancestor) so a
   // symlink like ".dripdb-exports -> .." cannot bypass workspace/ancestor checks.
   const resolveCanonical = (p: string): string => {
@@ -150,9 +131,63 @@ export function resolveExportDirectory(
     }
   };
 
+  // Ensure defaultPath itself is not a symlink escaping the workspace (or to
+  // workspace root / ancestor / filesystem root) before ever returning it.
+  const assertSafeDefaultPath = (): void => {
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(defaultPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return;
+      }
+      throw err;
+    }
+    if (!stat.isSymbolicLink()) {
+      return;
+    }
+    const canonicalDefault = resolveCanonical(defaultPath);
+    if (path.dirname(canonicalDefault) === canonicalDefault) {
+      throw new Error(
+        `Default export directory "${defaultPath}" is a symlink pointing to a filesystem root.`
+      );
+    }
+    if (workspaceRoot) {
+      const wsCanonical = resolveCanonical(path.resolve(workspaceRoot));
+      const relToWs = path.relative(wsCanonical, canonicalDefault);
+      if (relToWs === "" || relToWs.startsWith("..") || path.isAbsolute(relToWs)) {
+        throw new Error(
+          `Default export directory "${defaultPath}" is a symlink pointing to the workspace root, an ancestor, or outside the workspace.`
+        );
+      }
+    }
+  };
+
+  const trimmed = configuredDir.trim();
+  if (!trimmed) {
+    assertSafeDefaultPath();
+    return { path: defaultPath, fellBackToDefault: false };
+  }
+  if (!workspaceRoot && trimmed === ".") {
+    assertSafeDefaultPath();
+    return {
+      path: defaultPath,
+      fellBackToDefault: true,
+      reason:
+        'Export directory "." is disallowed; using default ".dripdb-exports" drop directory.',
+    };
+  }
+
+  const candidate = path.isAbsolute(trimmed)
+    ? path.resolve(trimmed)
+    : workspaceRoot
+      ? path.resolve(workspaceRoot, trimmed)
+      : path.resolve(trimmed);
+
   const canonicalCandidate = resolveCanonical(candidate);
 
   if (path.dirname(candidate) === candidate || path.dirname(canonicalCandidate) === canonicalCandidate) {
+    assertSafeDefaultPath();
     return {
       path: defaultPath,
       fellBackToDefault: true,
@@ -177,12 +212,17 @@ export function resolveExportDirectory(
       checkAgainst(candidate, wsResolved) ??
       checkAgainst(canonicalCandidate, wsCanonical);
     if (reason) {
+      assertSafeDefaultPath();
       return {
         path: defaultPath,
         fellBackToDefault: true,
         reason,
       };
     }
+  }
+
+  if (candidate === defaultPath) {
+    assertSafeDefaultPath();
   }
 
   return { path: candidate, fellBackToDefault: false };
@@ -234,6 +274,33 @@ export function resolveExportPath(
   }
 
   const rootResolved = path.resolve(exportRootDir);
+  let rootIsSymlink = false;
+  try {
+    rootIsSymlink = fs.lstatSync(rootResolved).isSymbolicLink();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw err;
+    }
+  }
+  if (rootIsSymlink) {
+    let rootRealCheck: string;
+    try {
+      rootRealCheck = fs.realpathSync(rootResolved);
+    } catch {
+      throw new Error("Refusing to use broken symlink as export directory.");
+    }
+    const parentReal = fs.realpathSync(path.dirname(rootResolved));
+    const relRoot = path.relative(parentReal, rootRealCheck);
+    if (
+      relRoot === "" ||
+      relRoot.startsWith("..") ||
+      path.isAbsolute(relRoot)
+    ) {
+      throw new Error(
+        "Refusing to use symlinked export directory that escapes its parent directory."
+      );
+    }
+  }
   fs.mkdirSync(rootResolved, { recursive: true });
   const rootReal = fs.realpathSync(rootResolved);
 
@@ -413,6 +480,81 @@ const READ_ONLY_QUERY_KEYWORDS = new Set([
 
 const EXPLAINABLE_KEYWORDS = new Set(["SELECT", "WITH", "VALUES", "TABLE"]);
 
+const READ_ONLY_FORBIDDEN_KEYWORDS = new Set([
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+  "MERGE",
+  "REPLACE",
+  "CREATE",
+  "ALTER",
+  "DROP",
+  "TRUNCATE",
+  "COPY",
+  "DO",
+  "CALL",
+  "GRANT",
+  "REVOKE",
+  "SET",
+  "LOCK",
+]);
+
+const DANGEROUS_READ_ONLY_FUNCTIONS_PG = new Set([
+  "PG_READ_FILE",
+  "PG_READ_BINARY_FILE",
+  "PG_LS_DIR",
+  "PG_STAT_FILE",
+  "LO_IMPORT",
+  "LO_EXPORT",
+  "PG_TERMINATE_BACKEND",
+  "PG_CANCEL_BACKEND",
+  "PG_RELOAD_CONF",
+  "PG_ROTATE_LOGFILE",
+  "DBLINK",
+  "DBLINK_EXEC",
+  "DBLINK_CONNECT",
+]);
+
+const DANGEROUS_READ_ONLY_FUNCTIONS_MYSQL = new Set(["LOAD_FILE"]);
+
+function isIdentifierQualifiedMember(tokens: SqlToken[], idx: number): boolean {
+  if (idx < 2 || tokens[idx - 1].kind !== "dot") {
+    return false;
+  }
+  const next = tokens[idx + 1];
+  if (next?.kind === "paren" && next.value === "(") {
+    return false;
+  }
+  const beforeDot = tokens[idx - 2];
+  return (
+    beforeDot.kind === "word" ||
+    (beforeDot.kind === "paren" && beforeDot.value === ")")
+  );
+}
+
+function hasPostgresSelectInto(tokens: SqlToken[]): boolean {
+  let sawSelect = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.kind !== "word") continue;
+    if (tok.value === "SELECT") {
+      sawSelect = true;
+      continue;
+    }
+    if (!sawSelect || tok.value !== "INTO") continue;
+    if (isIdentifierQualifiedMember(tokens, i)) continue;
+    const prev = tokens[i - 1];
+    if (
+      prev?.kind === "word" &&
+      (prev.value === "AS" || prev.value === "INSERT" || prev.value === "MERGE")
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 function assertNoMysqlFileOutput(tokens: SqlToken[]): void {
   for (let i = 0; i < tokens.length - 1; i++) {
     const cur = tokens[i];
@@ -427,6 +569,48 @@ function assertNoMysqlFileOutput(tokens: SqlToken[]): void {
         "SELECT ... INTO OUTFILE / DUMPFILE is not permitted in read-only queries."
       );
     }
+  }
+}
+
+function assertSafeReadOnlyBody(tokens: SqlToken[], dialect: SqlDialect): void {
+  if (dialect === "mysql") {
+    assertNoMysqlFileOutput(tokens);
+  }
+  const dangerousFns =
+    dialect === "postgres"
+      ? DANGEROUS_READ_ONLY_FUNCTIONS_PG
+      : DANGEROUS_READ_ONLY_FUNCTIONS_MYSQL;
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.kind !== "word") continue;
+    const next = tokens[i + 1];
+    const isCall = next?.kind === "paren" && next.value === "(";
+
+    if (isCall && dangerousFns.has(tok.value)) {
+      throw new Error(
+        `Function "${tok.value}" is not permitted in read-only queries.`
+      );
+    }
+
+    if (READ_ONLY_FORBIDDEN_KEYWORDS.has(tok.value)) {
+      // Allow the standard SQL string function REPLACE(str, from, to).
+      if (tok.value === "REPLACE" && isCall) {
+        continue;
+      }
+      if (isIdentifierQualifiedMember(tokens, i)) {
+        continue;
+      }
+      throw new Error(
+        `Keyword "${tok.value}" is not permitted inside read-only queries.`
+      );
+    }
+  }
+
+  if (dialect === "postgres" && hasPostgresSelectInto(tokens)) {
+    throw new Error(
+      "PostgreSQL SELECT ... INTO is not permitted in read-only queries."
+    );
   }
 }
 
@@ -501,9 +685,7 @@ export function assertReadOnlySql(
         "EXPLAIN in run_query only permits read-only statements (SELECT/WITH/VALUES/TABLE)."
       );
     }
-    if (dialect === "mysql") {
-      assertNoMysqlFileOutput(effective);
-    }
+    assertSafeReadOnlyBody(effective.slice(idx), dialect);
     return;
   }
 
@@ -518,8 +700,8 @@ export function assertReadOnlySql(
       : "SELECT/WITH/VALUES/TABLE";
     throw new Error(`Only single read-only statements (${label}) are permitted here.`);
   }
-  if (dialect === "mysql") {
-    assertNoMysqlFileOutput(effective);
+  if (EXPLAINABLE_KEYWORDS.has(first.value)) {
+    assertSafeReadOnlyBody(effective, dialect);
   }
 }
 
@@ -545,9 +727,7 @@ export function assertExplainableSql(sql: string, dialect: SqlDialect): void {
       "explain_query only accepts a single SELECT, WITH, VALUES, or TABLE statement (do not include EXPLAIN or ANALYZE)."
     );
   }
-  if (dialect === "mysql") {
-    assertNoMysqlFileOutput(effective);
-  }
+  assertSafeReadOnlyBody(effective, dialect);
 }
 
 const MYSQL_DRY_RUN_SAFE_KEYWORDS = new Set([
@@ -585,6 +765,20 @@ const PG_DRY_RUN_FORBIDDEN_LEADING = new Set([
   "LOAD",
   "CHECKPOINT",
   "SECURITY",
+  "SELECT",
+]);
+
+const PG_DRY_RUN_FORBIDDEN_FUNCTIONS = new Set([
+  "SETVAL",
+  "PG_TERMINATE_BACKEND",
+  "PG_CANCEL_BACKEND",
+  "PG_RELOAD_CONF",
+  "PG_ROTATE_LOGFILE",
+  "LO_IMPORT",
+  "LO_EXPORT",
+  "DBLINK",
+  "DBLINK_EXEC",
+  "DBLINK_CONNECT",
 ]);
 
 /**
@@ -619,9 +813,14 @@ export function assertDryRunSafeWriteSql(sql: string, dialect: SqlDialect): void
   }
   const secondWord = effective[1]?.kind === "word" ? effective[1].value : undefined;
   if (
-    (firstWord === "ALTER" && secondWord === "SYSTEM") ||
+    (firstWord === "ALTER" &&
+      (secondWord === "SYSTEM" ||
+        secondWord === "DATABASE" ||
+        secondWord === "SUBSCRIPTION")) ||
     ((firstWord === "CREATE" || firstWord === "DROP") &&
-      (secondWord === "DATABASE" || secondWord === "TABLESPACE"))
+      (secondWord === "DATABASE" ||
+        secondWord === "TABLESPACE" ||
+        secondWord === "SUBSCRIPTION"))
   ) {
     throw new Error(
       `PostgreSQL ${firstWord} ${secondWord} cannot run inside a transaction block (dry_run mode).`
@@ -631,6 +830,20 @@ export function assertDryRunSafeWriteSql(sql: string, dialect: SqlDialect): void
     throw new Error(
       "PostgreSQL CONCURRENTLY statements cannot run inside a transaction block (dry_run mode)."
     );
+  }
+  for (let i = 0; i < effective.length - 1; i++) {
+    const tok = effective[i];
+    const next = effective[i + 1];
+    if (
+      tok.kind === "word" &&
+      next.kind === "paren" &&
+      next.value === "(" &&
+      PG_DRY_RUN_FORBIDDEN_FUNCTIONS.has(tok.value)
+    ) {
+      throw new Error(
+        `PostgreSQL function "${tok.value}" has non-transactional side effects and cannot run in dry_run mode.`
+      );
+    }
   }
 }
 
@@ -656,6 +869,14 @@ export function isDdlSqlStatement(
     first?.kind === "word" &&
     typeof first.value === "string" &&
     DDL_KEYWORDS.has(first.value)
+  ) {
+    return true;
+  }
+  if (
+    dialect === "postgres" &&
+    first?.kind === "word" &&
+    (first.value === "SELECT" || first.value === "WITH") &&
+    hasPostgresSelectInto(tokens)
   ) {
     return true;
   }

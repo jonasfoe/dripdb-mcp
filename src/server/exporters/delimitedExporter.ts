@@ -16,6 +16,7 @@ export class DelimitedExporter implements RowExporter {
   private aborted = false;
   private bytesWritten = 0;
   private streamError: Error | null = null;
+  private createdOutputFile = false;
 
   constructor(
     private readonly outputPath: string,
@@ -32,10 +33,18 @@ export class DelimitedExporter implements RowExporter {
       this.stream = this.sink.writable;
     } else {
       this.sink = null;
-      this.stream = fs.createWriteStream(outputPath, {
+      const stream = fs.createWriteStream(outputPath, {
         encoding: "utf8",
         flags: opts?.overwrite ? "w" : "wx",
       });
+      stream.once("open", () => {
+        if (this.aborted) {
+          void fs.promises.rm(this.outputPath, { force: true }).catch(() => {});
+        } else {
+          this.createdOutputFile = true;
+        }
+      });
+      this.stream = stream;
     }
 
     this.stream.on("error", (err) => {
@@ -85,11 +94,27 @@ export class DelimitedExporter implements RowExporter {
       throw this.streamError;
     }
     await new Promise<void>((resolve, reject) => {
-      this.stream.once("error", (err) =>
-        reject(err instanceof Error ? err : new Error(String(err)))
-      );
-      this.stream.end(() => resolve());
+      let settled = false;
+      const onError = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(err instanceof Error ? err : new Error(String(err)));
+      };
+      this.stream.once("error", onError);
+      this.stream.end((err?: Error | null) => {
+        this.stream.off("error", onError);
+        if (settled) return;
+        settled = true;
+        if (err) {
+          reject(err);
+        } else {
+          resolve();
+        }
+      });
     });
+    if (this.streamError) {
+      throw this.streamError;
+    }
     if (this.sink) {
       const { totalBytes } = await this.sink.finishStaging();
       this.bytesWritten = totalBytes;
@@ -121,6 +146,8 @@ export class DelimitedExporter implements RowExporter {
       await this.sink.abort();
       return;
     }
-    await fs.promises.rm(this.outputPath, { force: true }).catch(() => {});
+    if (this.createdOutputFile) {
+      await fs.promises.rm(this.outputPath, { force: true }).catch(() => {});
+    }
   }
 }

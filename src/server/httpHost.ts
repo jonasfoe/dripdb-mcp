@@ -46,6 +46,7 @@ interface HttpRouteEntry {
   token: string;
   loader: HttpRouteLoader;
   sessions: Map<string, HttpSessionEntry>;
+  pendingInitializations: number;
   rateLimiter: TokenBucketRateLimiter | null;
   concurrency: ConcurrencyLimiter | null;
   rateLimitPerMinute: number | null;
@@ -255,6 +256,7 @@ export class DripDbMcpHttpHost {
         token: cleanToken ?? crypto.randomBytes(32).toString("hex"),
         loader,
         sessions: new Map(),
+        pendingInitializations: 0,
         rateLimiter: null,
         concurrency: null,
         rateLimitPerMinute: null,
@@ -439,7 +441,21 @@ export class DripDbMcpHttpHost {
       return;
     }
 
-    // 2. Enforce strict loopback Host header matching our bound ephemeral port
+    // 2. Enforce strict single loopback Host header matching our bound ephemeral port
+    let hostHeaderCount = 0;
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      if (req.rawHeaders[i].toLowerCase() === "host") {
+        hostHeaderCount += 1;
+      }
+    }
+    if (hostHeaderCount > 1) {
+      writeJsonRpcError(res, 400, -32600, "Duplicate Host header.");
+      return;
+    }
+    if (hostHeaderCount !== 1) {
+      writeJsonRpcError(res, 403, -32000, "Invalid Host header.");
+      return;
+    }
     const hostHeader = String(req.headers.host ?? "").trim().toLowerCase();
     if (
       hostHeader !== `127.0.0.1:${this.boundPort}` &&
@@ -538,7 +554,10 @@ export class DripDbMcpHttpHost {
       return;
     }
 
-    if (route.sessions.size >= this.maxSessionsPerRoute) {
+    if (
+      route.sessions.size + route.pendingInitializations >=
+      this.maxSessionsPerRoute
+    ) {
       let oldestIdle: [string, HttpSessionEntry] | null = null;
       for (const entry of route.sessions.entries()) {
         if (entry[1].activeRequests !== 0 || entry[1].closed) continue;
@@ -549,7 +568,10 @@ export class DripDbMcpHttpHost {
       if (oldestIdle) {
         await this.closeSession(route, oldestIdle[0], oldestIdle[1]);
       }
-      if (route.sessions.size >= this.maxSessionsPerRoute) {
+      if (
+        route.sessions.size + route.pendingInitializations >=
+        this.maxSessionsPerRoute
+      ) {
         writeJsonRpcError(
           res,
           429,
@@ -560,6 +582,7 @@ export class DripDbMcpHttpHost {
       }
     }
 
+    route.pendingInitializations += 1;
     const initGeneration = route.generation;
     const isRouteStale = (): boolean =>
       this.disposed ||
@@ -567,57 +590,19 @@ export class DripDbMcpHttpHost {
       route.generation !== initGeneration ||
       this.routes.get(connectionId) !== route;
 
-    let config: McpServerConfig;
-    try {
-      config = await route.loader();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.log("error", `Failed loading config for "${connectionId}": ${msg}`);
-      writeJsonRpcError(res, 500, -32000, msg);
-      return;
-    }
-
-    if (isRouteStale()) {
-      writeJsonRpcError(
-        res,
-        503,
-        -32000,
-        "Connection route is no longer active."
-      );
-      return;
-    }
-
-    if (
-      !route.rateLimiter ||
-      route.rateLimitPerMinute !== config.maxQueriesPerMinute
-    ) {
-      route.rateLimiter = new TokenBucketRateLimiter(config.maxQueriesPerMinute);
-      route.rateLimitPerMinute = config.maxQueriesPerMinute;
-    }
-    if (
-      !route.concurrency ||
-      route.maxConcurrentQueries !== config.maxConcurrentQueries
-    ) {
-      route.concurrency = new ConcurrencyLimiter(config.maxConcurrentQueries);
-      route.maxConcurrentQueries = config.maxConcurrentQueries;
-    }
-
-    const adapter = this.createAdapter(config);
     let sessionRecord: HttpSessionEntry | null = null;
     try {
-      const backendInfo = adapter.getServerInfo
-        ? await adapter.getServerInfo(AbortSignal.timeout(1500)).catch(() => null)
-        : null;
-      const dbSkill = config.dbSkillTable
-        ? await loadDbSkillFromAdapter(
-            adapter,
-            config.dialect,
-            config.dbSkillTable
-          )
-        : null;
+      let config: McpServerConfig;
+      try {
+        config = await route.loader();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.log("error", `Failed loading config for "${connectionId}": ${msg}`);
+        writeJsonRpcError(res, 500, -32000, msg);
+        return;
+      }
 
       if (isRouteStale()) {
-        await adapter.close().catch(() => {});
         writeJsonRpcError(
           res,
           503,
@@ -627,77 +612,121 @@ export class DripDbMcpHttpHost {
         return;
       }
 
-      const mcpServer = createDripDbMcpServer(
-        config,
-        adapter,
-        dbSkill,
-        backendInfo,
-        {
-          rateLimiter: route.rateLimiter,
-          concurrency: route.concurrency,
-        }
-      );
-
-      const transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: () => crypto.randomUUID(),
-        keepAliveMs: this.keepAliveMs,
-        maxRequestBodySize: this.maxRequestBodyBytes,
-        onsessioninitialized: (sid) => {
-          if (!sessionRecord || isRouteStale()) {
-            return;
-          }
-          route.sessions.set(sid, sessionRecord);
-        },
-        onsessionclosed: (sid) => {
-          if (sessionRecord) {
-            void this.closeSession(route, sid, sessionRecord);
-          }
-        },
-      });
-
-      sessionRecord = {
-        server: mcpServer,
-        transport,
-        adapter,
-        lastActivityAt: Date.now(),
-        activeRequests: 1,
-        closed: false,
-      };
-
-      transport.onerror = (err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.log("warn", `HTTP MCP transport error (${connectionId}): ${msg}`);
-      };
-
-      transport.onclose = () => {
-        if (sessionRecord) {
-          void this.closeSession(route, transport.sessionId, sessionRecord);
-        }
-      };
-
-      await mcpServer.connect(transport);
-      await transport.handleRequest(req, res);
-
-      if (!transport.sessionId || isRouteStale()) {
-        await this.closeSession(route, transport.sessionId, sessionRecord);
+      if (
+        !route.rateLimiter ||
+        route.rateLimitPerMinute !== config.maxQueriesPerMinute
+      ) {
+        route.rateLimiter = new TokenBucketRateLimiter(config.maxQueriesPerMinute);
+        route.rateLimitPerMinute = config.maxQueriesPerMinute;
       }
-    } catch (err) {
-      if (sessionRecord) {
-        await this.closeSession(
-          route,
-          sessionRecord.transport.sessionId,
-          sessionRecord
+      if (
+        !route.concurrency ||
+        route.maxConcurrentQueries !== config.maxConcurrentQueries
+      ) {
+        route.concurrency = new ConcurrencyLimiter(config.maxConcurrentQueries);
+        route.maxConcurrentQueries = config.maxConcurrentQueries;
+      }
+
+      const adapter = this.createAdapter(config);
+      try {
+        const backendInfo = adapter.getServerInfo
+          ? await adapter.getServerInfo(AbortSignal.timeout(1500)).catch(() => null)
+          : null;
+        const dbSkill = config.dbSkillTable
+          ? await loadDbSkillFromAdapter(
+              adapter,
+              config.dialect,
+              config.dbSkillTable
+            )
+          : null;
+
+        if (isRouteStale()) {
+          await adapter.close().catch(() => {});
+          writeJsonRpcError(
+            res,
+            503,
+            -32000,
+            "Connection route is no longer active."
+          );
+          return;
+        }
+
+        const mcpServer = createDripDbMcpServer(
+          config,
+          adapter,
+          dbSkill,
+          backendInfo,
+          {
+            rateLimiter: route.rateLimiter,
+            concurrency: route.concurrency,
+          }
         );
-      } else {
-        await adapter.close().catch(() => {});
+
+        const transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: () => crypto.randomUUID(),
+          keepAliveMs: this.keepAliveMs,
+          maxRequestBodySize: this.maxRequestBodyBytes,
+          onsessioninitialized: (sid) => {
+            if (!sessionRecord || isRouteStale()) {
+              return;
+            }
+            route.sessions.set(sid, sessionRecord);
+          },
+          onsessionclosed: (sid) => {
+            if (sessionRecord) {
+              void this.closeSession(route, sid, sessionRecord);
+            }
+          },
+        });
+
+        sessionRecord = {
+          server: mcpServer,
+          transport,
+          adapter,
+          lastActivityAt: Date.now(),
+          activeRequests: 1,
+          closed: false,
+        };
+
+        transport.onerror = (err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.log("warn", `HTTP MCP transport error (${connectionId}): ${msg}`);
+        };
+
+        transport.onclose = () => {
+          if (sessionRecord) {
+            void this.closeSession(route, transport.sessionId, sessionRecord);
+          }
+        };
+
+        await mcpServer.connect(transport);
+        await transport.handleRequest(req, res);
+
+        if (!transport.sessionId || isRouteStale()) {
+          await this.closeSession(route, transport.sessionId, sessionRecord);
+        }
+      } catch (err) {
+        if (sessionRecord) {
+          await this.closeSession(
+            route,
+            sessionRecord.transport.sessionId,
+            sessionRecord
+          );
+        } else {
+          await adapter.close().catch(() => {});
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        this.log(
+          "error",
+          `Failed initializing HTTP MCP session for "${connectionId}": ${msg}`
+        );
+        writeJsonRpcError(res, 500, -32603, msg);
       }
-      const msg = err instanceof Error ? err.message : String(err);
-      this.log(
-        "error",
-        `Failed initializing HTTP MCP session for "${connectionId}": ${msg}`
-      );
-      writeJsonRpcError(res, 500, -32603, msg);
     } finally {
+      route.pendingInitializations = Math.max(
+        0,
+        route.pendingInitializations - 1
+      );
       if (sessionRecord) {
         sessionRecord.activeRequests = Math.max(
           0,
