@@ -547,3 +547,46 @@ test("ParquetExporter deduplicates duplicate SQL column names cleanly", async ()
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("ParquetExporter streaming 20k rows cleans up staging files and bounds heap growth", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dripdb-stream-20k-"));
+  try {
+    const outPath = path.join(tmpDir, "large_20k.parquet");
+    const columns = [
+      { name: "id", sourceType: "INT4", logicalType: "int32" },
+      { name: "grp", sourceType: "TEXT", logicalType: "utf8" },
+      { name: "payload", sourceType: "TEXT", logicalType: "utf8" },
+    ];
+    const exporter = createRowExporter("parquet", outPath, columns, {
+      batchSize: 500,
+      staged: true,
+      overwrite: false,
+    });
+
+    if (typeof global.gc === "function") global.gc();
+    const heapBefore = process.memoryUsage().heapUsed;
+    const totalRows = 20_000;
+    for (let i = 0; i < totalRows; i++) {
+      await exporter.writeRow([i, `g_${i % 16}`, `row_payload_${i}_abcdefghijkl`]);
+    }
+    await exporter.finish();
+    assert.equal(fs.existsSync(outPath), false, "output must stay staged before commit");
+    await exporter.commit();
+    const heapAfter = process.memoryUsage().heapUsed;
+
+    assert.equal(fs.existsSync(outPath), true, "committed parquet output must exist");
+    const leftovers = fs
+      .readdirSync(tmpDir)
+      .filter((f) => f.endsWith(".enc") || f.endsWith(".tmp") || f.includes(".stage"));
+    assert.deepEqual(leftovers, [], `expected no leftover staging files, found: ${leftovers.join(", ")}`);
+
+    // Keep bound generous (128 MiB) so GC timing never causes flakes while catching true blowups.
+    const deltaMiB = (heapAfter - heapBefore) / (1024 * 1024);
+    assert.ok(deltaMiB < 128, `unexpected heap growth: ${deltaMiB.toFixed(1)} MiB`);
+
+    const table = readParquetFile(outPath);
+    assert.equal(table.numRows, totalRows);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
