@@ -72,6 +72,12 @@ export {
   truncateUtf8String,
 } from "./server/guardrails";
 export {
+  tokenizeSql,
+  type SqlDialect,
+  type SqlToken,
+  type TokenizeResult,
+} from "./server/sqlTokenizer";
+export {
   applyBooleanColumnOverrides,
   formatDelimitedRow,
   groupIndexRows,
