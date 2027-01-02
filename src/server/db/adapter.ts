@@ -2,6 +2,7 @@ import type {
   ColumnDescription,
   ExportFormat,
   ExportResult,
+  ForeignKeyDescription,
   IndexDescription,
   QueryPreviewResult,
   ScriptResult,
@@ -43,6 +44,16 @@ export interface DbAdapter {
     schema?: string,
     signal?: AbortSignal
   ): Promise<IndexDescription[]>;
+  listForeignKeys?(
+    table: string,
+    schema?: string,
+    signal?: AbortSignal
+  ): Promise<ForeignKeyDescription[]>;
+  getViewDefinition?(
+    table: string,
+    schema?: string,
+    signal?: AbortSignal
+  ): Promise<string | null>;
   explainQuery(sql: string, signal?: AbortSignal): Promise<QueryPreviewResult>;
   runQuery(
     sql: string,
@@ -73,6 +84,40 @@ export interface RawIndexRow {
   unique: boolean;
   primary: boolean;
   type: string | null | undefined;
+}
+
+export interface RawForeignKeyRow {
+  name: string;
+  column: string;
+  referencedSchema: string;
+  referencedTable: string;
+  referencedColumn: string;
+  onUpdate?: string | null;
+  onDelete?: string | null;
+}
+
+export function groupForeignKeyRows(
+  rows: readonly RawForeignKeyRow[]
+): ForeignKeyDescription[] {
+  const byName = new Map<string, ForeignKeyDescription>();
+  for (const r of rows) {
+    let entry = byName.get(r.name);
+    if (!entry) {
+      entry = {
+        name: r.name,
+        columns: [],
+        referencedSchema: r.referencedSchema,
+        referencedTable: r.referencedTable,
+        referencedColumns: [],
+        onUpdate: r.onUpdate ?? null,
+        onDelete: r.onDelete ?? null,
+      };
+      byName.set(r.name, entry);
+    }
+    entry.columns.push(r.column);
+    entry.referencedColumns.push(r.referencedColumn);
+  }
+  return Array.from(byName.values());
 }
 
 export function groupIndexRows(rows: readonly RawIndexRow[]): IndexDescription[] {

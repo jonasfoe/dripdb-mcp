@@ -46,7 +46,7 @@ export interface DripDbMcpConfigPanelDeps {
 
 const TOOL_HINTS: Record<McpToolName, string> = {
   list_tables: "List tables, views, and estimated row counts",
-  describe_table: "Inspect columns, types, nullability, and indexes",
+  describe_table: "Inspect columns, types, nullability, indexes, foreign keys, and view definitions",
   explain_query: "Inspect query plan (EXPLAIN) without returning rows",
   run_query: "Run read-only SQL query with bounded inline preview",
   export_query: "Stream results to CSV, TSV, or Parquet in export dir",

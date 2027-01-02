@@ -3,6 +3,7 @@ import type {
   ColumnDescription,
   ExportFormat,
   ExportResult,
+  ForeignKeyDescription,
   IndexDescription,
   McpServerConfig,
   QueryPreviewResult,
@@ -26,6 +27,7 @@ import {
 import {
   applyBooleanColumnOverrides,
   createStagedExportHandle,
+  groupForeignKeyRows,
   groupIndexRows,
   resolveEffectiveExportRowCap,
   type DbAdapter,
@@ -729,6 +731,115 @@ export class MysqlAdapter implements DbAdapter {
           };
         })
       );
+    } catch (err) {
+      tainted = true;
+      throw err;
+    } finally {
+      await runWithBoundedRollback(
+        () => conn.query("ROLLBACK"),
+        () => this.destroyPoolConn(conn),
+        () => conn.release(),
+        tainted,
+        this.rollbackTimeoutMs
+      );
+    }
+  }
+
+  public async listForeignKeys(
+    table: string,
+    schema?: string,
+    signal?: AbortSignal
+  ): Promise<ForeignKeyDescription[]> {
+    const targetSchema = schema?.trim() || this.config.database;
+    if (!targetSchema) {
+      throw new Error(
+        "No default database is configured on this MySQL connection. Pass `schema` (from `list_tables` `accessibleSchemas`) or qualify the table as `schema.table`."
+      );
+    }
+    const conn = await this.acquireConnection(signal);
+    let tainted = false;
+    try {
+      const [rows] = await this.withTimeoutAndAbort(conn, signal, async () => {
+        await this.prepareReadOnlySession(conn);
+        return conn.query<mysql.RowDataPacket[]>(
+          `SELECT
+             kcu.CONSTRAINT_NAME AS constraint_name,
+             kcu.COLUMN_NAME AS column_name,
+             kcu.REFERENCED_TABLE_SCHEMA AS referenced_schema,
+             kcu.REFERENCED_TABLE_NAME AS referenced_table,
+             kcu.REFERENCED_COLUMN_NAME AS referenced_column,
+             rc.UPDATE_RULE AS update_rule,
+             rc.DELETE_RULE AS delete_rule
+           FROM information_schema.KEY_COLUMN_USAGE kcu
+           LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc
+             ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA
+            AND rc.TABLE_NAME = kcu.TABLE_NAME
+            AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME
+           WHERE kcu.TABLE_SCHEMA = ?
+             AND kcu.TABLE_NAME = ?
+             AND kcu.REFERENCED_TABLE_NAME IS NOT NULL
+           ORDER BY kcu.CONSTRAINT_NAME ASC, kcu.ORDINAL_POSITION ASC`,
+          [targetSchema, table]
+        );
+      });
+      return groupForeignKeyRows(
+        rows.map((r) => ({
+          name: String(r.constraint_name ?? ""),
+          column: String(r.column_name ?? ""),
+          referencedSchema: String(r.referenced_schema ?? targetSchema),
+          referencedTable: String(r.referenced_table ?? ""),
+          referencedColumn: String(r.referenced_column ?? ""),
+          onUpdate:
+            r.update_rule !== null && r.update_rule !== undefined
+              ? String(r.update_rule)
+              : null,
+          onDelete:
+            r.delete_rule !== null && r.delete_rule !== undefined
+              ? String(r.delete_rule)
+              : null,
+        }))
+      );
+    } catch (err) {
+      tainted = true;
+      throw err;
+    } finally {
+      await runWithBoundedRollback(
+        () => conn.query("ROLLBACK"),
+        () => this.destroyPoolConn(conn),
+        () => conn.release(),
+        tainted,
+        this.rollbackTimeoutMs
+      );
+    }
+  }
+
+  public async getViewDefinition(
+    table: string,
+    schema?: string,
+    signal?: AbortSignal
+  ): Promise<string | null> {
+    const targetSchema = schema?.trim() || this.config.database;
+    if (!targetSchema) {
+      throw new Error(
+        "No default database is configured on this MySQL connection. Pass `schema` (from `list_tables` `accessibleSchemas`) or qualify the table as `schema.table`."
+      );
+    }
+    const conn = await this.acquireConnection(signal);
+    let tainted = false;
+    try {
+      const [rows] = await this.withTimeoutAndAbort(conn, signal, async () => {
+        await this.prepareReadOnlySession(conn);
+        return conn.query<mysql.RowDataPacket[]>(
+          `SELECT VIEW_DEFINITION AS view_def
+           FROM information_schema.VIEWS
+           WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`,
+          [targetSchema, table]
+        );
+      });
+      const raw = rows[0]?.view_def;
+      if (typeof raw !== "string") return null;
+      const trimmed = raw.trim();
+      return trimmed.length > 0 ? trimmed : null;
     } catch (err) {
       tainted = true;
       throw err;

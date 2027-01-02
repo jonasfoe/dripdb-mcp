@@ -177,6 +177,16 @@ export interface IndexDescription {
   type: string | null;
 }
 
+export interface ForeignKeyDescription {
+  name: string;
+  columns: string[];
+  referencedSchema: string;
+  referencedTable: string;
+  referencedColumns: string[];
+  onUpdate?: string | null;
+  onDelete?: string | null;
+}
+
 export interface QueryPreviewResult {
   columns: Array<{ name: string; type: string }>;
   rows: unknown[][];
