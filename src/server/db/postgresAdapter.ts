@@ -288,6 +288,7 @@ export class PostgresAdapter implements DbAdapter {
     timeoutMs = this.config.queryTimeoutMs
   ): Promise<void> {
     await client.query("BEGIN TRANSACTION READ ONLY");
+    await client.query("SET LOCAL standard_conforming_strings = on");
     await client.query(`SET LOCAL statement_timeout = ${timeoutMs}`);
   }
 
@@ -662,8 +663,24 @@ export class PostgresAdapter implements DbAdapter {
               const sanitized = Array.isArray(row)
                 ? row.map((cell) => truncateCell(cell, effectiveMaxCellBytes))
                 : [truncateCell(row, effectiveMaxCellBytes)];
-              const rowBytes = Buffer.byteLength(JSON.stringify(sanitized), "utf8");
-              if (rows.length > 0 && usedBytes + rowBytes > effectiveMaxPayloadBytes) {
+              let rowBytes = Buffer.byteLength(JSON.stringify(sanitized), "utf8");
+              if (rows.length === 0 && rowBytes > effectiveMaxPayloadBytes) {
+                const maxPerCell = Math.max(
+                  16,
+                  Math.floor(
+                    (effectiveMaxPayloadBytes - 64) / Math.max(1, sanitized.length)
+                  )
+                );
+                for (let c = 0; c < sanitized.length; c += 1) {
+                  sanitized[c] = truncateCell(sanitized[c], maxPerCell);
+                }
+                rowBytes = Buffer.byteLength(JSON.stringify(sanitized), "utf8");
+                truncated = true;
+                truncatedReason = "byte_limit";
+              } else if (
+                rows.length > 0 &&
+                usedBytes + rowBytes > effectiveMaxPayloadBytes
+              ) {
                 truncated = true;
                 truncatedReason = "byte_limit";
                 tainted = true;
@@ -960,6 +977,7 @@ export class PostgresAdapter implements DbAdapter {
         signal,
         async () => {
           await client.query("BEGIN");
+          await client.query("SET LOCAL standard_conforming_strings = on");
           await client.query(`SET LOCAL statement_timeout = ${this.config.queryTimeoutMs}`);
           return client.query<unknown[]>({
             text: sql,

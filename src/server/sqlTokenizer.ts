@@ -2,23 +2,37 @@ export type SqlDialect = "mysql" | "postgres";
 
 export type SqlToken =
   | { kind: "word"; value: string }
+  | { kind: "quoted_ident"; value: string }
   | { kind: "semi" }
   | { kind: "paren"; value: "(" | ")" }
   | { kind: "dot" }
   | { kind: "other" };
 
+export interface TokenizeSqlOptions {
+  noBackslashEscapes?: boolean;
+  ansiQuotes?: boolean;
+}
+
 export interface TokenizeResult {
   tokens: SqlToken[];
   hasExecutableComment: boolean;
+  hasUnicodeEscapeIdent: boolean;
 }
+
+const PG_DOLLAR_TAG_RE =
+  /\$(?:[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF]*)?\$/y;
 
 export function tokenizeSql(
   sql: string,
-  dialect: SqlDialect = "postgres"
+  dialect: SqlDialect = "postgres",
+  options: TokenizeSqlOptions = {}
 ): TokenizeResult {
   const tokens: SqlToken[] = [];
   let hasExecutableComment = false;
+  let hasUnicodeEscapeIdent = false;
   let execCommentDepth = 0;
+  const noBackslashEscapes = Boolean(options.noBackslashEscapes);
+  const ansiQuotes = Boolean(options.ansiQuotes);
   const len = sql.length;
   let i = 0;
 
@@ -143,11 +157,41 @@ export function tokenizeSql(
       continue;
     }
 
+    // PostgreSQL Unicode-escaped identifier: U&"..." / u&"..."
+    if (
+      dialect === "postgres" &&
+      (ch === "U" || ch === "u") &&
+      sql[i + 1] === "&" &&
+      sql[i + 2] === '"' &&
+      (i === 0 || !/[A-Za-z0-9_$]/.test(sql[i - 1]))
+    ) {
+      i += 3;
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === '"') {
+          if (sql[i + 1] === '"') {
+            i += 2;
+          } else {
+            i += 1;
+            closed = true;
+            break;
+          }
+        } else {
+          i += 1;
+        }
+      }
+      if (!closed) {
+        throw new Error('Unterminated SQL U&" literal.');
+      }
+      hasUnicodeEscapeIdent = true;
+      tokens.push({ kind: "other" });
+      continue;
+    }
+
     // PostgreSQL dollar-quoted string: $tag$...$tag$ (supports Unicode identifier tags per scan.l)
     if (dialect === "postgres" && ch === "$") {
-      const tagMatch = /^\$(?:[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF]*)?\$/.exec(
-        sql.slice(i)
-      );
+      PG_DOLLAR_TAG_RE.lastIndex = i;
+      const tagMatch = PG_DOLLAR_TAG_RE.exec(sql);
       if (tagMatch) {
         const tag = tagMatch[0];
         const endIdx = sql.indexOf(tag, i + tag.length);
@@ -163,9 +207,18 @@ export function tokenizeSql(
     // Quoted strings / identifiers: '...', "...", `...`
     if (ch === "'" || ch === '"' || (dialect === "mysql" && ch === "`")) {
       const quote = ch;
-      const allowBackslash = dialect === "mysql" && quote !== "`";
+      const isQuotedIdent =
+        (dialect === "postgres" && quote === '"') ||
+        (dialect === "mysql" &&
+          (quote === "`" || (quote === '"' && ansiQuotes)));
+      const allowBackslash =
+        dialect === "mysql" &&
+        quote !== "`" &&
+        !noBackslashEscapes &&
+        !(quote === '"' && ansiQuotes);
       i += 1;
       let closed = false;
+      let ident = "";
       while (i < len) {
         if (allowBackslash && sql[i] === "\\" && i + 1 < len) {
           i += 2;
@@ -173,6 +226,9 @@ export function tokenizeSql(
         }
         if (sql[i] === quote) {
           if (sql[i + 1] === quote) {
+            if (isQuotedIdent) {
+              ident += quote;
+            }
             i += 2;
           } else {
             i += 1;
@@ -180,13 +236,20 @@ export function tokenizeSql(
             break;
           }
         } else {
+          if (isQuotedIdent) {
+            ident += sql[i];
+          }
           i += 1;
         }
       }
       if (!closed) {
         throw new Error(`Unterminated SQL ${quote} literal.`);
       }
-      tokens.push({ kind: "other" });
+      if (isQuotedIdent) {
+        tokens.push({ kind: "quoted_ident", value: ident.toUpperCase() });
+      } else {
+        tokens.push({ kind: "other" });
+      }
       continue;
     }
 
@@ -226,5 +289,5 @@ export function tokenizeSql(
     throw new Error("Unterminated SQL executable block comment.");
   }
 
-  return { tokens, hasExecutableComment };
+  return { tokens, hasExecutableComment, hasUnicodeEscapeIdent };
 }

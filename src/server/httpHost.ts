@@ -554,6 +554,36 @@ export class DripDbMcpHttpHost {
       return;
     }
 
+    const contentType = (req.headers["content-type"] ?? "").toLowerCase();
+    if (!contentType.includes("application/json")) {
+      writeJsonRpcError(
+        res,
+        415,
+        -32000,
+        "Unsupported Media Type: Content-Type must be application/json."
+      );
+      return;
+    }
+    let parsedInitBody: unknown;
+    try {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.length;
+        if (total > this.maxRequestBodyBytes) {
+          writeJsonRpcError(res, 413, -32000, "Request body exceeds maximum size.");
+          return;
+        }
+        chunks.push(buf);
+      }
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      parsedInitBody = JSON.parse(rawBody);
+    } catch {
+      writeJsonRpcError(res, 400, -32700, "Parse error: invalid JSON body.");
+      return;
+    }
+
     if (
       route.sessions.size + route.pendingInitializations >=
       this.maxSessionsPerRoute
@@ -700,7 +730,7 @@ export class DripDbMcpHttpHost {
         };
 
         await mcpServer.connect(transport);
-        await transport.handleRequest(req, res);
+        await transport.handleRequest(req, res, parsedInitBody);
 
         if (!transport.sessionId || isRouteStale()) {
           await this.closeSession(route, transport.sessionId, sessionRecord);

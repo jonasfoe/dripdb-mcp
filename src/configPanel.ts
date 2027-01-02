@@ -153,7 +153,10 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
     panel.webview.html = renderHtml(panel.webview, this.deps.extensionUri, nonce);
 
     panel.webview.onDidReceiveMessage((msg: unknown) => {
-      void this.handleMessage(msg);
+      void this.handleMessage(msg).catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        console.error(`DripDB MCP config panel message error: ${message}`);
+      });
     });
 
     panel.onDidDispose(() => {

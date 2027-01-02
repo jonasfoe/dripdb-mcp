@@ -38,7 +38,7 @@ export class WorkerParquetExporter implements RowExporter {
   private fatalError: Error | null = null;
 
   constructor(
-    private readonly outputPath: string,
+    outputPath: string,
     columns: ExportColumnMeta[],
     opts?: ExporterOptions
   ) {
@@ -191,9 +191,10 @@ export class WorkerParquetExporter implements RowExporter {
     }
     await this.worker.terminate().catch(() => {});
     await this.exitPromise;
-    if (!this.staged) {
-      await fs.promises.rm(this.outputPath, { force: true }).catch(() => {});
-    } else if (this.stagePath) {
+    // Never unlink `this.outputPath` here — the worker writes to a sibling temp
+    // file (or `this.stagePath`) and cleans up its own temp file on abort, so a
+    // pre-existing destination file is never deleted on `overwrite: false`.
+    if (this.staged && this.stagePath) {
       await fs.promises.rm(this.stagePath, { force: true }).catch(() => {});
     }
   }

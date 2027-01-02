@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import type { Writable } from "stream";
 import { formatDelimitedRow } from "../db/adapter";
+import { commitTempFile, createSiblingTempPath } from "./atomicCommit";
 import { StagedFileSink } from "./stagedFileSink";
 import type {
   ExportColumnMeta,
@@ -11,12 +12,14 @@ import type {
 export class DelimitedExporter implements RowExporter {
   private readonly stream: Writable;
   private readonly sink: StagedFileSink | null;
+  private readonly tempPath: string | null;
+  private readonly overwrite: boolean;
   private streamEnded = false;
   private committed = false;
   private aborted = false;
   private bytesWritten = 0;
   private streamError: Error | null = null;
-  private createdOutputFile = false;
+  private createdTempFile = false;
 
   constructor(
     private readonly outputPath: string,
@@ -24,25 +27,30 @@ export class DelimitedExporter implements RowExporter {
     private readonly delimiter: "," | "\t",
     opts?: ExporterOptions
   ) {
+    this.overwrite = opts?.overwrite === true;
     if (opts?.staged) {
       this.sink = new StagedFileSink(outputPath, {
-        overwrite: opts.overwrite,
+        overwrite: this.overwrite,
         ramThresholdBytes: opts.ramThresholdBytes,
         chunkBytes: opts.chunkBytes,
       });
+      this.tempPath = null;
       this.stream = this.sink.writable;
     } else {
       this.sink = null;
-      const stream = fs.createWriteStream(outputPath, {
+      const tempPath = createSiblingTempPath(outputPath);
+      this.tempPath = tempPath;
+      const flags =
+        fs.constants.O_WRONLY |
+        fs.constants.O_CREAT |
+        fs.constants.O_EXCL |
+        (fs.constants.O_NOFOLLOW ?? 0);
+      const fd = fs.openSync(tempPath, flags, 0o600);
+      this.createdTempFile = true;
+      const stream = fs.createWriteStream(tempPath, {
+        fd,
         encoding: "utf8",
-        flags: opts?.overwrite ? "w" : "wx",
-      });
-      stream.once("open", () => {
-        if (this.aborted) {
-          void fs.promises.rm(this.outputPath, { force: true }).catch(() => {});
-        } else {
-          this.createdOutputFile = true;
-        }
+        autoClose: true,
       });
       this.stream = stream;
     }
@@ -118,6 +126,9 @@ export class DelimitedExporter implements RowExporter {
     if (this.sink) {
       const { totalBytes } = await this.sink.finishStaging();
       this.bytesWritten = totalBytes;
+    } else if (this.tempPath) {
+      await commitTempFile(this.tempPath, this.outputPath, this.overwrite);
+      this.createdTempFile = false;
     }
   }
 
@@ -146,8 +157,8 @@ export class DelimitedExporter implements RowExporter {
       await this.sink.abort();
       return;
     }
-    if (this.createdOutputFile) {
-      await fs.promises.rm(this.outputPath, { force: true }).catch(() => {});
+    if (this.tempPath && this.createdTempFile) {
+      await fs.promises.rm(this.tempPath, { force: true }).catch(() => {});
     }
   }
 }
