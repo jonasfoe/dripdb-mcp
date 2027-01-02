@@ -578,8 +578,12 @@ export function buildServerInstructions(
       ? "1. Discover schema before querying: start with `list_tables` (returns `accessibleSchemas` and tables; pass `schema` to filter a specific schema), inspect columns and full `indexes` (names, ordered columns, primary/unique flags, type) with `describe_table` (pass `schema` when inspecting outside `public`), and use `explain_query` before heavy joins or large table scans."
       : "1. Discover schema before querying: start with `list_tables` (returns `accessibleSchemas` for all accessible databases on the host without needing `SHOW DATABASES`, and accepts `schema` to list tables in another database), inspect columns and full `indexes` (names, ordered columns, primary/unique flags, type — no need to run `SHOW INDEX` via `run_query`) with `describe_table` (pass `schema` or `database.table` for cross-database tables), and use `explain_query` before heavy joins or large table scans.";
 
+  const introLine = config.database
+    ? `You are connected to "${config.connectionName}" (backend: ${backendLabel}, database: "${config.database}") via DripDB MCP.`
+    : `You are connected to "${config.connectionName}" (backend: ${backendLabel}, server-level connection with no default database — qualify tables as \`schema.table\` and pass \`schema\` to \`list_tables\`/\`describe_table\`) via DripDB MCP.`;
+
   const lines: string[] = [
-    `You are connected to "${config.connectionName}" (backend: ${backendLabel}, database: "${config.database}") via DripDB MCP.`,
+    introLine,
     `Enabled tools: ${enabledToolSummary}.`,
     "",
     "Workflow & Guardrails:",

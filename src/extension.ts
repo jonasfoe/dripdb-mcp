@@ -329,7 +329,7 @@ export function activate(
     );
     const policy = selectionStore.getPolicy(conn.id);
     const cfg = buildConfigFromConnectionParams({
-      params: handoff.params,
+      params: { ...handoff.params, id: conn.id, name: conn.name },
       settings: currentSettings,
       policy,
       resolvedExportDir,
@@ -483,7 +483,7 @@ export function activate(
       );
       const policy = selectionStore.getPolicy(conn.id);
       return buildConfigFromConnectionParams({
-        params: handoff.params,
+        params: { ...handoff.params, id: conn.id, name: conn.name },
         settings: currentSettings,
         policy,
         resolvedExportDir,

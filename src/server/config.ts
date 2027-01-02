@@ -95,7 +95,7 @@ export function buildConfigFromConnectionParams(opts: {
     throw new Error("Missing database host in connection configuration.");
   }
   const database = params.database?.trim() ?? "";
-  if (!database) {
+  if (!database && params.dialect !== "mysql") {
     throw new Error("Missing database name in connection configuration.");
   }
   const user = params.user?.trim() ?? "";
@@ -131,7 +131,9 @@ export function buildConfigFromConnectionParams(opts: {
 
   return {
     connectionId: params.id.trim() || "default",
-    connectionName: params.name.trim() || `${database} (${host})`,
+    connectionName:
+      params.name.trim() ||
+      (database ? `${database} (${host})` : `${host}:${clampInt(params.port, params.dialect === "postgres" ? 5432 : 3306, 1)}`),
     dialect: params.dialect,
     host,
     port: clampInt(params.port, params.dialect === "postgres" ? 5432 : 3306, 1),
