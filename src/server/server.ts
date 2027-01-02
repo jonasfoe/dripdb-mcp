@@ -346,9 +346,9 @@ export function createDripDbMcpServer(
     server.registerTool(
       "describe_table",
       {
-        title: "Describe Table Columns & Indexes",
+        title: "Describe Table Columns, Indexes, Foreign Keys & Views",
         description:
-          "Inspect column names, data types, nullability, defaults, and full index definitions (names, ordered columns, primary/unique flags, index type) for a table in the connected database/schema or any accessible database/schema on the same host (no need to run SHOW INDEX via run_query).",
+          "Inspect column names, data types, nullability, defaults, full index definitions, foreign key constraints, and view SQL definitions for a table or view in the connected database/schema or any accessible database/schema on the same host (no need to run SHOW INDEX / SHOW CREATE VIEW via run_query).",
         inputSchema: {
           table: z
             .string()
@@ -471,15 +471,45 @@ export function createDripDbMcpServer(
                     indexes = undefined;
                   }
                 }
-                return { columns, indexes };
+                let foreignKeys;
+                if (adapter.listForeignKeys) {
+                  try {
+                    foreignKeys = await adapter.listForeignKeys(
+                      resolvedTable,
+                      targetSchema,
+                      extra.signal
+                    );
+                  } catch (err) {
+                    if (extra.signal?.aborted) {
+                      throw err;
+                    }
+                    foreignKeys = undefined;
+                  }
+                }
+                let viewDefinition: string | null | undefined;
+                if (adapter.getViewDefinition) {
+                  try {
+                    viewDefinition = await adapter.getViewDefinition(
+                      resolvedTable,
+                      targetSchema,
+                      extra.signal
+                    );
+                  } catch (err) {
+                    if (extra.signal?.aborted) {
+                      throw err;
+                    }
+                    viewDefinition = undefined;
+                  }
+                }
+                return { columns, indexes, foreignKeys, viewDefinition };
               }),
-            formatReviewMessage: ({ columns, indexes }) =>
+            formatReviewMessage: ({ columns, indexes, foreignKeys, viewDefinition }) =>
               formatResultReviewMessage({
                 toolName: "describe_table",
                 connectionName: config.connectionName,
                 dialect: config.dialect,
                 reason,
-                summaryLine: `${targetSchema}.${resolvedTable}: ${columns.length} column(s)${indexes ? `, ${indexes.length} index(es)` : ""}.`,
+                summaryLine: `${targetSchema}.${resolvedTable}: ${columns.length} column(s)${indexes ? `, ${indexes.length} index(es)` : ""}${foreignKeys?.length ? `, ${foreignKeys.length} foreign key(s)` : ""}${viewDefinition ? ", view definition included" : ""}.`,
                 previewTable: {
                   columns: ["Column", "Type", "Nullable", "Key"],
                   rows: columns
@@ -500,6 +530,12 @@ export function createDripDbMcpServer(
             schema: targetSchema,
             columns: outcome.result.columns,
             ...(outcome.result.indexes ? { indexes: outcome.result.indexes } : {}),
+            ...(outcome.result.foreignKeys?.length
+              ? { foreignKeys: outcome.result.foreignKeys }
+              : {}),
+            ...(outcome.result.viewDefinition
+              ? { viewDefinition: outcome.result.viewDefinition }
+              : {}),
           });
         } catch (err) {
           return errorContent(formatErrorMessage(err));

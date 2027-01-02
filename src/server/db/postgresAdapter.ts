@@ -4,6 +4,7 @@ import type {
   ColumnDescription,
   ExportFormat,
   ExportResult,
+  ForeignKeyDescription,
   IndexDescription,
   McpServerConfig,
   QueryPreviewResult,
@@ -27,6 +28,7 @@ import {
 import {
   applyBooleanColumnOverrides,
   createStagedExportHandle,
+  groupForeignKeyRows,
   groupIndexRows,
   resolveEffectiveExportRowCap,
   type DbAdapter,
@@ -547,6 +549,140 @@ export class PostgresAdapter implements DbAdapter {
           type: r.index_type,
         }))
       );
+    } catch (err) {
+      tainted = true;
+      throw err;
+    } finally {
+      await runWithBoundedRollback(
+        () => client.query("ROLLBACK"),
+        () => release(true),
+        () => release(false),
+        tainted,
+        this.rollbackTimeoutMs
+      );
+    }
+  }
+
+  public async listForeignKeys(
+    table: string,
+    schema?: string,
+    signal?: AbortSignal
+  ): Promise<ForeignKeyDescription[]> {
+    const targetSchema = schema?.trim() || "public";
+    const client = await this.pool.connect();
+    const release = this.makeGuardedRelease(client);
+    let tainted = false;
+    try {
+      const res = await this.withAbortHandler(
+        client,
+        signal,
+        async () => {
+          await this.prepareReadOnlyTx(client);
+          return client.query<{
+            constraint_name: string;
+            column_name: string;
+            referenced_schema: string;
+            referenced_table: string;
+            referenced_column: string;
+            on_update: string | null;
+            on_delete: string | null;
+          }>(
+            `SELECT
+               con.conname AS constraint_name,
+               src_att.attname AS column_name,
+               ref_ns.nspname AS referenced_schema,
+               ref_tbl.relname AS referenced_table,
+               ref_att.attname AS referenced_column,
+               CASE con.confupdtype::text
+                 WHEN 'a' THEN 'NO ACTION'
+                 WHEN 'r' THEN 'RESTRICT'
+                 WHEN 'c' THEN 'CASCADE'
+                 WHEN 'n' THEN 'SET NULL'
+                 WHEN 'd' THEN 'SET DEFAULT'
+                 ELSE NULL
+               END AS on_update,
+               CASE con.confdeltype::text
+                 WHEN 'a' THEN 'NO ACTION'
+                 WHEN 'r' THEN 'RESTRICT'
+                 WHEN 'c' THEN 'CASCADE'
+                 WHEN 'n' THEN 'SET NULL'
+                 WHEN 'd' THEN 'SET DEFAULT'
+                 ELSE NULL
+               END AS on_delete
+             FROM pg_constraint con
+             JOIN pg_class src_tbl ON src_tbl.oid = con.conrelid
+             JOIN pg_namespace src_ns ON src_ns.oid = src_tbl.relnamespace
+             JOIN pg_class ref_tbl ON ref_tbl.oid = con.confrelid
+             JOIN pg_namespace ref_ns ON ref_ns.oid = ref_tbl.relnamespace
+             CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS k(src_attnum, ref_attnum, ord)
+             JOIN pg_attribute src_att ON src_att.attrelid = src_tbl.oid AND src_att.attnum = k.src_attnum
+             JOIN pg_attribute ref_att ON ref_att.attrelid = ref_tbl.oid AND ref_att.attnum = k.ref_attnum
+             WHERE con.contype = 'f'
+               AND src_ns.nspname = $1
+               AND src_tbl.relname = $2
+             ORDER BY con.conname ASC, k.ord ASC`,
+            [targetSchema, table]
+          );
+        },
+        release
+      );
+
+      return groupForeignKeyRows(
+        res.rows.map((r) => ({
+          name: r.constraint_name,
+          column: r.column_name,
+          referencedSchema: r.referenced_schema,
+          referencedTable: r.referenced_table,
+          referencedColumn: r.referenced_column,
+          onUpdate: r.on_update ?? null,
+          onDelete: r.on_delete ?? null,
+        }))
+      );
+    } catch (err) {
+      tainted = true;
+      throw err;
+    } finally {
+      await runWithBoundedRollback(
+        () => client.query("ROLLBACK"),
+        () => release(true),
+        () => release(false),
+        tainted,
+        this.rollbackTimeoutMs
+      );
+    }
+  }
+
+  public async getViewDefinition(
+    table: string,
+    schema?: string,
+    signal?: AbortSignal
+  ): Promise<string | null> {
+    const targetSchema = schema?.trim() || "public";
+    const client = await this.pool.connect();
+    const release = this.makeGuardedRelease(client);
+    let tainted = false;
+    try {
+      const res = await this.withAbortHandler(
+        client,
+        signal,
+        async () => {
+          await this.prepareReadOnlyTx(client);
+          return client.query<{ viewdef: string | null }>(
+            `SELECT pg_catalog.pg_get_viewdef(c.oid, true) AS viewdef
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = $1
+               AND c.relname = $2
+               AND c.relkind IN ('v', 'm')`,
+            [targetSchema, table]
+          );
+        },
+        release
+      );
+      const raw = res.rows[0]?.viewdef;
+      if (typeof raw !== "string") return null;
+      const trimmed = raw.trim();
+      return trimmed.length > 0 ? trimmed : null;
     } catch (err) {
       tainted = true;
       throw err;
