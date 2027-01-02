@@ -129,14 +129,20 @@ export function buildConfigFromConnectionParams(opts: {
     clampInt(settings.exportStageRamMb ?? 100, 100, 0)
   );
 
+  const port = clampInt(
+    params.port,
+    params.dialect === "postgres" ? 5432 : 3306,
+    1
+  );
+
   return {
     connectionId: params.id.trim() || "default",
     connectionName:
       params.name.trim() ||
-      (database ? `${database} (${host})` : `${host}:${clampInt(params.port, params.dialect === "postgres" ? 5432 : 3306, 1)}`),
+      (database ? `${database} (${host})` : `${host}:${port}`),
     dialect: params.dialect,
     host,
-    port: clampInt(params.port, params.dialect === "postgres" ? 5432 : 3306, 1),
+    port,
     database,
     user,
     password: params.password ?? "",
