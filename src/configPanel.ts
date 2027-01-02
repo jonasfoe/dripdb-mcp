@@ -403,7 +403,17 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
         try {
           const isBlankMysql =
             conn.format === "mysql" && !hasDefaultDatabaseDetail(conn.detail);
-          if (isBlankMysql && typeof api.listDatabases === "function") {
+          if (isBlankMysql) {
+            if (typeof api.listDatabases !== "function") {
+              await this.postMessage({
+                type: "testResult",
+                connectionId: msg.connectionId,
+                ok: false,
+                message:
+                  "Installed DripDB version does not support testing server-level MySQL connections (update DripDB).",
+              });
+              return;
+            }
             const dbs = await api.listDatabases(conn.uri);
             await this.postMessage({
               type: "testResult",
@@ -415,20 +425,6 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
           }
           const schema = await api.getSchema(conn.uri);
           const count = Array.isArray(schema?.tables) ? schema.tables.length : 0;
-          if (
-            count === 0 &&
-            conn.format === "mysql" &&
-            typeof api.listDatabases === "function"
-          ) {
-            const dbs = await api.listDatabases(conn.uri);
-            await this.postMessage({
-              type: "testResult",
-              connectionId: msg.connectionId,
-              ok: true,
-              message: `OK (${dbs.length} schemas)`,
-            });
-            return;
-          }
           await this.postMessage({
             type: "testResult",
             connectionId: msg.connectionId,

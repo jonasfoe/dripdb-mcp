@@ -626,7 +626,14 @@ export function activate(
           );
         }
 
-        const uriPath = server.uri?.path ?? "";
+        let uriPath = server.uri?.path ?? "";
+        if (typeof server.uri?.toString === "function") {
+          try {
+            uriPath = new URL(server.uri.toString()).pathname;
+          } catch {
+            // Fall back to server.uri.path
+          }
+        }
         const uriMatch = /^\/mcp\/([^/]+)$/.exec(uriPath);
         let uriConnId: string | undefined;
         if (uriMatch) {

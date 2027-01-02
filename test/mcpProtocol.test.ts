@@ -1155,6 +1155,23 @@ test("server-level MySQL MCP server returns accessibleSchemas on list_tables and
       const quotedPayload = JSON.parse(quotedDesc.content[0].text);
       assert.equal(quotedPayload.schema, "reporting");
       assert.equal(quotedPayload.table, "Orders");
+
+      const dottedDesc = await client.callTool({
+        name: "describe_table",
+        arguments: { table: "`reporting`.`v1.events`" },
+      });
+      assert.equal(dottedDesc.isError, undefined);
+      const dottedPayload = JSON.parse(dottedDesc.content[0].text);
+      assert.equal(dottedPayload.schema, "reporting");
+      assert.equal(dottedPayload.table, "v1.events");
+
+      // Single quoted dotted identifier stays a table name (no default DB -> actionable error).
+      const singleDotted = await client.callTool({
+        name: "describe_table",
+        arguments: { table: "`v1.events`" },
+      });
+      assert.equal(singleDotted.isError, true);
+      assert.match(singleDotted.content[0].text, /No default database is configured/i);
     } finally {
       await client.close();
       await server.close();

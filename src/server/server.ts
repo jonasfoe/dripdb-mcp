@@ -381,20 +381,52 @@ export function createDripDbMcpServer(
       },
       async ({ table, schema, reason }, extra) => {
         try {
+          const quoteChar = config.dialect === "mysql" ? "`" : '"';
           const stripIdentQuotes = (value: string): string => {
             const trimmed = value.trim();
-            const q = config.dialect === "mysql" ? "`" : '"';
-            if (trimmed.length >= 2 && trimmed.startsWith(q) && trimmed.endsWith(q)) {
-              return trimmed.slice(1, -1).replaceAll(q + q, q);
+            if (
+              trimmed.length >= 2 &&
+              trimmed.startsWith(quoteChar) &&
+              trimmed.endsWith(quoteChar)
+            ) {
+              return trimmed
+                .slice(1, -1)
+                .replaceAll(quoteChar + quoteChar, quoteChar);
             }
             return trimmed;
+          };
+          const splitQualifiedTable = (raw: string): string[] => {
+            const parts: string[] = [];
+            let cur = "";
+            let inQuote = false;
+            for (let i = 0; i < raw.length; i++) {
+              const ch = raw[i];
+              if (ch === quoteChar) {
+                if (inQuote && raw[i + 1] === quoteChar) {
+                  cur += quoteChar + quoteChar;
+                  i++;
+                  continue;
+                }
+                inQuote = !inQuote;
+                cur += ch;
+                continue;
+              }
+              if (ch === "." && !inQuote) {
+                parts.push(cur);
+                cur = "";
+                continue;
+              }
+              cur += ch;
+            }
+            parts.push(cur);
+            return parts;
           };
           const trimmedTable = table.trim();
           const trimmedSchema = schema ? stripIdentQuotes(schema) : "";
           let resolvedSchema = trimmedSchema || undefined;
           let resolvedTable = stripIdentQuotes(trimmedTable);
           if (!resolvedSchema) {
-            const parts = trimmedTable.split(".");
+            const parts = splitQualifiedTable(trimmedTable);
             if (parts.length === 2 && parts[0].trim() && parts[1].trim()) {
               resolvedSchema = stripIdentQuotes(parts[0]);
               resolvedTable = stripIdentQuotes(parts[1]);

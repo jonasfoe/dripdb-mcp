@@ -2468,6 +2468,15 @@ test("server-level MySQL config allows blank database, rejects blank Postgres, a
     );
     assert.equal(unqualifiedSkill.status, "invalid_table");
     assert.match(unqualifiedSkill.error ?? "", /schema\.table/i);
+    const health = evaluateGuidanceHealth({
+      loadDbSkill: true,
+      dbTableName: "_dripdb_mcp_skill",
+      dbPull: unqualifiedSkill,
+      customInstructions: "",
+    });
+    const dbCheck = health.checks.find((c) => c.id === "db_pull");
+    assert.equal(dbCheck?.level, "error");
+    assert.equal(dbCheck?.message, unqualifiedSkill.error);
   } finally {
     await adapter.close();
   }

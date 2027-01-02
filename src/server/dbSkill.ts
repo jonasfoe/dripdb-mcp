@@ -282,7 +282,7 @@ export async function loadDbSkillFromAdapter(
     timeoutMs,
     database
   );
-  if (res.status === "error" && res.error) {
+  if ((res.status === "error" || res.status === "invalid_table") && res.error) {
     logServer(
       "warn",
       `Skipping optional DB skill load from "${cleanTable}": ${res.error}`
@@ -364,7 +364,9 @@ export function evaluateGuidanceHealth(opts: {
       checks.push({
         id: "db_pull",
         level: "error",
-        message: `Invalid DB skill table "${opts.dbTableName}" (expected table or schema.table).`,
+        message:
+          dbPull.error ||
+          `Invalid DB skill table "${opts.dbTableName}" (expected table or schema.table).`,
       });
     } else if (dbPull.status === "error") {
       checks.push({

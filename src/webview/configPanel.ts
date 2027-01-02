@@ -693,6 +693,7 @@ type LimitFieldKey = keyof ConnectionLimitsOverride;
       copySqlBtn.addEventListener("click", () =>
         post({
           type: "copySkillSql",
+          connectionId: conn.id,
           dialect: conn.dialect,
           tableName: skillInput.value || state.settings.dbSkillTable,
         })
