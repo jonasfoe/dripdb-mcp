@@ -463,6 +463,9 @@ export function activate(
     conn: DripDbConnectionSummary
   ) => {
     return async () => {
+      if (!selectionStore.isEnabled(conn.id)) {
+        throw new Error(`Connection "${conn.name}" is disabled in DripDB MCP.`);
+      }
       const handoff = await fetchCredentials(api, conn);
       if (!handoff.ok) {
         if (handoff.reason === "declined") {
@@ -652,10 +655,10 @@ export function activate(
             labelToConnection.set(buildServerLabel(conn), conn);
           }
         }
-        if (!conn) {
+        if (!conn && !uriConnId) {
           conn = labelToConnection.get(server.label);
         }
-        if (!conn) {
+        if (!conn && !uriConnId) {
           const allConnections = await api.listConnections();
           conn = allConnections.find(
             (c) => buildServerLabel(c) === server.label
@@ -794,7 +797,7 @@ export function activate(
       await selectionStore.setEnabledIds(nextIds);
       await Promise.all(
         removedIds.map(async (id) => {
-          await httpHost.invalidateConnection(id);
+          await httpHost.removeConnection(id);
           await revokeRouteToken(id);
         })
       );

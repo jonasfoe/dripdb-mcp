@@ -17,6 +17,7 @@ import {
   formatResultReviewMessage,
 } from "./elicitation";
 import { sweepStaleStagingFiles } from "./exporters/stagedFileSink";
+import { writeAtomicFile } from "./exporters/atomicCommit";
 import {
   assertExportTargetAvailable,
   ConcurrencyLimiter,
@@ -38,12 +39,8 @@ async function writeSqlSidecar(
   sql: string,
   overwrite: boolean
 ): Promise<void> {
-  assertExportTargetAvailable(sqlFilePath, overwrite);
   const content = `${sql.trimEnd()}\n`;
-  await fs.promises.writeFile(sqlFilePath, content, {
-    encoding: "utf8",
-    flag: overwrite ? "w" : "wx",
-  });
+  await writeAtomicFile(sqlFilePath, content, overwrite, "utf8");
 }
 
 function formatErrorMessage(err: unknown): string {

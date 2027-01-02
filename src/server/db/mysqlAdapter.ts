@@ -308,6 +308,10 @@ export class MysqlAdapter implements DbAdapter {
   private readonly cancelGraceMs: number;
   private readonly rollbackTimeoutMs: number;
   private isMariaDb: boolean | null = null;
+  private serverTokenizerOpts: {
+    noBackslashEscapes?: boolean;
+    ansiQuotes?: boolean;
+  } = {};
   private serverVersion: string | null = null;
 
   constructor(
@@ -356,12 +360,20 @@ export class MysqlAdapter implements DbAdapter {
   ): Promise<boolean> {
     if (this.isMariaDb !== null) return this.isMariaDb;
     try {
-      const [rows] = await conn.query<mysql.RowDataPacket[]>("SELECT VERSION() AS v");
+      const [rows] = await conn.query<mysql.RowDataPacket[]>(
+        "SELECT VERSION() AS v, @@SESSION.sql_mode AS m"
+      );
       const version = String(rows[0]?.v ?? "").trim();
+      const sqlMode = String(rows[0]?.m ?? "").toUpperCase();
       this.serverVersion = version || null;
       this.isMariaDb = version.toLowerCase().includes("mariadb");
+      this.serverTokenizerOpts = {
+        noBackslashEscapes: sqlMode.includes("NO_BACKSLASH_ESCAPES"),
+        ansiQuotes: sqlMode.includes("ANSI_QUOTES"),
+      };
     } catch {
       this.isMariaDb = false;
+      this.serverTokenizerOpts = {};
     }
     return this.isMariaDb;
   }
@@ -735,7 +747,7 @@ export class MysqlAdapter implements DbAdapter {
     sql: string,
     signal?: AbortSignal
   ): Promise<QueryPreviewResult> {
-    assertExplainableSql(sql, "mysql");
+    assertExplainableSql(sql, "mysql", this.serverTokenizerOpts);
     return this.runQueryInternal(`EXPLAIN ${sql}`, this.config.maxPreviewRows, signal);
   }
 
@@ -745,7 +757,7 @@ export class MysqlAdapter implements DbAdapter {
     signal?: AbortSignal,
     options?: RunQueryOptions
   ): Promise<QueryPreviewResult> {
-    assertReadOnlySql(sql, "mysql");
+    assertReadOnlySql(sql, "mysql", { tokenizerOpts: this.serverTokenizerOpts });
     return this.runQueryInternal(sql, maxRows, signal, options);
   }
 
@@ -766,7 +778,17 @@ export class MysqlAdapter implements DbAdapter {
       const effectiveMax = Math.min(maxRows, this.config.maxPreviewRows);
 
       return await this.withTimeoutAndAbort(conn, signal, async () => {
+        const hadFlavor = this.isMariaDb !== null;
         await this.prepareReadOnlySession(conn);
+        if (
+          !hadFlavor &&
+          (this.serverTokenizerOpts.noBackslashEscapes ||
+            this.serverTokenizerOpts.ansiQuotes)
+        ) {
+          assertReadOnlySql(sql, "mysql", {
+            tokenizerOpts: this.serverTokenizerOpts,
+          });
+        }
         return new Promise<QueryPreviewResult>((resolve, reject) => {
           const stream = openMysqlRowStream(conn, sql);
           let columns: Array<{ name: string; type: string }> = [];
@@ -812,8 +834,24 @@ export class MysqlAdapter implements DbAdapter {
             const sanitized = Array.isArray(row)
               ? row.map((cell) => truncateCell(cell, effectiveMaxCellBytes))
               : [truncateCell(row, effectiveMaxCellBytes)];
-            const rowBytes = Buffer.byteLength(JSON.stringify(sanitized), "utf8");
-            if (rows.length > 0 && usedBytes + rowBytes > effectiveMaxPayloadBytes) {
+            let rowBytes = Buffer.byteLength(JSON.stringify(sanitized), "utf8");
+            if (rows.length === 0 && rowBytes > effectiveMaxPayloadBytes) {
+              const maxPerCell = Math.max(
+                16,
+                Math.floor(
+                  (effectiveMaxPayloadBytes - 64) / Math.max(1, sanitized.length)
+                )
+              );
+              for (let c = 0; c < sanitized.length; c += 1) {
+                sanitized[c] = truncateCell(sanitized[c], maxPerCell);
+              }
+              rowBytes = Buffer.byteLength(JSON.stringify(sanitized), "utf8");
+              truncated = true;
+              truncatedReason = "byte_limit";
+            } else if (
+              rows.length > 0 &&
+              usedBytes + rowBytes > effectiveMaxPayloadBytes
+            ) {
               truncated = true;
               truncatedReason = "byte_limit";
               tainted = true;
@@ -860,7 +898,10 @@ export class MysqlAdapter implements DbAdapter {
     signal?: AbortSignal,
     options?: ExportQueryOptions
   ): Promise<ExportResult> {
-    assertReadOnlySql(sql, "mysql", { allowMeta: false });
+    assertReadOnlySql(sql, "mysql", {
+      allowMeta: false,
+      tokenizerOpts: this.serverTokenizerOpts,
+    });
     const conn = await this.acquireConnection(signal);
     const start = performance.now();
     let exporter: RowExporter | null = null;
@@ -891,7 +932,18 @@ export class MysqlAdapter implements DbAdapter {
         conn,
         signal,
         async () => {
+        const hadFlavor = this.isMariaDb !== null;
         await this.prepareReadOnlySession(conn, exportTimeoutMs);
+        if (
+          !hadFlavor &&
+          (this.serverTokenizerOpts.noBackslashEscapes ||
+            this.serverTokenizerOpts.ansiQuotes)
+        ) {
+          assertReadOnlySql(sql, "mysql", {
+            allowMeta: false,
+            tokenizerOpts: this.serverTokenizerOpts,
+          });
+        }
         return new Promise<ExportResult>((resolve, reject) => {
           const stream = openMysqlRowStream(conn, sql);
           cleanup.stream = stream;
@@ -1084,7 +1136,7 @@ export class MysqlAdapter implements DbAdapter {
   ): Promise<WriteResult> {
     assertSingleSqlStatement(sql, "mysql");
     if (dryRun) {
-      assertDryRunSafeWriteSql(sql, "mysql");
+      assertDryRunSafeWriteSql(sql, "mysql", this.serverTokenizerOpts);
     }
 
     const conn = await this.acquireConnection(signal);
@@ -1098,7 +1150,18 @@ export class MysqlAdapter implements DbAdapter {
         signal,
         async () => {
           await conn.query("SET SESSION transaction_read_only = 0");
+          const hadFlavor = this.isMariaDb !== null;
           const maria = await this.detectServerFlavor(conn);
+          if (
+            !hadFlavor &&
+            (this.serverTokenizerOpts.noBackslashEscapes ||
+              this.serverTokenizerOpts.ansiQuotes)
+          ) {
+            assertSingleSqlStatement(sql, "mysql");
+            if (dryRun) {
+              assertDryRunSafeWriteSql(sql, "mysql", this.serverTokenizerOpts);
+            }
+          }
           try {
             if (maria) {
               const seconds = Math.max(1, this.config.queryTimeoutMs / 1000);

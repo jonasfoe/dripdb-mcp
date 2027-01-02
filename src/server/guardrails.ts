@@ -1,7 +1,12 @@
 import * as fs from "fs";
 import * as path from "path";
 import type { ExportFormat } from "../types";
-import { tokenizeSql, type SqlDialect, type SqlToken } from "./sqlTokenizer";
+import {
+  tokenizeSql,
+  type SqlDialect,
+  type SqlToken,
+  type TokenizeSqlOptions,
+} from "./sqlTokenizer";
 
 export type { SqlDialect };
 
@@ -256,15 +261,29 @@ export function resolveExportPath(
       "Export filename must be a plain basename inside the dedicated export directory."
     );
   }
+  if (trimmed === "." || trimmed === "..") {
+    throw new Error("Export filename must be a valid file basename.");
+  }
+  if (/[<>:"|?*]/.test(trimmed)) {
+    throw new Error(
+      "Export filename contains disallowed characters (< > : \" | ? *)."
+    );
+  }
+  if (/[. ]$/.test(trimmed)) {
+    throw new Error(
+      "Export filename must not end with a trailing dot or space."
+    );
+  }
   if (trimmed.includes("/") || trimmed.includes("\\")) {
     throw new Error(
       "Export filename must be a plain basename without directory separators (exports always write directly into the dedicated export directory; move the file afterward if needed)."
     );
   }
-  if (trimmed === "." || trimmed === "..") {
-    throw new Error("Export filename must be a valid file basename.");
-  }
-  if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(trimmed)) {
+  if (
+    /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|COM[0-9¹²³]|LPT[0-9¹²³])(?:\s*(?:\.|$))/i.test(
+      trimmed
+    )
+  ) {
     throw new Error("Export filename uses a reserved operating system device name.");
   }
   if (trimmed.toLowerCase().startsWith(".dripdb-stage-")) {
@@ -503,6 +522,10 @@ const DANGEROUS_READ_ONLY_FUNCTIONS_PG = new Set([
   "PG_READ_FILE",
   "PG_READ_BINARY_FILE",
   "PG_LS_DIR",
+  "PG_LS_LOGDIR",
+  "PG_LS_WALDIR",
+  "PG_LS_ARCHIVE_STATUSDIR",
+  "PG_LS_TMPDIR",
   "PG_STAT_FILE",
   "LO_IMPORT",
   "LO_EXPORT",
@@ -510,9 +533,17 @@ const DANGEROUS_READ_ONLY_FUNCTIONS_PG = new Set([
   "PG_CANCEL_BACKEND",
   "PG_RELOAD_CONF",
   "PG_ROTATE_LOGFILE",
+  "PG_ADVISORY_LOCK",
+  "PG_ADVISORY_LOCK_SHARED",
+  "PG_TRY_ADVISORY_LOCK",
+  "PG_TRY_ADVISORY_LOCK_SHARED",
+  "SET_CONFIG",
   "DBLINK",
   "DBLINK_EXEC",
   "DBLINK_CONNECT",
+  "DBLINK_CONNECT_U",
+  "DBLINK_SEND_QUERY",
+  "DBLINK_OPEN",
 ]);
 
 const DANGEROUS_READ_ONLY_FUNCTIONS_MYSQL = new Set(["LOAD_FILE"]);
@@ -528,6 +559,7 @@ function isIdentifierQualifiedMember(tokens: SqlToken[], idx: number): boolean {
   const beforeDot = tokens[idx - 2];
   return (
     beforeDot.kind === "word" ||
+    beforeDot.kind === "quoted_ident" ||
     (beforeDot.kind === "paren" && beforeDot.value === ")")
   );
 }
@@ -583,7 +615,7 @@ function assertSafeReadOnlyBody(tokens: SqlToken[], dialect: SqlDialect): void {
 
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
-    if (tok.kind !== "word") continue;
+    if (tok.kind !== "word" && tok.kind !== "quoted_ident") continue;
     const next = tokens[i + 1];
     const isCall = next?.kind === "paren" && next.value === "(";
 
@@ -592,6 +624,8 @@ function assertSafeReadOnlyBody(tokens: SqlToken[], dialect: SqlDialect): void {
         `Function "${tok.value}" is not permitted in read-only queries.`
       );
     }
+
+    if (tok.kind !== "word") continue;
 
     if (READ_ONLY_FORBIDDEN_KEYWORDS.has(tok.value)) {
       // Allow the standard SQL string function REPLACE(str, from, to).
@@ -614,6 +648,66 @@ function assertSafeReadOnlyBody(tokens: SqlToken[], dialect: SqlDialect): void {
   }
 }
 
+function assertSafeExplainTokens(
+  effective: SqlToken[],
+  dialect: SqlDialect
+): void {
+  let idx = 1;
+  // Skip optional PostgreSQL parenthesized option list: EXPLAIN (...)
+  const maybeOptParen = effective[idx];
+  if (maybeOptParen?.kind === "paren" && maybeOptParen.value === "(") {
+    let depth = 1;
+    idx += 1;
+    while (idx < effective.length && depth > 0) {
+      const cur = effective[idx];
+      if (cur.kind === "paren" && cur.value === "(") {
+        depth += 1;
+      } else if (cur.kind === "paren" && cur.value === ")") {
+        depth -= 1;
+      }
+      idx += 1;
+    }
+    if (depth !== 0) {
+      throw new Error("Unterminated EXPLAIN option list.");
+    }
+  }
+  // Skip optional EXPLAIN modifiers (ANALYZE / EXTENDED / PARTITIONS / FORMAT = <fmt>)
+  while (idx < effective.length) {
+    const tok = effective[idx];
+    if (
+      tok.kind === "word" &&
+      (tok.value === "ANALYZE" ||
+        tok.value === "EXTENDED" ||
+        tok.value === "PARTITIONS")
+    ) {
+      idx += 1;
+      continue;
+    }
+    if (tok.kind === "word" && tok.value === "FORMAT") {
+      idx += 1;
+      if (effective[idx]?.kind === "other") {
+        idx += 1;
+      }
+      if (effective[idx]?.kind === "word") {
+        idx += 1;
+      }
+      continue;
+    }
+    break;
+  }
+  const inner = effective[idx];
+  if (
+    inner?.kind !== "word" ||
+    typeof inner.value !== "string" ||
+    !EXPLAINABLE_KEYWORDS.has(inner.value)
+  ) {
+    throw new Error(
+      "EXPLAIN in run_query only permits read-only statements (SELECT/WITH/VALUES/TABLE)."
+    );
+  }
+  assertSafeReadOnlyBody(effective.slice(idx), dialect);
+}
+
 /**
  * Defense-in-depth validator for read-only query/export paths (layered on top of
  * wire-protocol single-statement enforcement and server READ ONLY transactions).
@@ -621,12 +715,21 @@ function assertSafeReadOnlyBody(tokens: SqlToken[], dialect: SqlDialect): void {
 export function assertReadOnlySql(
   sql: string,
   dialect: SqlDialect,
-  opts?: { allowMeta?: boolean }
+  opts?: { allowMeta?: boolean; tokenizerOpts?: TokenizeSqlOptions }
 ): void {
-  const { tokens, hasExecutableComment } = tokenizeSql(sql, dialect);
+  const { tokens, hasExecutableComment, hasUnicodeEscapeIdent } = tokenizeSql(
+    sql,
+    dialect,
+    opts?.tokenizerOpts
+  );
   if (dialect === "mysql" && hasExecutableComment) {
     throw new Error(
       "MySQL/MariaDB executable comments (/*! ... */ / /*M! ... */) are not permitted in read-only queries."
+    );
+  }
+  if (hasUnicodeEscapeIdent) {
+    throw new Error(
+      "PostgreSQL Unicode-escaped identifiers (U&\"...\") are not permitted in read-only queries."
     );
   }
   const effective = assertSingleStatementTokens(tokens);
@@ -634,58 +737,7 @@ export function assertReadOnlySql(
   const allowMeta = opts?.allowMeta !== false;
 
   if (allowMeta && first?.kind === "word" && first.value === "EXPLAIN") {
-    let idx = 1;
-    // Skip optional PostgreSQL parenthesized option list: EXPLAIN (...)
-    const maybeOptParen = effective[idx];
-    if (maybeOptParen?.kind === "paren" && maybeOptParen.value === "(") {
-      let depth = 1;
-      idx += 1;
-      while (idx < effective.length && depth > 0) {
-        const cur = effective[idx];
-        if (cur.kind === "paren" && cur.value === "(") {
-          depth += 1;
-        } else if (cur.kind === "paren" && cur.value === ")") {
-          depth -= 1;
-        }
-        idx += 1;
-      }
-      if (depth !== 0) {
-        throw new Error("Unterminated EXPLAIN option list.");
-      }
-    }
-    // Skip optional EXPLAIN modifiers (ANALYZE / EXTENDED / PARTITIONS / FORMAT = <fmt>)
-    while (idx < effective.length) {
-      const tok = effective[idx];
-      if (
-        tok.kind === "word" &&
-        (tok.value === "ANALYZE" || tok.value === "EXTENDED" || tok.value === "PARTITIONS")
-      ) {
-        idx += 1;
-        continue;
-      }
-      if (tok.kind === "word" && tok.value === "FORMAT") {
-        idx += 1;
-        if (effective[idx]?.kind === "other") {
-          idx += 1;
-        }
-        if (effective[idx]?.kind === "word") {
-          idx += 1;
-        }
-        continue;
-      }
-      break;
-    }
-    const inner = effective[idx];
-    if (
-      inner?.kind !== "word" ||
-      typeof inner.value !== "string" ||
-      !EXPLAINABLE_KEYWORDS.has(inner.value)
-    ) {
-      throw new Error(
-        "EXPLAIN in run_query only permits read-only statements (SELECT/WITH/VALUES/TABLE)."
-      );
-    }
-    assertSafeReadOnlyBody(effective.slice(idx), dialect);
+    assertSafeExplainTokens(effective, dialect);
     return;
   }
 
@@ -702,6 +754,61 @@ export function assertReadOnlySql(
   }
   if (EXPLAINABLE_KEYWORDS.has(first.value)) {
     assertSafeReadOnlyBody(effective, dialect);
+    return;
+  }
+  if (
+    dialect === "mysql" &&
+    (first.value === "DESCRIBE" || first.value === "DESC")
+  ) {
+    // Plain DESCRIBE [schema.]table [col_or_pattern] has no parens and no query/EXPLAIN modifiers.
+    const rest = effective.slice(1);
+    const isPlainDescribe =
+      rest.length > 0 &&
+      rest.every(
+        (t) =>
+          t.kind !== "paren" &&
+          !(
+            t.kind === "word" &&
+            (t.value === "ANALYZE" ||
+              t.value === "EXTENDED" ||
+              t.value === "PARTITIONS" ||
+              t.value === "FORMAT" ||
+              t.value === "SELECT" ||
+              t.value === "WITH" ||
+              t.value === "VALUES" ||
+              t.value === "TABLE" ||
+              READ_ONLY_FORBIDDEN_KEYWORDS.has(t.value))
+          )
+      );
+    if (!isPlainDescribe) {
+      assertSafeExplainTokens(effective, dialect);
+    }
+    return;
+  }
+  if (dialect === "mysql" && first.value === "SHOW") {
+    assertNoMysqlFileOutput(effective);
+    for (let i = 0; i < effective.length; i++) {
+      const tok = effective[i];
+      if (tok.kind !== "word" && tok.kind !== "quoted_ident") continue;
+      const next = effective[i + 1];
+      if (
+        next?.kind === "paren" &&
+        next.value === "(" &&
+        DANGEROUS_READ_ONLY_FUNCTIONS_MYSQL.has(tok.value)
+      ) {
+        throw new Error(
+          `Function "${tok.value}" is not permitted in read-only queries.`
+        );
+      }
+    }
+    const whereIdx = effective.findIndex(
+      (t) => t.kind === "word" && t.value === "WHERE"
+    );
+    if (whereIdx >= 0) {
+      assertSafeReadOnlyBody(effective.slice(whereIdx + 1), dialect);
+    } else if (effective.some((t) => t.kind === "paren")) {
+      assertSafeReadOnlyBody(effective.slice(1), dialect);
+    }
   }
 }
 
@@ -709,11 +816,24 @@ export function assertReadOnlySql(
  * Validate SQL passed to `explain_query` so `EXPLAIN ANALYZE` or option lists
  * cannot execute arbitrary queries or exfiltrate data under `schema_only`.
  */
-export function assertExplainableSql(sql: string, dialect: SqlDialect): void {
-  const { tokens, hasExecutableComment } = tokenizeSql(sql, dialect);
+export function assertExplainableSql(
+  sql: string,
+  dialect: SqlDialect,
+  tokenizerOpts?: TokenizeSqlOptions
+): void {
+  const { tokens, hasExecutableComment, hasUnicodeEscapeIdent } = tokenizeSql(
+    sql,
+    dialect,
+    tokenizerOpts
+  );
   if (dialect === "mysql" && hasExecutableComment) {
     throw new Error(
       "MySQL/MariaDB executable comments (/*! ... */ / /*M! ... */) are not permitted in explain_query."
+    );
+  }
+  if (hasUnicodeEscapeIdent) {
+    throw new Error(
+      "PostgreSQL Unicode-escaped identifiers (U&\"...\") are not permitted in explain_query."
     );
   }
   const effective = assertSingleStatementTokens(tokens);
@@ -774,19 +894,44 @@ const PG_DRY_RUN_FORBIDDEN_FUNCTIONS = new Set([
   "PG_CANCEL_BACKEND",
   "PG_RELOAD_CONF",
   "PG_ROTATE_LOGFILE",
+  "PG_SWITCH_WAL",
+  "PG_CREATE_RESTORE_POINT",
+  "PG_CREATE_PHYSICAL_REPLICATION_SLOT",
+  "PG_CREATE_LOGICAL_REPLICATION_SLOT",
+  "PG_DROP_REPLICATION_SLOT",
+  "PG_ADVISORY_LOCK",
+  "PG_ADVISORY_LOCK_SHARED",
+  "PG_TRY_ADVISORY_LOCK",
+  "PG_TRY_ADVISORY_LOCK_SHARED",
   "LO_IMPORT",
   "LO_EXPORT",
   "DBLINK",
   "DBLINK_EXEC",
   "DBLINK_CONNECT",
+  "DBLINK_CONNECT_U",
+  "DBLINK_SEND_QUERY",
+  "DBLINK_OPEN",
 ]);
 
 /**
  * Validate that a write statement can be safely executed in `dry_run=true` mode
  * and rolled back cleanly without implicit commits or non-transactional side effects.
  */
-export function assertDryRunSafeWriteSql(sql: string, dialect: SqlDialect): void {
-  const { tokens, hasExecutableComment } = tokenizeSql(sql, dialect);
+export function assertDryRunSafeWriteSql(
+  sql: string,
+  dialect: SqlDialect,
+  tokenizerOpts?: TokenizeSqlOptions
+): void {
+  const { tokens, hasExecutableComment, hasUnicodeEscapeIdent } = tokenizeSql(
+    sql,
+    dialect,
+    tokenizerOpts
+  );
+  if (hasUnicodeEscapeIdent) {
+    throw new Error(
+      'PostgreSQL Unicode-escaped identifiers (U&"...") are not permitted in dry_run mode.'
+    );
+  }
   const effective = assertSingleStatementTokens(tokens);
   const first = effective[0];
   const firstWord = first?.kind === "word" ? first.value : undefined;
@@ -835,7 +980,7 @@ export function assertDryRunSafeWriteSql(sql: string, dialect: SqlDialect): void
     const tok = effective[i];
     const next = effective[i + 1];
     if (
-      tok.kind === "word" &&
+      (tok.kind === "word" || tok.kind === "quoted_ident") &&
       next.kind === "paren" &&
       next.value === "(" &&
       PG_DRY_RUN_FORBIDDEN_FUNCTIONS.has(tok.value)

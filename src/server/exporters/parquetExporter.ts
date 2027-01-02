@@ -3,6 +3,7 @@ import { Writable } from "stream";
 import { isMainThread, parentPort, workerData } from "worker_threads";
 import * as arrow from "apache-arrow";
 import * as parquetWasm from "parquet-wasm/node";
+import { commitTempFile, createSiblingTempPath } from "./atomicCommit";
 import {
   parseDateToDays,
   parseDecimalToInt128Words,
@@ -12,6 +13,24 @@ import { StagedFileSink } from "./stagedFileSink";
 import type { ExportColumnMeta, ExporterOptions, RowExporter } from "./types";
 
 const DEFAULT_BATCH_SIZE = 50_000;
+const DEFAULT_BATCH_BYTE_BUDGET = 16 * 1024 * 1024;
+
+function estimateBufferedRowBytes(row: unknown[]): number {
+  let bytes = 16;
+  for (let i = 0; i < row.length; i += 1) {
+    const val = row[i];
+    if (val === null || val === undefined) {
+      bytes += 4;
+    } else if (typeof val === "string") {
+      bytes += val.length * 2;
+    } else if (Buffer.isBuffer(val) || val instanceof Uint8Array) {
+      bytes += val.byteLength;
+    } else {
+      bytes += 16;
+    }
+  }
+  return bytes;
+}
 
 function toArrowDataType(col: ExportColumnMeta): arrow.DataType {
   switch (col.logicalType) {
@@ -208,19 +227,22 @@ function buildArrowTableFromRows(
 export class ParquetExporter implements RowExporter {
   private readonly schema: arrow.Schema;
   private readonly batchSize: number;
+  private readonly batchByteBudget: number;
   private buffer: unknown[][] = [];
+  private bufferedBytes = 0;
   private batchController: ReadableStreamDefaultController<parquetWasm.RecordBatch> | null =
     null;
   private pipePromise: Promise<void> | null = null;
   private pipeError: unknown = null;
   private fileStream: Writable | null = null;
   private sink: StagedFileSink | null = null;
+  private tempPath: string | null = null;
   private wroteAnyBatch = false;
   private finished = false;
   private committed = false;
   private aborted = false;
   private bytesWritten = 0;
-  private createdOutputFile = false;
+  private createdTempFile = false;
   private readonly opts: ExporterOptions;
 
   constructor(
@@ -230,6 +252,13 @@ export class ParquetExporter implements RowExporter {
   ) {
     this.opts = opts;
     this.batchSize = Math.max(1, opts.batchSize ?? DEFAULT_BATCH_SIZE);
+    this.batchByteBudget =
+      typeof opts.ramThresholdBytes === "number" && opts.ramThresholdBytes > 0
+        ? Math.min(
+            DEFAULT_BATCH_BYTE_BUDGET,
+            Math.max(1024 * 1024, Math.floor(opts.ramThresholdBytes / 4))
+          )
+        : DEFAULT_BATCH_BYTE_BUDGET;
     const uniqueNames = deduplicateColumnNames(columns);
     const fields = columns.map(
       (col, idx) =>
@@ -265,15 +294,18 @@ export class ParquetExporter implements RowExporter {
       });
       fileStream = this.sink.writable;
     } else {
-      const ws = fs.createWriteStream(this.outputPath, {
-        flags: this.opts.overwrite ? "w" : "wx",
-      });
-      ws.once("open", () => {
-        if (this.aborted) {
-          void fs.promises.rm(this.outputPath, { force: true }).catch(() => {});
-        } else {
-          this.createdOutputFile = true;
-        }
+      const tempPath = createSiblingTempPath(this.outputPath);
+      this.tempPath = tempPath;
+      const flags =
+        fs.constants.O_WRONLY |
+        fs.constants.O_CREAT |
+        fs.constants.O_EXCL |
+        (fs.constants.O_NOFOLLOW ?? 0);
+      const fd = fs.openSync(tempPath, flags, 0o600);
+      this.createdTempFile = true;
+      const ws = fs.createWriteStream(tempPath, {
+        fd,
+        autoClose: true,
       });
       fileStream = ws;
     }
@@ -298,6 +330,7 @@ export class ParquetExporter implements RowExporter {
     }
     const rows = this.buffer;
     this.buffer = [];
+    this.bufferedBytes = 0;
 
     this.ensureStreamStarted();
     const arrowTable = buildArrowTableFromRows(this.schema, this.columns, rows);
@@ -317,7 +350,11 @@ export class ParquetExporter implements RowExporter {
 
   public async writeRow(row: unknown[]): Promise<void> {
     this.buffer.push(row);
-    if (this.buffer.length >= this.batchSize) {
+    this.bufferedBytes += estimateBufferedRowBytes(row);
+    if (
+      this.buffer.length >= this.batchSize ||
+      this.bufferedBytes >= this.batchByteBudget
+    ) {
       await this.flushBuffer();
     }
   }
@@ -355,10 +392,26 @@ export class ParquetExporter implements RowExporter {
         const { totalBytes } = await sink.finishStaging();
         this.bytesWritten = totalBytes;
       } else {
-        await fs.promises.writeFile(this.outputPath, parquetBytes, {
-          flag: this.opts.overwrite ? "w" : "wx",
-        });
-        this.createdOutputFile = true;
+        const tempPath = createSiblingTempPath(this.outputPath);
+        this.tempPath = tempPath;
+        const flags =
+          fs.constants.O_WRONLY |
+          fs.constants.O_CREAT |
+          fs.constants.O_EXCL |
+          (fs.constants.O_NOFOLLOW ?? 0);
+        const fh = await fs.promises.open(tempPath, flags, 0o600);
+        this.createdTempFile = true;
+        try {
+          await fh.writeFile(parquetBytes);
+        } finally {
+          await fh.close().catch(() => {});
+        }
+        await commitTempFile(
+          tempPath,
+          this.outputPath,
+          this.opts.overwrite === true
+        );
+        this.createdTempFile = false;
       }
       return;
     }
@@ -368,11 +421,17 @@ export class ParquetExporter implements RowExporter {
     if (this.sink) {
       const { totalBytes } = await this.sink.finishStaging();
       this.bytesWritten = totalBytes;
-    } else {
-      const st = await fs.promises.stat(this.outputPath).catch(() => null);
+    } else if (this.tempPath) {
+      const st = await fs.promises.stat(this.tempPath).catch(() => null);
       if (st) {
         this.bytesWritten = st.size;
       }
+      await commitTempFile(
+        this.tempPath,
+        this.outputPath,
+        this.opts.overwrite === true
+      );
+      this.createdTempFile = false;
     }
   }
 
@@ -395,6 +454,7 @@ export class ParquetExporter implements RowExporter {
     this.aborted = true;
     this.finished = true;
     this.buffer = [];
+    this.bufferedBytes = 0;
     try {
       this.batchController?.error(new Error("Export aborted"));
     } catch {
@@ -406,8 +466,8 @@ export class ParquetExporter implements RowExporter {
       await this.sink.abort();
       return;
     }
-    if (this.createdOutputFile) {
-      await fs.promises.rm(this.outputPath, { force: true }).catch(() => {});
+    if (this.tempPath && this.createdTempFile) {
+      await fs.promises.rm(this.tempPath, { force: true }).catch(() => {});
     }
   }
 }

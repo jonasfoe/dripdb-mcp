@@ -331,14 +331,18 @@ export class StagedFileSink {
       if (!this.spilledToDisk) {
         const buffers = this.ramBuffers;
         this.ramBuffers = [];
+        const tempPath = path.join(
+          path.dirname(this.finalPath),
+          `.dripdb-stage-${process.pid}-${crypto.randomBytes(8).toString("hex")}.tmp`
+        );
+        const openFlags =
+          fs.constants.O_WRONLY |
+          fs.constants.O_CREAT |
+          fs.constants.O_EXCL |
+          (fs.constants.O_NOFOLLOW ?? 0);
         let handle: fs.promises.FileHandle | null = null;
-        let opened = false;
         try {
-          handle = await fs.promises.open(
-            this.finalPath,
-            this.overwrite ? "w" : "wx"
-          );
-          opened = true;
+          handle = await fs.promises.open(tempPath, openFlags, 0o600);
           for (const buf of buffers) {
             let written = 0;
             while (written < buf.length) {
@@ -351,15 +355,36 @@ export class StagedFileSink {
             }
             buf.fill(0);
           }
+          await handle.close();
+          handle = null;
+          if (this.overwrite) {
+            this.assertDestinationReady();
+            await renameWithWindowsRetry(tempPath, this.finalPath);
+          } else {
+            this.assertDestinationReady();
+            try {
+              await fs.promises.link(tempPath, this.finalPath);
+              await fs.promises.unlink(tempPath).catch(() => {});
+            } catch (linkErr) {
+              const code = (linkErr as NodeJS.ErrnoException)?.code;
+              if (code === "EEXIST") {
+                throw new Error(
+                  `Export target already exists: "${path.basename(this.finalPath)}". Pass overwrite=true to replace it.`
+                );
+              }
+              if (code === "EXDEV" || code === "ENOSYS" || code === "EPERM") {
+                this.assertDestinationReady();
+                await renameWithWindowsRetry(tempPath, this.finalPath);
+              } else {
+                throw linkErr;
+              }
+            }
+          }
         } catch (err) {
           for (const buf of buffers) {
             buf.fill(0);
           }
-          if (opened && !this.overwrite) {
-            await fs.promises
-              .rm(this.finalPath, { force: true })
-              .catch(() => {});
-          }
+          await fs.promises.rm(tempPath, { force: true }).catch(() => {});
           throw err;
         } finally {
           if (handle) {
