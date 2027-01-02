@@ -456,51 +456,51 @@ export function createDripDbMcpServer(
                   targetSchema,
                   extra.signal
                 );
-                let indexes;
-                if (adapter.listIndexes) {
+                const runOptional = async <T>(
+                  fn: (() => Promise<T>) | undefined
+                ): Promise<T | undefined> => {
+                  if (!fn) return undefined;
                   try {
-                    indexes = await adapter.listIndexes(
-                      resolvedTable,
-                      targetSchema,
-                      extra.signal
-                    );
+                    return await fn();
                   } catch (err) {
                     if (extra.signal?.aborted) {
                       throw err;
                     }
-                    indexes = undefined;
+                    return undefined;
                   }
-                }
-                let foreignKeys;
-                if (adapter.listForeignKeys) {
-                  try {
-                    foreignKeys = await adapter.listForeignKeys(
-                      resolvedTable,
-                      targetSchema,
-                      extra.signal
-                    );
-                  } catch (err) {
-                    if (extra.signal?.aborted) {
-                      throw err;
-                    }
-                    foreignKeys = undefined;
-                  }
-                }
-                let viewDefinition: string | null | undefined;
-                if (adapter.getViewDefinition) {
-                  try {
-                    viewDefinition = await adapter.getViewDefinition(
-                      resolvedTable,
-                      targetSchema,
-                      extra.signal
-                    );
-                  } catch (err) {
-                    if (extra.signal?.aborted) {
-                      throw err;
-                    }
-                    viewDefinition = undefined;
-                  }
-                }
+                };
+                const [indexes, foreignKeys, viewDefinition] = await Promise.all([
+                  runOptional(
+                    adapter.listIndexes
+                      ? () =>
+                          adapter.listIndexes!(
+                            resolvedTable,
+                            targetSchema,
+                            extra.signal
+                          )
+                      : undefined
+                  ),
+                  runOptional(
+                    adapter.listForeignKeys
+                      ? () =>
+                          adapter.listForeignKeys!(
+                            resolvedTable,
+                            targetSchema,
+                            extra.signal
+                          )
+                      : undefined
+                  ),
+                  runOptional(
+                    adapter.getViewDefinition
+                      ? () =>
+                          adapter.getViewDefinition!(
+                            resolvedTable,
+                            targetSchema,
+                            extra.signal
+                          )
+                      : undefined
+                  ),
+                ]);
                 return { columns, indexes, foreignKeys, viewDefinition };
               }),
             formatReviewMessage: ({ columns, indexes, foreignKeys, viewDefinition }) =>
