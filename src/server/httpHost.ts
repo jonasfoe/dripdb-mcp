@@ -636,7 +636,9 @@ export class DripDbMcpHttpHost {
           ? await loadDbSkillFromAdapter(
               adapter,
               config.dialect,
-              config.dbSkillTable
+              config.dbSkillTable,
+              2500,
+              config.database
             )
           : null;
 

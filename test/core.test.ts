@@ -2459,6 +2459,15 @@ test("server-level MySQL config allows blank database, rejects blank Postgres, a
       () => adapter.listIndexes("Track"),
       /No default database is configured/i
     );
+    const unqualifiedSkill = await inspectDbSkillFromAdapter(
+      adapter,
+      "mysql",
+      "_dripdb_mcp_skill",
+      1000,
+      ""
+    );
+    assert.equal(unqualifiedSkill.status, "invalid_table");
+    assert.match(unqualifiedSkill.error ?? "", /schema\.table/i);
   } finally {
     await adapter.close();
   }

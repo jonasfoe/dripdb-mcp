@@ -97,6 +97,7 @@ export interface DripDbApiV1 {
   readonly version: 1;
   onDidChangeConnections?(listener: () => void): { dispose(): void };
   listConnections(): Promise<DripDbConnectionSummary[]>;
+  listDatabases?(uri: string): Promise<string[]>;
   getSchema?(uri: string): Promise<{ tables: unknown[] }>;
   deliverCredentials(
     uri: string,

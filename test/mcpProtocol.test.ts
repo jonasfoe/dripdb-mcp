@@ -1146,6 +1146,15 @@ test("server-level MySQL MCP server returns accessibleSchemas on list_tables and
       const qualPayload = JSON.parse(qualDesc.content[0].text);
       assert.equal(qualPayload.schema, "reporting");
       assert.equal(qualPayload.table, "Orders");
+
+      const quotedDesc = await client.callTool({
+        name: "describe_table",
+        arguments: { table: "`reporting`.`Orders`" },
+      });
+      assert.equal(quotedDesc.isError, undefined);
+      const quotedPayload = JSON.parse(quotedDesc.content[0].text);
+      assert.equal(quotedPayload.schema, "reporting");
+      assert.equal(quotedPayload.table, "Orders");
     } finally {
       await client.close();
       await server.close();

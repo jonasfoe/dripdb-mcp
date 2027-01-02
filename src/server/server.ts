@@ -381,15 +381,23 @@ export function createDripDbMcpServer(
       },
       async ({ table, schema, reason }, extra) => {
         try {
+          const stripIdentQuotes = (value: string): string => {
+            const trimmed = value.trim();
+            const q = config.dialect === "mysql" ? "`" : '"';
+            if (trimmed.length >= 2 && trimmed.startsWith(q) && trimmed.endsWith(q)) {
+              return trimmed.slice(1, -1).replaceAll(q + q, q);
+            }
+            return trimmed;
+          };
           const trimmedTable = table.trim();
-          const trimmedSchema = schema?.trim();
+          const trimmedSchema = schema ? stripIdentQuotes(schema) : "";
           let resolvedSchema = trimmedSchema || undefined;
-          let resolvedTable = trimmedTable;
+          let resolvedTable = stripIdentQuotes(trimmedTable);
           if (!resolvedSchema) {
             const parts = trimmedTable.split(".");
             if (parts.length === 2 && parts[0].trim() && parts[1].trim()) {
-              resolvedSchema = parts[0].trim();
-              resolvedTable = parts[1].trim();
+              resolvedSchema = stripIdentQuotes(parts[0]);
+              resolvedTable = stripIdentQuotes(parts[1]);
             }
           }
           const targetSchema =

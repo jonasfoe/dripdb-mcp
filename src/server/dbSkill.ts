@@ -183,7 +183,8 @@ export async function inspectDbSkillFromAdapter(
   adapter: DbAdapter,
   dialect: DbDialect,
   rawTableName: string,
-  timeoutMs = 4000
+  timeoutMs = 4000,
+  database?: string
 ): Promise<DbSkillPullResult> {
   const cleanTable = sanitizeDbSkillTableName(rawTableName);
   if (!cleanTable) {
@@ -192,6 +193,15 @@ export async function inspectDbSkillFromAdapter(
       tableName: rawTableName.trim(),
       skill: null,
       error: 'Invalid table identifier (expected "table" or "schema.table").',
+    };
+  }
+  if (dialect === "mysql" && database === "" && !cleanTable.includes(".")) {
+    return {
+      status: "invalid_table",
+      tableName: cleanTable,
+      skill: null,
+      error:
+        'This MySQL connection has no default database. Qualify the skill table as "schema.table" (e.g., "analytics._dripdb_mcp_skill").',
     };
   }
 
@@ -257,7 +267,8 @@ export async function loadDbSkillFromAdapter(
   adapter: DbAdapter,
   dialect: DbDialect,
   tableName: string,
-  timeoutMs = 2500
+  timeoutMs = 2500,
+  database?: string
 ): Promise<LoadedDbSkill | null> {
   const cleanTable = sanitizeDbSkillTableName(tableName);
   if (!cleanTable) {
@@ -268,7 +279,8 @@ export async function loadDbSkillFromAdapter(
     adapter,
     dialect,
     cleanTable,
-    timeoutMs
+    timeoutMs,
+    database
   );
   if (res.status === "error" && res.error) {
     logServer(
