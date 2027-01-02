@@ -104,6 +104,7 @@ export function activate(
 ): DripDbMcpExports {
   const output = vscode.window.createOutputChannel("DripDB MCP");
   const changeEmitter = new vscode.EventEmitter<void>();
+  const idToConnection = new Map<string, DripDbConnectionSummary>();
   const labelToConnection = new Map<string, DripDbConnectionSummary>();
   const blockedByTrust = new Set<string>();
   let promptedTrust = false;
@@ -329,7 +330,7 @@ export function activate(
     );
     const policy = selectionStore.getPolicy(conn.id);
     const cfg = buildConfigFromConnectionParams({
-      params: handoff.params,
+      params: { ...handoff.params, id: conn.id, name: conn.name },
       settings: currentSettings,
       policy,
       resolvedExportDir,
@@ -343,7 +344,8 @@ export function activate(
         adapter,
         cfg.dialect,
         effectiveTable,
-        4000
+        4000,
+        cfg.database
       );
     } finally {
       await adapter.close().catch(() => {});
@@ -486,7 +488,7 @@ export function activate(
       );
       const policy = selectionStore.getPolicy(conn.id);
       return buildConfigFromConnectionParams({
-        params: handoff.params,
+        params: { ...handoff.params, id: conn.id, name: conn.name },
         settings: currentSettings,
         policy,
         resolvedExportDir,
@@ -500,6 +502,7 @@ export function activate(
 
       async provideMcpServerDefinitions(): Promise<vscode.McpHttpServerDefinition[]> {
         await sharedUserStorage.ready();
+        idToConnection.clear();
         labelToConnection.clear();
         const api = await getDripDbApi();
         if (!api) {
@@ -577,6 +580,7 @@ export function activate(
           blockedByTrust.delete(conn.id);
           const policy = selectionStore.getPolicy(conn.id);
           const label = buildServerLabel(conn);
+          idToConnection.set(conn.id, conn);
           labelToConnection.set(label, conn);
 
           const token = await getOrCreateRouteToken(conn.id);
@@ -625,13 +629,42 @@ export function activate(
           );
         }
 
-        let conn = labelToConnection.get(server.label);
-        if (!conn) {
+        let uriPath = server.uri?.path ?? "";
+        if (typeof server.uri?.toString === "function") {
+          try {
+            uriPath = new URL(server.uri.toString()).pathname;
+          } catch {
+            // Fall back to server.uri.path
+          }
+        }
+        const uriMatch = /^\/mcp\/([^/]+)$/.exec(uriPath);
+        let uriConnId: string | undefined;
+        if (uriMatch) {
+          try {
+            uriConnId = decodeURIComponent(uriMatch[1]);
+          } catch {
+            uriConnId = undefined;
+          }
+        }
+        let conn = uriConnId ? idToConnection.get(uriConnId) : undefined;
+        if (!conn && uriConnId) {
+          const allConnections = await api.listConnections();
+          conn = allConnections.find((c) => c.id === uriConnId);
+          if (conn) {
+            idToConnection.set(conn.id, conn);
+            labelToConnection.set(buildServerLabel(conn), conn);
+          }
+        }
+        if (!conn && !uriConnId) {
+          conn = labelToConnection.get(server.label);
+        }
+        if (!conn && !uriConnId) {
           const allConnections = await api.listConnections();
           conn = allConnections.find(
             (c) => buildServerLabel(c) === server.label
           );
           if (conn) {
+            idToConnection.set(conn.id, conn);
             labelToConnection.set(server.label, conn);
           }
         }

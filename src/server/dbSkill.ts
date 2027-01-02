@@ -183,7 +183,8 @@ export async function inspectDbSkillFromAdapter(
   adapter: DbAdapter,
   dialect: DbDialect,
   rawTableName: string,
-  timeoutMs = 4000
+  timeoutMs = 4000,
+  database?: string
 ): Promise<DbSkillPullResult> {
   const cleanTable = sanitizeDbSkillTableName(rawTableName);
   if (!cleanTable) {
@@ -192,6 +193,15 @@ export async function inspectDbSkillFromAdapter(
       tableName: rawTableName.trim(),
       skill: null,
       error: 'Invalid table identifier (expected "table" or "schema.table").',
+    };
+  }
+  if (dialect === "mysql" && database === "" && !cleanTable.includes(".")) {
+    return {
+      status: "invalid_table",
+      tableName: cleanTable,
+      skill: null,
+      error:
+        'This MySQL connection has no default database. Qualify the skill table as "schema.table" (e.g., "analytics._dripdb_mcp_skill").',
     };
   }
 
@@ -257,7 +267,8 @@ export async function loadDbSkillFromAdapter(
   adapter: DbAdapter,
   dialect: DbDialect,
   tableName: string,
-  timeoutMs = 2500
+  timeoutMs = 2500,
+  database?: string
 ): Promise<LoadedDbSkill | null> {
   const cleanTable = sanitizeDbSkillTableName(tableName);
   if (!cleanTable) {
@@ -268,9 +279,10 @@ export async function loadDbSkillFromAdapter(
     adapter,
     dialect,
     cleanTable,
-    timeoutMs
+    timeoutMs,
+    database
   );
-  if (res.status === "error" && res.error) {
+  if ((res.status === "error" || res.status === "invalid_table") && res.error) {
     logServer(
       "warn",
       `Skipping optional DB skill load from "${cleanTable}": ${res.error}`
@@ -352,7 +364,9 @@ export function evaluateGuidanceHealth(opts: {
       checks.push({
         id: "db_pull",
         level: "error",
-        message: `Invalid DB skill table "${opts.dbTableName}" (expected table or schema.table).`,
+        message:
+          dbPull.error ||
+          `Invalid DB skill table "${opts.dbTableName}" (expected table or schema.table).`,
       });
     } else if (dbPull.status === "error") {
       checks.push({
@@ -584,8 +598,12 @@ export function buildServerInstructions(
       ? "1. Discover schema before querying: start with `list_tables` (returns `accessibleSchemas` and tables; pass `schema` to filter a specific schema), inspect columns and full `indexes` (names, ordered columns, primary/unique flags, type) with `describe_table` (pass `schema` when inspecting outside `public`), and use `explain_query` before heavy joins or large table scans."
       : "1. Discover schema before querying: start with `list_tables` (returns `accessibleSchemas` for all accessible databases on the host without needing `SHOW DATABASES`, and accepts `schema` to list tables in another database), inspect columns and full `indexes` (names, ordered columns, primary/unique flags, type — no need to run `SHOW INDEX` via `run_query`) with `describe_table` (pass `schema` or `database.table` for cross-database tables), and use `explain_query` before heavy joins or large table scans.";
 
+  const introLine = config.database
+    ? `You are connected to "${config.connectionName}" (backend: ${backendLabel}, database: "${config.database}") via DripDB MCP.`
+    : `You are connected to "${config.connectionName}" (backend: ${backendLabel}, server-level connection with no default database — qualify tables as \`schema.table\` and pass \`schema\` to \`list_tables\`/\`describe_table\`) via DripDB MCP.`;
+
   const lines: string[] = [
-    `You are connected to "${config.connectionName}" (backend: ${backendLabel}, database: "${config.database}") via DripDB MCP.`,
+    introLine,
     `Enabled tools: ${enabledToolSummary}.`,
     "",
     "Workflow & Guardrails:",

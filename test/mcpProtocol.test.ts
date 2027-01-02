@@ -1080,3 +1080,103 @@ test("adversarial MCP protocol: schema_only hides data tools, explain_query bloc
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("server-level MySQL MCP server returns accessibleSchemas on list_tables and requires schema for describe_table", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dripdb-mcp-blankdb-"));
+  try {
+    const cfg = makeTestConfig(tmpDir, {
+      dialect: "mysql",
+      database: "",
+      connectionName: "MySQL Host",
+      toolPolicies: {
+        list_tables: { gate: "allow", requireReason: false, rateLimited: false },
+        describe_table: { gate: "allow", requireReason: false, rateLimited: false },
+        explain_query: { gate: "allow", requireReason: false, rateLimited: false },
+        run_query: { gate: "allow", requireReason: false, rateLimited: false },
+        export_query: { gate: "off", requireReason: false, rateLimited: false },
+        execute_write: { gate: "off", requireReason: false, rateLimited: false },
+        execute_script: { gate: "off", requireReason: false, rateLimited: false },
+      },
+    });
+    const adapter = makeMockAdapter();
+    adapter.listTables = async (schema) => {
+      adapter.calls.push(`listTables:${schema ?? ""}`);
+      if (!schema) return [];
+      return [
+        {
+          schema,
+          name: "Orders",
+          qualifiedName: `${schema}.Orders`,
+          tableType: "BASE TABLE",
+          estimatedRows: 42,
+        },
+      ];
+    };
+
+    const server = createDripDbMcpServer(cfg, adapter);
+    const client = new Client({ name: "blank-db-test", version: "1.0.0" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await server.connect(st);
+    await client.connect(ct);
+
+    try {
+      const listRes = await client.callTool({
+        name: "list_tables",
+        arguments: {},
+      });
+      assert.equal(listRes.isError, undefined);
+      const listPayload = JSON.parse(listRes.content[0].text);
+      assert.equal(listPayload.database, "");
+      assert.deepEqual(listPayload.tables, []);
+      assert.deepEqual(listPayload.accessibleSchemas, ["chinook", "reporting"]);
+      assert.match(listPayload.note, /No default database/i);
+
+      const badDesc = await client.callTool({
+        name: "describe_table",
+        arguments: { table: "Orders" },
+      });
+      assert.equal(badDesc.isError, true);
+      assert.match(badDesc.content[0].text, /No default database is configured/i);
+
+      const qualDesc = await client.callTool({
+        name: "describe_table",
+        arguments: { table: "reporting.Orders" },
+      });
+      assert.equal(qualDesc.isError, undefined);
+      const qualPayload = JSON.parse(qualDesc.content[0].text);
+      assert.equal(qualPayload.schema, "reporting");
+      assert.equal(qualPayload.table, "Orders");
+
+      const quotedDesc = await client.callTool({
+        name: "describe_table",
+        arguments: { table: "`reporting`.`Orders`" },
+      });
+      assert.equal(quotedDesc.isError, undefined);
+      const quotedPayload = JSON.parse(quotedDesc.content[0].text);
+      assert.equal(quotedPayload.schema, "reporting");
+      assert.equal(quotedPayload.table, "Orders");
+
+      const dottedDesc = await client.callTool({
+        name: "describe_table",
+        arguments: { table: "`reporting`.`v1.events`" },
+      });
+      assert.equal(dottedDesc.isError, undefined);
+      const dottedPayload = JSON.parse(dottedDesc.content[0].text);
+      assert.equal(dottedPayload.schema, "reporting");
+      assert.equal(dottedPayload.table, "v1.events");
+
+      // Single quoted dotted identifier stays a table name (no default DB -> actionable error).
+      const singleDotted = await client.callTool({
+        name: "describe_table",
+        arguments: { table: "`v1.events`" },
+      });
+      assert.equal(singleDotted.isError, true);
+      assert.match(singleDotted.content[0].text, /No default database is configured/i);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

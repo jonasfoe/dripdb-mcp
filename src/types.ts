@@ -76,6 +76,7 @@ export interface DripDbConnectionSummary {
   detail: string;
   format: DbDialect;
   defaultEnabled: boolean;
+  allowWrite?: boolean;
 }
 
 export interface DbConnectionParams {
@@ -90,13 +91,16 @@ export interface DbConnectionParams {
   ssl: SslMode;
   sslCertFingerprint256?: string;
   sslCertSummary?: string;
-  readOnly: true;
+  defaultEnabled?: boolean;
+  allowWrite?: boolean;
+  readOnly?: boolean;
 }
 
 export interface DripDbApiV1 {
   readonly version: 1;
   onDidChangeConnections?(listener: () => void): { dispose(): void };
   listConnections(): Promise<DripDbConnectionSummary[]>;
+  listDatabases?(uri: string): Promise<string[]>;
   getSchema?(uri: string): Promise<{ tables: unknown[] }>;
   deliverCredentials(
     uri: string,

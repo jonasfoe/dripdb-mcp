@@ -54,7 +54,15 @@ const TOOL_HINTS: Record<McpToolName, string> = {
   execute_script: "Opt-in unrestricted multi-statement SQL script (DDL/DML/temp tables)",
 };
 
-function buildExampleSkillSql(dialect: DbDialect, rawTable: string): string {
+function hasDefaultDatabaseDetail(detail: string): boolean {
+  return /:\d+\/[^/]+$/.test(detail);
+}
+
+function buildExampleSkillSql(
+  dialect: DbDialect,
+  rawTable: string,
+  hasDefaultDatabase = true
+): string {
   const tableName = sanitizeDbSkillTableName(rawTable) ?? "_dripdb_mcp_skill";
   if (dialect === "postgres") {
     const parts = tableName.split(".");
@@ -74,9 +82,15 @@ function buildExampleSkillSql(dialect: DbDialect, rawTable: string): string {
   }
 
   const parts = tableName.split(".");
+  const needsSchemaPrefix = !hasDefaultDatabase && parts.length === 1;
   const quoted = parts.map((p) => `\`${p.replace(/`/g, "``")}\``).join(".");
+  const qualified = needsSchemaPrefix ? `\`your_schema\`.${quoted}` : quoted;
+  const header = needsSchemaPrefix
+    ? ["-- Specify a schema name because this MySQL connection has no default database."]
+    : [];
   return [
-    `CREATE TABLE IF NOT EXISTS ${quoted} (`,
+    ...header,
+    `CREATE TABLE IF NOT EXISTS ${qualified} (`,
     "  id INT AUTO_INCREMENT PRIMARY KEY,",
     "  title VARCHAR(120) NOT NULL,",
     "  content TEXT NOT NULL,",
@@ -84,7 +98,7 @@ function buildExampleSkillSql(dialect: DbDialect, rawTable: string): string {
     "  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP",
     ");",
     "",
-    `INSERT INTO ${quoted} (title, content, enabled) VALUES`,
+    `INSERT INTO ${qualified} (title, content, enabled) VALUES`,
     `('Domain Conventions', 'State canonical join keys, active-row filters, and reporting caveats here.', 1);`,
   ].join("\n");
 }
@@ -390,6 +404,28 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
           return;
         }
         try {
+          const isBlankMysql =
+            conn.format === "mysql" && !hasDefaultDatabaseDetail(conn.detail);
+          if (isBlankMysql) {
+            if (typeof api.listDatabases !== "function") {
+              await this.postMessage({
+                type: "testResult",
+                connectionId: msg.connectionId,
+                ok: false,
+                message:
+                  "Installed DripDB version does not support testing server-level MySQL connections (update DripDB).",
+              });
+              return;
+            }
+            const dbs = await api.listDatabases(conn.uri);
+            await this.postMessage({
+              type: "testResult",
+              connectionId: msg.connectionId,
+              ok: true,
+              message: `OK (${dbs.length} schemas)`,
+            });
+            return;
+          }
           const schema = await api.getSchema(conn.uri);
           const count = Array.isArray(schema?.tables) ? schema.tables.length : 0;
           await this.postMessage({
@@ -521,7 +557,16 @@ export class DripDbMcpConfigPanel implements vscode.Disposable {
           msg.dialect === "postgres" ? "postgres" : "mysql";
         const tableName =
           typeof msg.tableName === "string" ? msg.tableName : "";
-        const sql = buildExampleSkillSql(dialect, tableName);
+        let hasDefaultDatabase = true;
+        if (typeof msg.connectionId === "string" && dialect === "mysql") {
+          const api = await this.deps.getDripDbApi();
+          const conns = api ? await api.listConnections() : [];
+          const conn = conns.find((c) => c.id === msg.connectionId);
+          if (conn) {
+            hasDefaultDatabase = hasDefaultDatabaseDetail(conn.detail);
+          }
+        }
+        const sql = buildExampleSkillSql(dialect, tableName, hasDefaultDatabase);
         await vscode.env.clipboard.writeText(sql);
         void vscode.window.showInformationMessage(
           `Copied example ${dialect === "postgres" ? "PostgreSQL" : "MySQL/MariaDB"} skill table SQL to clipboard.`

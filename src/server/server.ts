@@ -231,7 +231,9 @@ export function createDripDbMcpServer(
     const schemaParamDesc =
       config.dialect === "postgres"
         ? "Optional schema name to filter tables (defaults to all non-system schemas)."
-        : `Optional database/schema name on the same host (defaults to "${config.database}").`;
+        : config.database
+          ? `Optional database/schema name on the same host (defaults to "${config.database}").`
+          : "Database/schema name on the same host (no default database set — omit to discover `accessibleSchemas`, then pass `schema` to list tables).";
 
     server.registerTool(
       "list_tables",
@@ -253,14 +255,20 @@ export function createDripDbMcpServer(
         try {
           const targetSchema =
             schema?.trim() ||
-            (config.dialect === "postgres" ? undefined : config.database);
+            (config.dialect === "postgres"
+              ? undefined
+              : config.database || undefined);
           const detailLines =
             config.dialect === "postgres"
               ? [
                   `Database: ${config.database}`,
                   ...(targetSchema ? [`Schema: ${targetSchema}`] : []),
                 ]
-              : [`Database/schema: ${targetSchema}`];
+              : [
+                  targetSchema
+                    ? `Database/schema: ${targetSchema}`
+                    : "Scope: Server-level (discover accessible schemas)",
+                ];
 
           const outcome = await executeWithPolicy({
             client: server.server,
@@ -286,7 +294,11 @@ export function createDripDbMcpServer(
                 return { tables, accessibleSchemas };
               }),
             formatReviewMessage: ({ tables, accessibleSchemas }) => {
-              const scopeNote = targetSchema ? ` in ${targetSchema}` : "";
+              const scopeNote = targetSchema
+                ? ` in ${targetSchema}`
+                : config.dialect === "mysql"
+                  ? " (server-level — pass `schema` to list tables)"
+                  : "";
               const schemasNote = accessibleSchemas
                 ? ` (${accessibleSchemas.length} accessible schema(s))`
                 : "";
@@ -314,6 +326,11 @@ export function createDripDbMcpServer(
             ...(targetSchema ? { schema: targetSchema } : {}),
             ...(outcome.result.accessibleSchemas
               ? { accessibleSchemas: outcome.result.accessibleSchemas }
+              : {}),
+            ...(!config.database && !targetSchema
+              ? {
+                  note: "No default database is configured on this server connection; pass `schema` to `list_tables`/`describe_table` and qualify tables as `schema.table` in SQL.",
+                }
               : {}),
             tables: outcome.result.tables,
           });
@@ -346,7 +363,9 @@ export function createDripDbMcpServer(
             .describe(
               config.dialect === "postgres"
                 ? "Schema name (defaults to 'public')."
-                : `Database/schema name on the same host (defaults to "${config.database}").`
+                : config.database
+                  ? `Database/schema name on the same host (defaults to "${config.database}").`
+                  : "Database/schema name on the same host (required when no default database is configured, unless `table` is qualified as `schema.table`)."
             ),
           reason: buildReasonSchema(describePolicy.requireReason),
         },
@@ -359,20 +378,65 @@ export function createDripDbMcpServer(
       },
       async ({ table, schema, reason }, extra) => {
         try {
+          const quoteChar = config.dialect === "mysql" ? "`" : '"';
+          const stripIdentQuotes = (value: string): string => {
+            const trimmed = value.trim();
+            if (
+              trimmed.length >= 2 &&
+              trimmed.startsWith(quoteChar) &&
+              trimmed.endsWith(quoteChar)
+            ) {
+              return trimmed
+                .slice(1, -1)
+                .replaceAll(quoteChar + quoteChar, quoteChar);
+            }
+            return trimmed;
+          };
+          const splitQualifiedTable = (raw: string): string[] => {
+            const parts: string[] = [];
+            let cur = "";
+            let inQuote = false;
+            for (let i = 0; i < raw.length; i++) {
+              const ch = raw[i];
+              if (ch === quoteChar) {
+                if (inQuote && raw[i + 1] === quoteChar) {
+                  cur += quoteChar + quoteChar;
+                  i++;
+                  continue;
+                }
+                inQuote = !inQuote;
+                cur += ch;
+                continue;
+              }
+              if (ch === "." && !inQuote) {
+                parts.push(cur);
+                cur = "";
+                continue;
+              }
+              cur += ch;
+            }
+            parts.push(cur);
+            return parts;
+          };
           const trimmedTable = table.trim();
-          const trimmedSchema = schema?.trim();
+          const trimmedSchema = schema ? stripIdentQuotes(schema) : "";
           let resolvedSchema = trimmedSchema || undefined;
-          let resolvedTable = trimmedTable;
+          let resolvedTable = stripIdentQuotes(trimmedTable);
           if (!resolvedSchema) {
-            const parts = trimmedTable.split(".");
+            const parts = splitQualifiedTable(trimmedTable);
             if (parts.length === 2 && parts[0].trim() && parts[1].trim()) {
-              resolvedSchema = parts[0].trim();
-              resolvedTable = parts[1].trim();
+              resolvedSchema = stripIdentQuotes(parts[0]);
+              resolvedTable = stripIdentQuotes(parts[1]);
             }
           }
           const targetSchema =
             resolvedSchema ??
             (config.dialect === "postgres" ? "public" : config.database);
+          if (config.dialect === "mysql" && !targetSchema) {
+            return errorContent(
+              "No default database is configured on this MySQL connection. Pass `schema` (from `list_tables` `accessibleSchemas`) or qualify the table as `schema.table`."
+            );
+          }
           const outcome = await executeWithPolicy({
             client: server.server,
             toolName: "describe_table",
@@ -854,7 +918,7 @@ export function createDripDbMcpServer(
                 dry_run
                   ? "Mode: WRITE OPERATION (DRY RUN — will ROLLBACK)"
                   : "Mode: WRITE OPERATION (WILL COMMIT)",
-                `Database: ${config.database}`,
+                `Database: ${config.database || "(server-level — no default database)"}`,
               ],
               sql,
             }),
@@ -908,7 +972,7 @@ export function createDripDbMcpServer(
               reason,
               detailLines: [
                 "Mode: UNRESTRICTED MULTI-STATEMENT SCRIPT (MAY COMMIT / MODIFY SCHEMA OR DATA)",
-                `Database: ${config.database}`,
+                `Database: ${config.database || "(server-level — no default database)"}`,
               ],
               sql,
             }),

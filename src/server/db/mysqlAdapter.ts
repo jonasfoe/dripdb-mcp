@@ -324,7 +324,7 @@ export class MysqlAdapter implements DbAdapter {
     this.pool = mysql.createPool({
       host: config.host,
       port: config.port,
-      database: config.database,
+      ...(config.database ? { database: config.database } : {}),
       user: config.user,
       password: config.password,
       ssl: buildMysqlTlsOptions(config.ssl, config.sslCertFingerprint256),
@@ -592,6 +592,9 @@ export class MysqlAdapter implements DbAdapter {
     signal?: AbortSignal
   ): Promise<TableSummary[]> {
     const targetSchema = schema?.trim() || this.config.database;
+    if (!targetSchema) {
+      return [];
+    }
     const conn = await this.acquireConnection(signal);
     let tainted = false;
     try {
@@ -635,6 +638,11 @@ export class MysqlAdapter implements DbAdapter {
     signal?: AbortSignal
   ): Promise<ColumnDescription[]> {
     const targetSchema = schema?.trim() || this.config.database;
+    if (!targetSchema) {
+      throw new Error(
+        "No default database is configured on this MySQL connection. Pass `schema` (from `list_tables` `accessibleSchemas`) or qualify the table as `schema.table`."
+      );
+    }
     const conn = await this.acquireConnection(signal);
     let tainted = false;
     try {
@@ -685,6 +693,11 @@ export class MysqlAdapter implements DbAdapter {
     signal?: AbortSignal
   ): Promise<IndexDescription[]> {
     const targetSchema = schema?.trim() || this.config.database;
+    if (!targetSchema) {
+      throw new Error(
+        "No default database is configured on this MySQL connection. Pass `schema` (from `list_tables` `accessibleSchemas`) or qualify the table as `schema.table`."
+      );
+    }
     const conn = await this.acquireConnection(signal);
     let tainted = false;
     try {
@@ -1251,7 +1264,7 @@ export class MysqlAdapter implements DbAdapter {
     const conn = await mysql.createConnection({
       host: this.config.host,
       port: this.config.port,
-      database: this.config.database,
+      ...(this.config.database ? { database: this.config.database } : {}),
       user: this.config.user,
       password: this.config.password,
       ssl: buildMysqlTlsOptions(this.config.ssl, this.config.sslCertFingerprint256),

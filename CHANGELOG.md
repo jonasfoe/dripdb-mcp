@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Server-level MySQL connections (blank default database):** MySQL/MariaDB connections without a default database can now be exposed directly via DripDB MCP; `list_tables` discovers `accessibleSchemas` without requiring a default schema, `describe_table` accepts `schema` or `schema.table`, and guidance prompts instruct callers to qualify table names.
+- **Distinct multi-schema MCP identities:** Exposing sibling schemas/databases from DripDB preserves each entry's compound connection ID (`dripdb://<id>/skill`) and display name (`<connection> / <database>`) in MCP prompts and tool descriptions.
+
 ## [0.1.5] - 2027-01-01
 
 ### Fixed

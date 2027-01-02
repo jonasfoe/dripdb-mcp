@@ -23,6 +23,7 @@ import {
   buildConfigFromConnectionParams,
   setServerLogger,
 } from "../src/server/config";
+import { MysqlAdapter } from "../src/server/db/mysqlAdapter";
 import {
   buildConnectionSkillResourceMarkdown,
   buildServerInstructions,
@@ -2353,4 +2354,130 @@ test("Wave 3 regressions: pre-aborted signal, applyPreset fallbackEnabled=false,
   assert.ok(capturedOpts?.maxCellBytes >= DB_SKILL_MAX_BYTES);
   assert.ok(pull.rawBytes >= 6000);
   assert.equal(pull.status, "ok");
+});
+
+test("server-level MySQL config allows blank database, rejects blank Postgres, and formats guidance + multi-schema identity", async () => {
+  const baseSettings = {
+    queryTimeoutMs: 15000,
+    exportTimeoutMs: 60000,
+    maxPreviewRows: 100,
+    maxPayloadBytes: 65536,
+    maxCellBytes: 4096,
+    maxExportRows: 10000,
+    maxExportMb: 100,
+    exportDirectory: ".dripdb-exports",
+    maxQueriesPerMinute: 0,
+    maxConcurrentQueries: 2,
+    dbSkillTable: "_dripdb_mcp_skill",
+  };
+  const policy = {
+    enabled: true,
+    tools: DEFAULT_TOOL_POLICIES,
+    loadDbSkill: false,
+    dbSkillTable: "",
+    customInstructions: "",
+  };
+
+  const mysqlServerCfg = buildConfigFromConnectionParams({
+    params: {
+      id: "mysql-srv",
+      name: "",
+      dialect: "mysql",
+      host: "127.0.0.1",
+      port: 3306,
+      database: "",
+      user: "dev",
+      password: "pw",
+      ssl: "disable",
+      defaultEnabled: false,
+      readOnly: true,
+    },
+    settings: baseSettings,
+    policy,
+    resolvedExportDir: "/tmp/exports",
+  });
+  assert.equal(mysqlServerCfg.database, "");
+  assert.equal(mysqlServerCfg.connectionName, "127.0.0.1:3306");
+  const instructions = buildServerInstructions(mysqlServerCfg);
+  assert.match(instructions, /server-level connection with no default database/i);
+  assert.match(instructions, /schema\.table/);
+
+  assert.throws(
+    () =>
+      buildConfigFromConnectionParams({
+        params: {
+          id: "pg-srv",
+          name: "PG Server",
+          dialect: "postgres",
+          host: "127.0.0.1",
+          port: 5432,
+          database: "",
+          user: "dev",
+          password: "pw",
+          ssl: "disable",
+          defaultEnabled: false,
+          readOnly: true,
+        },
+        settings: baseSettings,
+        policy,
+        resolvedExportDir: "/tmp/exports",
+      }),
+    /Missing database name/i
+  );
+
+  // Compound multi-schema identity preserved cleanly
+  const extraSchemaCfg = buildConfigFromConnectionParams({
+    params: {
+      id: "mysql-srv::analytics",
+      name: "MySQL Work / analytics",
+      dialect: "mysql",
+      host: "127.0.0.1",
+      port: 3306,
+      database: "analytics",
+      user: "dev",
+      password: "pw",
+      ssl: "disable",
+      defaultEnabled: true,
+      readOnly: true,
+    },
+    settings: baseSettings,
+    policy,
+    resolvedExportDir: "/tmp/exports",
+  });
+  assert.equal(extraSchemaCfg.connectionId, "mysql-srv::analytics");
+  assert.equal(extraSchemaCfg.connectionName, "MySQL Work / analytics");
+
+  // MysqlAdapter handles blank default database cleanly
+  const adapter = new MysqlAdapter(mysqlServerCfg);
+  try {
+    assert.deepEqual(await adapter.listTables(), []);
+    await assert.rejects(
+      () => adapter.describeTable("Track"),
+      /No default database is configured/i
+    );
+    await assert.rejects(
+      () => adapter.listIndexes("Track"),
+      /No default database is configured/i
+    );
+    const unqualifiedSkill = await inspectDbSkillFromAdapter(
+      adapter,
+      "mysql",
+      "_dripdb_mcp_skill",
+      1000,
+      ""
+    );
+    assert.equal(unqualifiedSkill.status, "invalid_table");
+    assert.match(unqualifiedSkill.error ?? "", /schema\.table/i);
+    const health = evaluateGuidanceHealth({
+      loadDbSkill: true,
+      dbTableName: "_dripdb_mcp_skill",
+      dbPull: unqualifiedSkill,
+      customInstructions: "",
+    });
+    const dbCheck = health.checks.find((c) => c.id === "db_pull");
+    assert.equal(dbCheck?.level, "error");
+    assert.equal(dbCheck?.message, unqualifiedSkill.error);
+  } finally {
+    await adapter.close();
+  }
 });

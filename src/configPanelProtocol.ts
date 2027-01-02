@@ -109,7 +109,7 @@ export type ConfigPanelToHostMessage =
       dbSkillTable: string;
       customInstructions: string;
     }
-  | { type: "copySkillSql"; dialect: DbDialect; tableName: string }
+  | { type: "copySkillSql"; connectionId?: string; dialect: DbDialect; tableName: string }
   | { type: "addConnection" }
   | { type: "grantTrust" }
   | { type: "showLogs" }
